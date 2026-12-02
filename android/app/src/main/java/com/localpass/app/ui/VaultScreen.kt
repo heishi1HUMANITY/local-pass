@@ -56,6 +56,8 @@ fun VaultScreen(
     onSetExperimentalBle: (Boolean) -> Unit,
     onSetDevLocalhost: (Boolean) -> Unit,
     onUnlockVault: () -> Unit,
+    onRecoverVault: (() -> Unit)? = null,
+    vaultOperationInProgress: Boolean = false,
     onLockVault: () -> Unit,
     onAddEntry: (origin: String, username: String, password: String, totpSecret: String?, allowSubdomains: Boolean) -> Unit,
     onDeleteEntry: (entryId: String) -> Unit,
@@ -150,10 +152,15 @@ fun VaultScreen(
                             },
                             style = MaterialTheme.typography.bodyMedium
                         )
-                        Button(onClick = onUnlockVault) {
+                        Button(onClick = onUnlockVault, enabled = !vaultOperationInProgress) {
                             Icon(Icons.Default.Fingerprint, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(if (isInitialized) "Unlock with Biometric" else "Initialize Vault")
+                        }
+                        if (onRecoverVault != null) {
+                            OutlinedButton(onClick = onRecoverVault, enabled = !vaultOperationInProgress) {
+                                Text("Recover from backup")
+                            }
                         }
                     }
                 }
