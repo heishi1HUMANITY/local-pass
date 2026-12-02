@@ -140,7 +140,7 @@ pub(crate) fn acquire_listener(data_dir: &Path) -> Result<File> {
     let lock = lock_file(data_dir, ".pair-worker.lock")?;
     lock.try_lock()
         .context("a pairing session is already active")?;
-    remove_file_if_exists(&data_dir.join("pending_pair.json"))?;
+    remove_legacy_pending(data_dir)?;
     remove_file_if_exists(&data_dir.join(PAIR_RESULT_FILENAME))?;
     Ok(lock)
 }
@@ -165,6 +165,10 @@ fn write_protected<T: Serialize>(data_dir: &Path, name: &str, aad: &[u8], value:
         &data_dir.join(name),
         &protect_local(data_dir, aad, &plaintext)?,
     )
+}
+
+pub(crate) fn remove_legacy_pending(data_dir: &Path) -> Result<()> {
+    remove_file_if_exists(&data_dir.join("pending_pair.json"))
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<()> {
@@ -254,6 +258,7 @@ pub(crate) fn make_pair_qr(
         vec![listen_addr.clone()],
         input.expires_at,
     );
+    qr.validate(None)?;
     let qr_payload = Zeroizing::new(qr.to_json()?);
     let qr_svg = render_qr_svg(&qr_payload)?;
     Ok(StartPairOutcome {
@@ -301,19 +306,19 @@ pub(crate) async fn run_pairing_listener(
 ) -> Result<()> {
     let remaining = input.expires_at.saturating_sub(now_unix_secs());
     let deadline = Instant::now() + Duration::from_secs(remaining);
-    let result = timeout_at(
+    let negotiated = timeout_at(
         deadline,
-        agree_session(
-            listener,
-            &data_dir,
-            &input.token,
-            &mut status,
-            &store,
-            deadline,
-        ),
+        agree_session(listener, &data_dir, &input.token, &mut status, &store),
     )
     .await;
-    status.stage = if matches!(result, Ok(Ok(()))) {
+    let result = match negotiated {
+        Ok(Ok((mut transport, mut noise, phone))) => {
+            complete_pairing(&store, &mut transport, &mut noise, phone, deadline).await
+        }
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(error).context("pairing confirmation expired"),
+    };
+    status.stage = if result.is_ok() {
         PairStage::Paired
     } else {
         PairStage::Rejected
@@ -326,8 +331,7 @@ pub(crate) async fn run_pairing_listener(
         write_protected(&data_dir, PAIR_RESULT_FILENAME, RESULT_AAD, &status)?;
         remove_file_if_exists(&data_dir.join(PENDING_PAIR_FILENAME))?;
     }
-    result.context("pairing confirmation expired")??;
-    Ok(())
+    result
 }
 
 async fn agree_session(
@@ -336,8 +340,7 @@ async fn agree_session(
     token: &[u8; 16],
     status: &mut PairStatus,
     store: &Mutex<PcKeyStore>,
-    deadline: Instant,
-) -> Result<()> {
+) -> Result<(TcpFrameTransport, NoiseTransport, PairedPhone)> {
     let mut connections = JoinSet::new();
     let pc_kp = {
         let guard = store.lock().await;
@@ -414,17 +417,36 @@ async fn agree_session(
         .await;
         return Err(error);
     }
-    ensure!(Instant::now() < deadline, "pairing confirmation expired");
+    let phone = PairedPhone::new(request.phone_id, request.phone_name, &phone_pub, None);
+    Ok((transport, noise, phone))
+}
+
+async fn complete_pairing(
+    store: &Mutex<PcKeyStore>,
+    transport: &mut TcpFrameTransport,
+    noise: &mut NoiseTransport,
+    phone: PairedPhone,
+    deadline: Instant,
+) -> Result<()> {
     let mut store = store.lock().await;
-    let phone = PairedPhone::new(
-        request.phone_id.clone(),
-        request.phone_name.clone(),
-        &phone_pub,
-        None,
-    );
-    store.upsert_device(phone)?;
-    // Return final acceptance only after both confirmations and a durable PC trust record.
-    send_pair_response(&mut transport, &mut noise, PairingResponse::accept()).await?;
+    ensure!(Instant::now() < deadline, "pairing confirmation expired");
+    let previous = store.commit_pairing(phone.clone())?;
+    let write_result = async {
+        ensure!(Instant::now() < deadline, "pairing confirmation expired");
+        timeout_at(
+            deadline,
+            send_pair_response(transport, noise, PairingResponse::accept()),
+        )
+        .await
+        .context("final pairing response timed out")?
+    }
+    .await;
+    if let Err(error) = write_result {
+        store
+            .roll_back_pairing(&phone, previous)
+            .context("unable to roll back incomplete pairing")?;
+        return Err(error);
+    }
     Ok(())
 }
 

@@ -242,13 +242,36 @@ impl PcKeyStore {
     }
 
     pub fn upsert_device(&mut self, phone: PairedPhone) -> Result<()> {
+        self.commit_pairing(phone).map(drop)
+    }
+
+    pub(crate) fn commit_pairing(&mut self, phone: PairedPhone) -> Result<Option<PairedPhone>> {
         self.mutate(|current| {
-            if let Some(existing) = current.devices.iter_mut().find(|device| device.phone_id == phone.phone_id) {
+            let previous = if let Some(existing) = current.devices.iter_mut().find(|device| device.phone_id == phone.phone_id) {
                 anyhow::ensure!(existing.phone_pub_b64 == phone.phone_pub_b64,
                     "phone ID already registered to a different key; remove it before pairing again");
-                *existing = phone;
+                Some(std::mem::replace(existing, phone))
             } else {
                 current.devices.push(phone);
+                None
+            };
+            Ok((previous, true))
+        })
+    }
+
+    pub(crate) fn roll_back_pairing(
+        &mut self,
+        phone: &PairedPhone,
+        previous: Option<PairedPhone>,
+    ) -> Result<()> {
+        self.mutate(|current| {
+            let Some(index) = current.devices.iter().position(|device| device == phone) else {
+                return Ok(((), false));
+            };
+            if let Some(previous) = previous {
+                current.devices[index] = previous;
+            } else {
+                current.devices.remove(index);
             }
             Ok(((), true))
         })
@@ -273,13 +296,15 @@ impl PcKeyStore {
             return Ok(());
         };
         self.mutate(|current| {
-            let Some(device) = current
+            let Some(index) = current
                 .devices
-                .iter_mut()
-                .find(|d| d.phone_id == phone_id && d.phone_pub_b64 == expected_pub)
+                .iter()
+                .position(|d| d.phone_id == phone_id && d.phone_pub_b64 == expected_pub)
             else {
                 return Ok(((), false));
             };
+            let should_move = approved && index + 1 != current.devices.len();
+            let device = &mut current.devices[index];
             let now = now_unix_secs();
             let changed = device.last_endpoint.as_deref() != Some(&endpoint)
                 || (approved && device.last_used_at != now);
@@ -287,7 +312,11 @@ impl PcKeyStore {
             if approved {
                 device.last_used_at = now;
             }
-            Ok(((), changed))
+            if should_move {
+                let device = current.devices.remove(index);
+                current.devices.push(device);
+            }
+            Ok(((), changed || should_move))
         })
     }
 
@@ -615,6 +644,26 @@ mod tests {
         assert_eq!(reloaded.devices().len(), 1);
         assert_eq!(reloaded.devices()[0].phone_id, "phone-1");
         assert_eq!(reloaded.devices()[0].phone_pub_bytes().unwrap(), phone_pub);
+    }
+
+    #[test]
+    fn failed_new_pairing_rolls_back_only_its_record() {
+        let dir = TempDir::new().unwrap();
+        let mut store = PcKeyStore::load_or_create(dir.path(), None, dummy_keygen).unwrap();
+        let mut other = PcKeyStore::load_or_create(dir.path(), None, dummy_keygen).unwrap();
+        let phone = PairedPhone::new("first".into(), "Phone A".into(), &[1; 32], None);
+        let previous = store.commit_pairing(phone.clone()).unwrap();
+        other
+            .upsert_device(PairedPhone::new(
+                "second".into(),
+                "Phone B".into(),
+                &[2; 32],
+                None,
+            ))
+            .unwrap();
+        store.roll_back_pairing(&phone, previous).unwrap();
+        assert_eq!(store.devices().len(), 1);
+        assert_eq!(store.resolve_device(None).unwrap().phone_id, "second");
     }
 
     #[test]

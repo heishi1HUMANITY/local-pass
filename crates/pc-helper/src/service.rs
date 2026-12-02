@@ -17,8 +17,8 @@ use crate::native_messaging::{
 };
 use crate::pairing::{
     acquire_listener, advertised_endpoint, confirm_pair, generate_pairing_params, init_pair_status,
-    make_pair_qr, read_pair_status, run_pairing_listener, DeviceInfoView, PairWorkerInput,
-    StartPairOutcome,
+    make_pair_qr, read_pair_status, remove_legacy_pending, run_pairing_listener, DeviceInfoView,
+    PairWorkerInput, StartPairOutcome,
 };
 
 const PREFERENCES_FILE: &str = "preferences.dat";
@@ -72,6 +72,7 @@ impl PcHelperService {
                 *kp.public_bytes(),
             ))
         })?;
+        remove_legacy_pending(&data_dir)?;
         Ok(Self {
             data_dir,
             allow_dev_localhost,
