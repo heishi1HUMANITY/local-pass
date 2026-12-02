@@ -33,6 +33,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,16 +46,39 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.localpass.app.VaultSessionState
+import com.localpass.app.VaultUnlockSession
 import com.localpass.app.crypto.BackupCrypto
 import com.localpass.app.crypto.zeroize
+import kotlinx.coroutines.flow.StateFlow
+
+private class BackupDraft {
+    var generatedRecoveryKeyDisplay by mutableStateOf<String?>(null)
+    var exportPassphrase by mutableStateOf("")
+    var importRecoveryKeyInput by mutableStateOf("")
+    var importPassphrase by mutableStateOf("")
+    var mergeEntries by mutableStateOf(false)
+
+    fun clear() {
+        generatedRecoveryKeyDisplay = null
+        exportPassphrase = ""
+        importRecoveryKeyInput = ""
+        importPassphrase = ""
+        mergeEntries = false
+    }
+}
+
+private enum class BackupPicker { Export, Import }
+
+private data class PendingBackupPicker(val kind: BackupPicker, val session: VaultUnlockSession)
 
 /**
  * Offline Encrypted Backup (`LPBK\x01\x00`) & Recovery Key management screen
  * using Android Storage Access Framework (SAF) for user-controlled export/import.
  */
 @Composable
-fun BackupRestoreScreen(
-    isVaultUnlocked: Boolean,
+internal fun BackupRestoreScreen(
+    vault: StateFlow<VaultSessionState>,
     statusMessage: String?,
     onExportBackupBytes: (recoveryKey: ByteArray, passphrase: String?) -> ByteArray,
     onImportBackupBytes: (backupBytes: ByteArray, recoveryKey: ByteArray, passphrase: String?, merge: Boolean) -> Int,
@@ -63,21 +89,51 @@ fun BackupRestoreScreen(
     val context = LocalContext.current
     val clipboard = context.getSystemService(ClipboardManager::class.java)
 
-    var generatedRecoveryKeyDisplay by remember { mutableStateOf<String?>(null) }
-    var exportPassphrase by remember { mutableStateOf("") }
+    val vaultState by vault.collectAsState()
+    val session = vaultState.unlockSession
+    val draft = remember(session) { BackupDraft() }
+    var pendingPicker by remember { mutableStateOf<PendingBackupPicker?>(null) }
 
-    var importRecoveryKeyInput by remember { mutableStateOf("") }
-    var importPassphrase by remember { mutableStateOf("") }
-    var mergeEntries by remember { mutableStateOf(false) }
+    // The idle timer can lock the vault while the document picker covers this activity.
+    LaunchedEffect(vault, draft) {
+        vault.collect { state ->
+            if (state.unlockSession !== session) draft.clear()
+        }
+    }
+    DisposableEffect(draft) {
+        onDispose { draft.clear() }
+    }
+
+    fun sessionIsCurrent() = session != null && session === vault.value.unlockSession
+
+    fun takePickerResult(kind: BackupPicker): Boolean {
+        val picker = pendingPicker ?: return false
+        if (picker.kind != kind) return false
+        pendingPicker = null
+        return sessionIsCurrent() && picker.session === session
+    }
+
+    fun launchPicker(kind: BackupPicker, currentSession: VaultUnlockSession, launch: () -> Unit) {
+        if (pendingPicker != null || currentSession !== vault.value.unlockSession) return
+        pendingPicker = PendingBackupPicker(kind, currentSession)
+        try {
+            onFilePickerActive(true)
+            launch()
+        } catch (e: Exception) {
+            pendingPicker = null
+            onFilePickerActive(false)
+            onStatusMessage("Unable to open the backup file picker: ${e.message}")
+        }
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        if (uri == null) {
+        if (!takePickerResult(BackupPicker.Export) || uri == null) {
             onFilePickerActive(false)
             return@rememberLauncherForActivityResult
         }
-        val keyDisplay = generatedRecoveryKeyDisplay
+        val keyDisplay = draft.generatedRecoveryKeyDisplay
         if (keyDisplay == null) {
             onStatusMessage("Generate a Recovery Key before exporting.")
             onFilePickerActive(false)
@@ -88,7 +144,7 @@ fun BackupRestoreScreen(
             try {
                 val backupBytes = onExportBackupBytes(
                     rawKey,
-                    exportPassphrase.ifEmpty { null }
+                    draft.exportPassphrase.ifEmpty { null }
                 )
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(backupBytes)
@@ -107,12 +163,12 @@ fun BackupRestoreScreen(
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri == null) {
+        if (!takePickerResult(BackupPicker.Import) || uri == null) {
             onFilePickerActive(false)
             return@rememberLauncherForActivityResult
         }
         try {
-            val rawKey = BackupCrypto.decodeRecoveryKey(importRecoveryKeyInput)
+            val rawKey = BackupCrypto.decodeRecoveryKey(draft.importRecoveryKeyInput)
             try {
                 val backupBytes = context.contentResolver.openInputStream(uri)?.use { input ->
                     input.readBytes()
@@ -120,8 +176,8 @@ fun BackupRestoreScreen(
                 val count = onImportBackupBytes(
                     backupBytes,
                     rawKey,
-                    importPassphrase.ifEmpty { null },
-                    mergeEntries
+                    draft.importPassphrase.ifEmpty { null },
+                    draft.mergeEntries
                 )
                 onStatusMessage("Restored $count entries from encrypted backup.")
             } finally {
@@ -147,7 +203,7 @@ fun BackupRestoreScreen(
             fontWeight = FontWeight.Bold
         )
 
-        if (!isVaultUnlocked) {
+        if (session == null) {
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.secondaryContainer
@@ -170,6 +226,8 @@ fun BackupRestoreScreen(
             )
         }
 
+        if (session == null) return@Column
+
         // Export section
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
@@ -188,9 +246,10 @@ fun BackupRestoreScreen(
 
                 Button(
                     onClick = {
+                        if (!sessionIsCurrent()) return@Button
                         val raw = BackupCrypto.generateRecoveryKey()
                         try {
-                            generatedRecoveryKeyDisplay = BackupCrypto.encodeRecoveryKey(raw)
+                            draft.generatedRecoveryKeyDisplay = BackupCrypto.encodeRecoveryKey(raw)
                         } finally {
                             raw.zeroize()
                         }
@@ -202,16 +261,19 @@ fun BackupRestoreScreen(
                     Text("Generate New 256-bit Recovery Key")
                 }
 
-                if (generatedRecoveryKeyDisplay != null) {
+                val keyDisplay = draft.generatedRecoveryKeyDisplay
+                if (keyDisplay != null) {
                     Text(
-                        text = generatedRecoveryKeyDisplay!!,
+                        text = keyDisplay,
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold
                     )
                     OutlinedButton(
                         onClick = {
-                            val clip = ClipData.newPlainText("LocalPass Recovery Key", generatedRecoveryKeyDisplay!!)
+                            if (!sessionIsCurrent()) return@OutlinedButton
+                            val currentKey = draft.generatedRecoveryKeyDisplay ?: return@OutlinedButton
+                            val clip = ClipData.newPlainText("LocalPass Recovery Key", currentKey)
                             val sensitive = if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE
                                 else "android.content.extra.IS_SENSITIVE"
                             clip.description.extras = PersistableBundle().apply { putBoolean(sensitive, true) }
@@ -230,8 +292,8 @@ fun BackupRestoreScreen(
                 }
 
                 OutlinedTextField(
-                    value = exportPassphrase,
-                    onValueChange = { exportPassphrase = it },
+                    value = draft.exportPassphrase,
+                    onValueChange = { if (sessionIsCurrent()) draft.exportPassphrase = it },
                     label = { Text("Optional Passphrase (Argon2id)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
@@ -240,10 +302,11 @@ fun BackupRestoreScreen(
 
                 Button(
                     onClick = {
-                        onFilePickerActive(true)
-                        exportLauncher.launch("localpass-backup.lpbk")
+                        launchPicker(BackupPicker.Export, session) {
+                            exportLauncher.launch("localpass-backup.lpbk")
+                        }
                     },
-                    enabled = isVaultUnlocked && generatedRecoveryKeyDisplay != null,
+                    enabled = pendingPicker == null && draft.generatedRecoveryKeyDisplay != null,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.Upload, contentDescription = null)
@@ -265,32 +328,33 @@ fun BackupRestoreScreen(
                     fontWeight = FontWeight.SemiBold
                 )
                 OutlinedTextField(
-                    value = importRecoveryKeyInput,
-                    onValueChange = { importRecoveryKeyInput = it },
+                    value = draft.importRecoveryKeyInput,
+                    onValueChange = { if (sessionIsCurrent()) draft.importRecoveryKeyInput = it },
                     label = { Text("56-char Recovery Key (XXXX-XXXX-...)") },
                     singleLine = false,
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = importPassphrase,
-                    onValueChange = { importPassphrase = it },
+                    value = draft.importPassphrase,
+                    onValueChange = { if (sessionIsCurrent()) draft.importPassphrase = it },
                     label = { Text("Backup Passphrase (if set)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Checkbox(checked = mergeEntries, onCheckedChange = { mergeEntries = it })
-                    Text(if (mergeEntries) "Merge with existing entries" else "Replace existing entries")
+                    Checkbox(checked = draft.mergeEntries, onCheckedChange = { if (sessionIsCurrent()) draft.mergeEntries = it })
+                    Text(if (draft.mergeEntries) "Merge with existing entries" else "Replace existing entries")
                 }
                 Row(modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = {
-                            onFilePickerActive(true)
-                            importLauncher.launch(arrayOf("*/*"))
+                            launchPicker(BackupPicker.Import, session) {
+                                importLauncher.launch(arrayOf("*/*"))
+                            }
                         },
-                        enabled = isVaultUnlocked && importRecoveryKeyInput.isNotBlank(),
+                        enabled = pendingPicker == null && draft.importRecoveryKeyInput.isNotBlank(),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null)

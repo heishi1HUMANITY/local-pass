@@ -52,12 +52,16 @@ internal data class PendingApprovalSession(
     val deferred: CompletableDeferred<FillResponse> = CompletableDeferred()
 )
 
+internal class VaultUnlockSession
+
 internal data class VaultSessionState(
     val initialized: Boolean,
-    val unlocked: Boolean,
+    val unlockSession: VaultUnlockSession?,
     val strongBox: Boolean,
     val entries: List<VaultEntryMetadata>
-)
+) {
+    val unlocked: Boolean get() = unlockSession != null
+}
 
 internal data class ListenerSettings(
     val backgroundListening: Boolean = false,
@@ -130,7 +134,7 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     }
 
     fun refreshVault() {
-        _vault.value = readVaultState()
+        _vault.value = readVaultState(_vault.value.unlockSession)
         recordInteraction()
     }
 
@@ -149,9 +153,9 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         updateListeners()
     }
 
-    private fun readVaultState(): VaultSessionState = VaultSessionState(
+    private fun readVaultState(previousSession: VaultUnlockSession? = null): VaultSessionState = VaultSessionState(
         initialized = vaultRepository.isInitialized(),
-        unlocked = vaultRepository.isUnlocked(),
+        unlockSession = if (vaultRepository.isUnlocked()) previousSession ?: VaultUnlockSession() else null,
         strongBox = keystore.isStrongBoxBacked(),
         entries = if (vaultRepository.isUnlocked()) vaultRepository.listEntries() else emptyList()
     )
