@@ -119,10 +119,11 @@ pub async fn execute_fill(
         return Err(anyhow!("fill response request_id mismatch"));
     }
 
-    let _ = store
-        .lock()
-        .await
-        .update_endpoint(&device.phone_id, endpoint.to_string());
+    let _ = store.lock().await.record_contact(
+        &device.phone_id,
+        endpoint.to_string(),
+        resp.status == FillStatus::Approved,
+    );
 
     match resp.status {
         FillStatus::Approved => {

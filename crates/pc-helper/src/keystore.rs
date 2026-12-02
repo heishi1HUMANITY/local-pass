@@ -23,6 +23,8 @@ pub struct PairedPhone {
     pub phone_pub_b64: String,
     pub last_endpoint: Option<String>,
     pub paired_at: u64,
+    #[serde(default)]
+    pub last_used_at: u64,
 }
 
 impl PairedPhone {
@@ -53,6 +55,7 @@ impl PairedPhone {
             phone_pub_b64: URL_SAFE_NO_PAD.encode(phone_pub),
             last_endpoint,
             paired_at: now_unix_secs(),
+            last_used_at: 0,
         }
     }
 }
@@ -92,54 +95,17 @@ impl PcKeyStore {
         fs::create_dir_all(data_dir)
             .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
         let path = data_dir.join(KEYSTORE_FILENAME);
+        let _lock = lock_keystore(data_dir)?;
 
         if path.exists() {
-            let protected = fs::read(&path)
-                .with_context(|| format!("failed to read keystore {}", path.display()))?;
-            let mut migrate = false;
-            #[cfg(unix)]
-            let payload = if let Some(plaintext) = protected.strip_prefix(LEGACY_MAGIC) {
-                migrate = true;
-                Zeroizing::new(plaintext.to_vec())
-            } else {
-                Zeroizing::new(unprotect_local(data_dir, KEYSTORE_AAD, &protected)?)
-            };
-            #[cfg(windows)]
-            let payload = Zeroizing::new(unprotect_local(data_dir, KEYSTORE_AAD, &protected)?);
-            let plaintext = payload;
-            let disk: KeyStoreDisk = serde_json::from_slice(&plaintext)
-                .context("failed to deserialize protected PC keystore")?;
-            let priv_vec = Zeroizing::new(
-                URL_SAFE_NO_PAD
-                    .decode(&disk.pc_priv_b64)
-                    .context("invalid pc_priv_b64")?,
-            );
-            let pub_vec = URL_SAFE_NO_PAD
-                .decode(&disk.pc_pub_b64)
-                .context("invalid pc_pub_b64")?;
-            if priv_vec.len() != 32 || pub_vec.len() != 32 {
-                return Err(anyhow!("corrupted PC key lengths in keystore"));
-            }
-            let mut pc_priv = Zeroizing::new([0u8; 32]);
-            pc_priv.copy_from_slice(&priv_vec);
-            let mut pc_pub = [0u8; 32];
-            pc_pub.copy_from_slice(&pub_vec);
-
-            let mut store = Self {
-                path,
-                pc_id: disk.pc_id.clone(),
-                pc_name: disk.pc_name.clone(),
-                pc_priv,
-                pc_pub,
-                devices: disk.devices.clone(),
-            };
+            let (mut store, mut save) = Self::read_store(&path)?;
             if let Some(name) = default_pc_name {
                 if !name.trim().is_empty() && name != store.pc_name {
                     store.pc_name = name;
-                    migrate = true;
+                    save = true;
                 }
             }
-            if migrate {
+            if save {
                 store.save()?;
             }
             return Ok(store);
@@ -161,7 +127,67 @@ impl PcKeyStore {
         Ok(store)
     }
 
-    pub fn save(&self) -> Result<()> {
+    fn read_store(path: &Path) -> Result<(Self, bool)> {
+        let data_dir = path.parent().context("missing keystore directory")?;
+        let protected = fs::read(path)
+            .with_context(|| format!("failed to read keystore {}", path.display()))?;
+        #[cfg(unix)]
+        let (payload, migrate) = if let Some(plaintext) = protected.strip_prefix(LEGACY_MAGIC) {
+            (Zeroizing::new(plaintext.to_vec()), true)
+        } else {
+            (
+                Zeroizing::new(unprotect_local(data_dir, KEYSTORE_AAD, &protected)?),
+                false,
+            )
+        };
+        #[cfg(windows)]
+        let (payload, migrate) = (
+            Zeroizing::new(unprotect_local(data_dir, KEYSTORE_AAD, &protected)?),
+            false,
+        );
+        let plaintext = payload;
+        let disk: KeyStoreDisk = serde_json::from_slice(&plaintext)
+            .context("failed to deserialize protected PC keystore")?;
+        let priv_vec = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(&disk.pc_priv_b64)
+                .context("invalid pc_priv_b64")?,
+        );
+        let pub_vec = URL_SAFE_NO_PAD
+            .decode(&disk.pc_pub_b64)
+            .context("invalid pc_pub_b64")?;
+        if priv_vec.len() != 32 || pub_vec.len() != 32 {
+            return Err(anyhow!("corrupted PC key lengths in keystore"));
+        }
+        let mut pc_priv = Zeroizing::new([0u8; 32]);
+        pc_priv.copy_from_slice(&priv_vec);
+        let mut pc_pub = [0u8; 32];
+        pc_pub.copy_from_slice(&pub_vec);
+
+        let store = Self {
+            path: path.to_path_buf(),
+            pc_id: disk.pc_id.clone(),
+            pc_name: disk.pc_name.clone(),
+            pc_priv,
+            pc_pub,
+            devices: disk.devices.clone(),
+        };
+        Ok((store, migrate))
+    }
+
+    fn mutate<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<(T, bool)>) -> Result<T> {
+        let data_dir = self.path.parent().context("missing keystore directory")?;
+        let _lock = lock_keystore(data_dir)?;
+        let (mut current, migrate) = Self::read_store(&self.path)?;
+        let (result, changed) = op(&mut current)?;
+        if changed || migrate {
+            current.save()?;
+        }
+        *self = current;
+        Ok(result)
+    }
+
+    fn save(&self) -> Result<()> {
         let disk = KeyStoreDisk {
             version: 1,
             pc_id: self.pc_id.clone(),
@@ -192,8 +218,11 @@ impl PcKeyStore {
         if trimmed.is_empty() || trimmed.len() > 64 {
             return Err(anyhow!("pc_name must be 1..64 characters"));
         }
-        self.pc_name = trimmed.to_string();
-        self.save()
+        self.mutate(|current| {
+            let changed = current.pc_name != trimmed;
+            current.pc_name = trimmed.to_owned();
+            Ok(((), changed))
+        })
     }
 
     pub fn pc_priv(&self) -> &[u8; 32] {
@@ -213,40 +242,62 @@ impl PcKeyStore {
     }
 
     pub fn upsert_device(&mut self, phone: PairedPhone) -> Result<()> {
-        if let Some(existing) = self
-            .devices
-            .iter_mut()
-            .find(|d| d.phone_id == phone.phone_id)
-        {
-            anyhow::ensure!(
-                existing.phone_pub_b64 == phone.phone_pub_b64,
-                "phone ID already registered to a different key; remove it before pairing again"
-            );
-            *existing = phone;
-        } else {
-            self.devices.push(phone);
-        }
-        self.save()
+        self.mutate(|current| {
+            if let Some(existing) = current.devices.iter_mut().find(|device| device.phone_id == phone.phone_id) {
+                anyhow::ensure!(existing.phone_pub_b64 == phone.phone_pub_b64,
+                    "phone ID already registered to a different key; remove it before pairing again");
+                *existing = phone;
+            } else {
+                current.devices.push(phone);
+            }
+            Ok(((), true))
+        })
     }
 
     pub fn update_endpoint(&mut self, phone_id: &str, endpoint: String) -> Result<()> {
-        if let Some(existing) = self.devices.iter_mut().find(|d| d.phone_id == phone_id) {
-            if existing.last_endpoint.as_deref() != Some(endpoint.as_str()) {
-                existing.last_endpoint = Some(endpoint);
-                self.save()?;
+        self.record_contact(phone_id, endpoint, false)
+    }
+
+    pub fn record_contact(
+        &mut self,
+        phone_id: &str,
+        endpoint: String,
+        approved: bool,
+    ) -> Result<()> {
+        let Some(expected_pub) = self
+            .devices
+            .iter()
+            .find(|d| d.phone_id == phone_id)
+            .map(|d| d.phone_pub_b64.clone())
+        else {
+            return Ok(());
+        };
+        self.mutate(|current| {
+            let Some(device) = current
+                .devices
+                .iter_mut()
+                .find(|d| d.phone_id == phone_id && d.phone_pub_b64 == expected_pub)
+            else {
+                return Ok(((), false));
+            };
+            let now = now_unix_secs();
+            let changed = device.last_endpoint.as_deref() != Some(&endpoint)
+                || (approved && device.last_used_at != now);
+            device.last_endpoint = Some(endpoint);
+            if approved {
+                device.last_used_at = now;
             }
-        }
-        Ok(())
+            Ok(((), changed))
+        })
     }
 
     pub fn remove_device(&mut self, phone_id: &str) -> Result<bool> {
-        let before = self.devices.len();
-        self.devices.retain(|d| d.phone_id != phone_id);
-        let removed = self.devices.len() < before;
-        if removed {
-            self.save()?;
-        }
-        Ok(removed)
+        self.mutate(|current| {
+            let before = current.devices.len();
+            current.devices.retain(|d| d.phone_id != phone_id);
+            let removed = current.devices.len() != before;
+            Ok((removed, removed))
+        })
     }
 
     pub fn resolve_device(&self, phone_id: Option<&str>) -> Result<&PairedPhone> {
@@ -257,19 +308,26 @@ impl PcKeyStore {
                 .find(|d| d.phone_id == id)
                 .ok_or_else(|| anyhow!("paired phone '{}' not found", id));
         }
-        match self.devices.len() {
-            0 => Err(anyhow!("no paired phones; pair a phone first")),
-            1 => Ok(&self.devices[0]),
-            n => Err(anyhow!(
-                "{} phones are paired; specify phone_id explicitly",
-                n
-            )),
-        }
+        self.devices
+            .iter()
+            .max_by_key(|device| device.paired_at.max(device.last_used_at))
+            .ok_or_else(|| anyhow!("no paired phones; pair a phone first"))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+fn lock_keystore(data_dir: &Path) -> Result<fs::File> {
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join(".pc-keystore.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 pub fn default_data_dir() -> PathBuf {

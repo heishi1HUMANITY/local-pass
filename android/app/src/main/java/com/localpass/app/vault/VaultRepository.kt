@@ -139,18 +139,40 @@ class VaultRepository(private val vaultDir: File) {
     }
 
     @Synchronized
+    fun findMatchingEntries(
+        dek: ByteArray,
+        requestOrigin: CanonicalOrigin,
+        allowDevLocalhost: Boolean = false
+    ): List<VaultEntryMetadata> = matchingEntries(dek, requestOrigin, allowDevLocalhost).map(StoredEntry::metadata)
+
+    @Synchronized
+    fun releaseCredential(
+        dek: ByteArray,
+        requestOrigin: CanonicalOrigin,
+        entryId: String,
+        allowDevLocalhost: Boolean = false
+    ): VaultEntrySecret? = matchingEntries(dek, requestOrigin, allowDevLocalhost)
+        .firstOrNull { it.metadata.entryId == entryId }?.let { decryptEntry(dek, it) }
+
+    @Synchronized
     fun releaseSingleCredential(
         dek: ByteArray,
         requestOrigin: CanonicalOrigin,
         allowDevLocalhost: Boolean = false
     ): Pair<VaultEntryMetadata, VaultEntrySecret>? {
-        val entries = if (unlockedDek != null) unlockedEntries else loadEntries(dek)
-        val match = entries.firstOrNull { it.metadata.canonicalOrigin == requestOrigin.canonicalString }
-            ?: entries.firstOrNull {
-                OriginMatcher.matchesEntry(requestOrigin, it.metadata.canonicalOrigin,
-                    it.metadata.allowSubdomains, allowDevLocalhost)
-            } ?: return null
+        val match = matchingEntries(dek, requestOrigin, allowDevLocalhost).firstOrNull() ?: return null
         return match.metadata to decryptEntry(dek, match)
+    }
+
+    private fun matchingEntries(
+        dek: ByteArray, requestOrigin: CanonicalOrigin, allowDevLocalhost: Boolean
+    ): List<StoredEntry> {
+        if (requestOrigin.scheme == "http" && !allowDevLocalhost) return emptyList()
+        val entries = if (unlockedDek != null) unlockedEntries else loadEntries(dek)
+        return entries.filter {
+            OriginMatcher.matchesEntry(requestOrigin, it.metadata.canonicalOrigin,
+                it.metadata.allowSubdomains, allowDevLocalhost)
+        }.sortedBy { it.metadata.canonicalOrigin != requestOrigin.canonicalString }
     }
 
     private fun decryptEntry(dek: ByteArray, entry: StoredEntry): VaultEntrySecret {

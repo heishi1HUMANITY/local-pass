@@ -70,6 +70,15 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
                 totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
             })
             .unwrap();
+        vault
+            .add_entry(NewVaultEntry {
+                origin: "https://xn--pple-43d.com".into(),
+                username: "other-account".into(),
+                secret: "other-secret".into(),
+                totp_secret: None,
+                allow_subdomains: false,
+            })
+            .unwrap();
     }
 
     // 1. Pair PC and Phone-Sim
@@ -170,6 +179,40 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
     let decide_body = serde_json::json!({ "id": pending_id, "decision": "approve" }).to_string();
     let decide_resp = http_request(ui_addr, "POST", "/api/decide", &decide_body, csrf).await;
     assert!(decide_resp.contains("true"));
+
+    let (selection_id, account_id) =
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let body = http_request(ui_addr, "GET", "/api/pending", "", "").await;
+                let items: serde_json::Value = serde_json::from_str(&body).unwrap();
+                if let Some(accounts) = items[0]["accounts"]
+                    .as_array()
+                    .filter(|accounts| accounts.len() == 2)
+                {
+                    let chosen = accounts
+                        .iter()
+                        .find(|account| account["username"] == "bob@idn")
+                        .unwrap();
+                    break (
+                        items[0]["id"].as_str().unwrap().to_owned(),
+                        chosen["id"].as_str().unwrap().to_owned(),
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    let html = http_request(ui_addr, "GET", "/", "", "").await;
+    assert!(html.contains("name=\"account_id\"") && html.contains("other-account"));
+    let selection =
+        serde_json::json!({ "id": selection_id, "decision": "approve", "account_id": account_id })
+            .to_string();
+    assert!(
+        http_request(ui_addr, "POST", "/api/decide", &selection, csrf)
+            .await
+            .contains("true")
+    );
 
     let fill_resp = fill_task.await.unwrap();
     assert!(fill_resp.ok);

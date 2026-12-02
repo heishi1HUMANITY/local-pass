@@ -18,6 +18,17 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountChoice {
+    pub id: String,
+    pub username: String,
+}
+
+pub struct ApprovalSelection {
+    pub decision: ApprovalDecision,
+    pub account_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingApprovalInput {
     pub pc_name: String,
@@ -26,6 +37,7 @@ pub struct PendingApprovalInput {
     pub action: String,
     pub idn_warning: bool,
     pub raw_host: String,
+    pub accounts: Vec<AccountChoice>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,11 +49,12 @@ pub struct PendingApprovalView {
     pub action: String,
     pub idn_warning: bool,
     pub raw_host: String,
+    pub accounts: Vec<AccountChoice>,
 }
 
 struct PendingEntry {
     view: PendingApprovalView,
-    tx: oneshot::Sender<ApprovalDecision>,
+    tx: oneshot::Sender<ApprovalSelection>,
 }
 
 #[derive(Clone, Default)]
@@ -63,7 +76,7 @@ impl ApprovalQueue {
     pub async fn enqueue(
         &self,
         input: PendingApprovalInput,
-    ) -> (String, oneshot::Receiver<ApprovalDecision>) {
+    ) -> (String, oneshot::Receiver<ApprovalSelection>) {
         let id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         let entry = PendingEntry {
@@ -75,6 +88,7 @@ impl ApprovalQueue {
                 action: input.action,
                 idn_warning: input.idn_warning,
                 raw_host: input.raw_host,
+                accounts: input.accounts,
             },
             tx,
         };
@@ -91,15 +105,24 @@ impl ApprovalQueue {
             .collect()
     }
 
-    pub async fn decide(&self, id: &str, decision: ApprovalDecision) -> bool {
+    pub async fn decide(&self, id: &str, selection: ApprovalSelection) -> bool {
         let mut guard = self.inner.lock().await;
-        if let Some(pos) = guard.iter().position(|e| e.view.id == id) {
-            if let Some(entry) = guard.remove(pos) {
-                let _ = entry.tx.send(decision);
-                return true;
+        let Some(pos) = guard.iter().position(|entry| entry.view.id == id) else {
+            return false;
+        };
+        let accounts = &guard[pos].view.accounts;
+        if selection.decision == ApprovalDecision::Approve {
+            let valid = match selection.account_id.as_ref() {
+                Some(id) => accounts.iter().any(|account| account.id == *id),
+                None => accounts.is_empty(),
+            };
+            if !valid {
+                return false;
             }
         }
-        false
+        guard
+            .remove(pos)
+            .is_some_and(|entry| entry.tx.send(selection).is_ok())
     }
 
     pub async fn cancel(&self, id: &str) {
@@ -263,7 +286,19 @@ async fn handle_http_conn(
             } else {
                 ApprovalDecision::Deny
             };
-            let _ = queue.decide(id, decision).await;
+            let account_id = params
+                .iter()
+                .find(|(key, _)| key == "account_id")
+                .map(|(_, value)| value.clone());
+            let _ = queue
+                .decide(
+                    id,
+                    ApprovalSelection {
+                        decision,
+                        account_id,
+                    },
+                )
+                .await;
             let resp = "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             stream.write_all(resp.as_bytes()).await?;
         }
@@ -281,9 +316,18 @@ async fn handle_http_conn(
             struct ApiDecision {
                 id: String,
                 decision: ApprovalDecision,
+                account_id: Option<String>,
             }
             if let Ok(req) = serde_json::from_str::<ApiDecision>(body) {
-                let resolved = queue.decide(&req.id, req.decision).await;
+                let resolved = queue
+                    .decide(
+                        &req.id,
+                        ApprovalSelection {
+                            decision: req.decision,
+                            account_id: req.account_id,
+                        },
+                    )
+                    .await;
                 let json = serde_json::json!({ "resolved": resolved }).to_string();
                 write_http(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
             } else {
@@ -372,6 +416,11 @@ fn html_escape(s: &str) -> String {
 }
 
 fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
+    let refresh = if pending.iter().any(|item| !item.accounts.is_empty()) {
+        ""
+    } else {
+        r#"<meta http-equiv="refresh" content="2" />"#
+    };
     let mut cards = String::new();
     if pending.is_empty() {
         cards.push_str(
@@ -387,6 +436,17 @@ fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
             } else {
                 String::new()
             };
+            let mut account_controls = String::new();
+            if !item.accounts.is_empty() {
+                account_controls.push_str("<fieldset><legend>Select an account</legend>");
+                for account in &item.accounts {
+                    account_controls.push_str(&format!(
+                        r#"<label><input type="radio" name="account_id" value="{}" required />{}</label><br />"#,
+                        html_escape(&account.id), html_escape(&account.username),
+                    ));
+                }
+                account_controls.push_str("</fieldset>");
+            }
             cards.push_str(&format!(
                 r#"<div class="card">
   {warning_banner}
@@ -397,8 +457,9 @@ fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
   <form method="POST" action="/decision" class="actions">
     <input type="hidden" name="csrf" value="{csrf}" />
     <input type="hidden" name="id" value="{id}" />
+    {account_controls}
     <button type="submit" name="action" value="approve" class="btn approve">Approve</button>
-    <button type="submit" name="action" value="deny" class="btn deny">Deny</button>
+    <button type="submit" name="action" value="deny" class="btn deny" formnovalidate>Deny</button>
   </form>
 </div>"#,
                 warning_banner = warning_banner,
@@ -416,7 +477,7 @@ fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="refresh" content="2" />
+{refresh}
 <title>LocalPass Phone Approval Gate</title>
 <style>
   body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }}

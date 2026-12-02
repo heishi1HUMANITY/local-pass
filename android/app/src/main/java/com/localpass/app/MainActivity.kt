@@ -10,11 +10,17 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -26,6 +32,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
@@ -46,7 +55,13 @@ import com.localpass.app.ui.VaultScreen
 import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PendingPairingHandshake
 import com.localpass.app.vault.VaultRepository
+import com.localpass.app.vault.VaultEntryMetadata
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withContext
 import javax.crypto.Cipher
 
 class MainActivity : FragmentActivity() {
@@ -57,6 +72,12 @@ class MainActivity : FragmentActivity() {
     private val pairingStore get() = runtime.pairingStore
     private val pendingApproval get() = runtime.pendingApproval.value
     private var biometricsInProgress: PendingApprovalSession? = null
+    private data class AccountSelection(
+        val session: PendingApprovalSession,
+        val entries: List<VaultEntryMetadata>,
+        val selected: CompletableDeferred<String?> = CompletableDeferred()
+    )
+    private var accountSelection by mutableStateOf<AccountSelection?>(null)
     private var pickingBackupFile = false
 
     private var activeTab by mutableIntStateOf(0)
@@ -102,6 +123,25 @@ class MainActivity : FragmentActivity() {
                             requestId = activeApproval.request.requestId, status = FillStatus.DENIED, error = "Denied by user"
                         )) }
                     )
+                    accountSelection?.takeIf { it.session === activeApproval }?.let { selection ->
+                        AlertDialog(
+                            onDismissRequest = { selection.selected.complete(null) },
+                            title = { Text("Select an account") },
+                            text = {
+                                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                                    selection.entries.forEachIndexed { index, entry ->
+                                        TextButton(onClick = { selection.selected.complete(entry.entryId) }) {
+                                            Text(entry.username.ifBlank { "Account ${index + 1}" })
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { selection.selected.complete(null) }) { Text("Cancel") }
+                            },
+                            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
+                        )
+                    }
                 } else {
                     Scaffold(
                         bottomBar = {
@@ -252,113 +292,96 @@ class MainActivity : FragmentActivity() {
 
     private fun handleApproveFill(session: PendingApprovalSession) {
         if (pendingApproval !== session || !session.deferred.isActive || biometricsInProgress === session) return
-        val req = session.request
-        val canonical = session.canonicalOrigin
+        val requestId = session.request.requestId
         val wrappedDek = vaultRepository.readWrappedDek()
         if (wrappedDek == null) {
-            session.deferred.complete(
-                FillResponse(
-                    requestId = req.requestId,
-                    status = FillStatus.NOT_FOUND,
-                    error = "Vault not initialized"
-                )
-            )
+            session.deferred.complete(FillResponse(requestId, FillStatus.NOT_FOUND, error = "Vault not initialized"))
             return
         }
-
         val cipher = try {
             keystoreManager.createUnwrapCipher(wrappedDek)
-        } catch (e: Exception) {
-            session.deferred.complete(
-                FillResponse(
-                    requestId = req.requestId,
-                    status = FillStatus.DENIED,
-                    error = "Keystore key error: ${e.message}"
-                )
-            )
+        } catch (_: Exception) {
+            session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = "Vault key unavailable"))
             return
         }
 
         biometricsInProgress = session
         authenticateBiometric(
             title = "Approve Autofill",
-            subtitle = "${session.ui.pcName} → ${canonical.canonicalString}",
+            subtitle = "${session.ui.pcName} → ${session.canonicalOrigin.canonicalString}",
             cipher = cipher,
-            onAuthenticated = { authCipher ->
-                if (biometricsInProgress === session) biometricsInProgress = null
-                if (pendingApproval !== session || !session.deferred.isActive) return@authenticateBiometric
-                if (canonical.scheme == "http" && !runtime.settings.value.allowDevLocalhost) {
-                    session.deferred.complete(FillResponse(req.requestId, FillStatus.DENIED, error = "Development mode expired"))
-                    return@authenticateBiometric
-                }
-                val dek = try {
-                    keystoreManager.unwrapDek(authCipher, wrappedDek)
-                } catch (_: Exception) {
-                    session.deferred.complete(FillResponse(req.requestId, FillStatus.DENIED, error = "Vault key unavailable"))
-                    return@authenticateBiometric
-                }
-                try {
-                    val match = vaultRepository.releaseSingleCredential(dek, canonical, runtime.settings.value.allowDevLocalhost)
-                    if (match == null) {
-                        session.deferred.complete(
-                            FillResponse(
-                                requestId = req.requestId,
-                                status = FillStatus.NOT_FOUND,
-                                error = "No credential for ${canonical.canonicalString}"
-                            )
-                        )
-                    } else {
-                        val (_, secret) = match
-                        val releasedSecret = when (req.action) {
-                            FillAction.LOGIN -> secret.secret
-                            FillAction.TOTP -> {
-                                val code = secret.totpSecret?.let {
-                                    try {
-                                        VaultRepository.generateTotpCode(it)
-                                    } catch (_: IllegalArgumentException) {
-                                        null
-                                    }
-                                }
-                                if (code == null) {
-                                    session.deferred.complete(
-                                        FillResponse(
-                                            requestId = req.requestId,
-                                            status = FillStatus.NOT_FOUND,
-                                            error = "No TOTP secret configured"
-                                        )
-                                    )
-                                    return@authenticateBiometric
-                                }
-                                code
-                            }
+            onAuthenticated = { activated ->
+                lifecycleScope.launch {
+                    try {
+                        if (pendingApproval !== session || !session.deferred.isActive) return@launch
+                        val dek = keystoreManager.unwrapDek(activated, wrappedDek)
+                        try {
+                            session.deferred.complete(selectAndRelease(session, dek))
+                        } finally {
+                            dek.zeroize()
                         }
-                        session.deferred.complete(
-                            FillResponse(
-                                requestId = req.requestId,
-                                status = FillStatus.APPROVED,
-                                credential = CredentialPayload(
-                                    username = if (req.action == FillAction.TOTP) "" else secret.username,
-                                    secret = releasedSecret,
-                                    maxUseTtlMs = CredentialPayload.DEFAULT_MAX_USE_TTL_MS
-                                )
-                            )
-                        )
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = "Vault unavailable"))
+                    } finally {
+                        if (biometricsInProgress === session) biometricsInProgress = null
                     }
-                } finally {
-                    dek.zeroize()
                 }
             },
-            onError = { err ->
+            onError = { error ->
                 if (biometricsInProgress === session) biometricsInProgress = null
-                session.deferred.complete(
-                    FillResponse(
-                        requestId = req.requestId,
-                        status = FillStatus.DENIED,
-                        error = err
-                    )
-                )
+                session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = error))
             }
         )
+    }
+
+    private suspend fun selectAndRelease(session: PendingApprovalSession, dek: ByteArray): FillResponse {
+        val requestId = session.request.requestId
+        val origin = session.canonicalOrigin
+        val totp = session.request.action == FillAction.TOTP
+        val allowDev = runtime.settings.value.allowDevLocalhost
+        if (origin.scheme == "http" && !allowDev) {
+            return FillResponse(requestId, FillStatus.DENIED, error = "Development mode expired")
+        }
+        val matches = withContext(Dispatchers.IO) {
+            vaultRepository.findMatchingEntries(dek, origin, allowDev).filter { !totp || it.hasTotp }
+        }
+        val target = when (matches.size) {
+            0 -> return FillResponse(requestId, FillStatus.NOT_FOUND)
+            1 -> matches.single().entryId
+            else -> {
+                val selection = AccountSelection(session, matches)
+                accountSelection = selection
+                try {
+                    select<String?> {
+                        selection.selected.onAwait { it }
+                        session.deferred.onJoin { null }
+                    }
+                } finally {
+                    if (accountSelection === selection) accountSelection = null
+                    selection.selected.cancel()
+                } ?: return FillResponse(requestId, FillStatus.DENIED, error = "Account selection cancelled")
+            }
+        }
+        if (pendingApproval !== session || !session.deferred.isActive) {
+            return FillResponse(requestId, FillStatus.EXPIRED)
+        }
+        val secret = withContext(Dispatchers.IO) {
+            vaultRepository.releaseCredential(dek, origin, target, runtime.settings.value.allowDevLocalhost)
+        } ?: return FillResponse(requestId, FillStatus.NOT_FOUND)
+        val value = if (totp) {
+            try {
+                secret.totpSecret?.let { VaultRepository.generateTotpCode(it) }
+            } catch (_: IllegalArgumentException) {
+                null
+            } ?: return FillResponse(requestId, FillStatus.NOT_FOUND, error = "No valid TOTP seed")
+        } else secret.secret
+        return FillResponse(requestId, FillStatus.APPROVED, credential = CredentialPayload(
+            username = if (totp) "" else secret.username,
+            secret = value,
+            maxUseTtlMs = CredentialPayload.DEFAULT_MAX_USE_TTL_MS
+        ))
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
