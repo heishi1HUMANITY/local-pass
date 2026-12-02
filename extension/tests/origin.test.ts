@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -121,4 +122,29 @@ test("validateFrameOrigin allows same-origin and rejects cross-origin or opaque 
   });
   assert.equal(opaque.ok, false);
   if (!opaque.ok) assert.equal(opaque.errorCode, "ORIGIN_MISMATCH");
+});
+
+test("validates shared origin normalization vectors", () => {
+  const vectors = JSON.parse(readFileSync("../spec/test-vectors.json", "utf8")) as {
+    origin_validation: {
+      name: string;
+      origin: string;
+      top_level_origin: string;
+      allow_dev_localhost: boolean;
+      expected_valid: boolean;
+      expected_canonical: string | null;
+      expected_idn_warning: boolean;
+    }[];
+  };
+  for (const vector of vectors.origin_validation) {
+    const options = { allowDevLocalhost: vector.allow_dev_localhost };
+    const origin = validateOriginString(vector.origin, options);
+    const top = validateOriginString(vector.top_level_origin, options);
+    const valid = origin.ok && top.ok && origin.origin === top.origin;
+    assert.equal(valid, vector.expected_valid, vector.name);
+    if (valid) {
+      assert.equal(origin.origin, vector.expected_canonical, vector.name);
+      assert.equal(origin.idnWarning, vector.expected_idn_warning, vector.name);
+    }
+  }
 });

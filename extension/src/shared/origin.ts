@@ -164,7 +164,7 @@ export function parseCanonicalOrigin(
   }
 
   const asciiHost = parsed.hostname.toLowerCase();
-  if (!asciiHost) {
+  if (!asciiHost || asciiHost.endsWith('.')) {
     return {
       ok: false,
       errorCode: "INVALID_URL",

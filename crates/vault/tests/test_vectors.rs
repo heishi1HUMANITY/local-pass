@@ -274,7 +274,7 @@ fn build_vectors() -> TestVectors {
         OfflineBackup::export_deterministic(&snapshot, &rk, Some(pw), salt2, nonce2).unwrap();
 
     // 7. Origin validation cases
-    let origin_cases = vec![
+    let mut origin_cases = vec![
         OriginValidationCase {
             name: "canonical_https_default_port_trailing_slash".into(),
             origin: "HTTPS://Accounts.Example.COM:443/".into(),
@@ -406,6 +406,142 @@ fn build_vectors() -> TestVectors {
             expected_error_kind: None,
         },
     ];
+
+    for (name, origin, entry, expected_match) in [
+        (
+            "workers_public_suffix",
+            "https://Alice.workers.dev",
+            "https://workers.dev",
+            false,
+        ),
+        (
+            "workers_tenant_subdomain",
+            "https://blog.alice.workers.dev",
+            "https://alice.workers.dev",
+            true,
+        ),
+        (
+            "vercel_public_suffix",
+            "https://app.vercel.app",
+            "https://vercel.app",
+            false,
+        ),
+        (
+            "run_app_public_suffix",
+            "https://app.run.app",
+            "https://run.app",
+            false,
+        ),
+        (
+            "onrender_public_suffix",
+            "https://app.onrender.com",
+            "https://onrender.com",
+            false,
+        ),
+        (
+            "s3_regional_public_suffix",
+            "https://bucket.s3.us-east-2.amazonaws.com",
+            "https://s3.us-east-2.amazonaws.com",
+            false,
+        ),
+        (
+            "registrable_parent_crosses_private_boundary",
+            "https://bucket.s3.us-east-2.amazonaws.com",
+            "https://amazonaws.com",
+            false,
+        ),
+        (
+            "tokyo_public_suffix",
+            "https://city.tokyo.jp",
+            "https://tokyo.jp",
+            false,
+        ),
+        (
+            "ck_wildcard_public_suffix",
+            "https://login.example.ck",
+            "https://example.ck",
+            false,
+        ),
+        (
+            "ck_wildcard_exception",
+            "https://login.www.ck",
+            "https://www.ck",
+            true,
+        ),
+        (
+            "kawasaki_wildcard_exception",
+            "https://login.city.kawasaki.jp",
+            "https://city.kawasaki.jp",
+            true,
+        ),
+        (
+            "subdomain_localhost_not_registrable",
+            "https://login.project.localhost",
+            "https://project.localhost",
+            false,
+        ),
+        (
+            "mdns_local_not_registrable",
+            "https://login.project.local",
+            "https://project.local",
+            false,
+        ),
+    ] {
+        origin_cases.push(OriginValidationCase {
+            name: name.into(),
+            origin: origin.into(),
+            top_level_origin: origin.into(),
+            allow_dev_localhost: false,
+            entry_origin: Some(entry.into()),
+            allow_subdomains: true,
+            expected_valid: true,
+            expected_canonical: Some(origin.to_ascii_lowercase()),
+            expected_idn_warning: false,
+            expected_matches_entry: Some(expected_match),
+            expected_error_kind: None,
+        });
+    }
+    for (name, origin, canonical, idn) in [
+        ("trailing_dot_invalid", "https://example.com.", None, false),
+        (
+            "unicode_trailing_dot_invalid",
+            "https://example.com\u{3002}",
+            None,
+            false,
+        ),
+        (
+            "uts46_nontransitional_sharp_s",
+            "https://fa\u{00df}.de:8443",
+            Some("https://xn--fa-hia.de:8443"),
+            true,
+        ),
+        (
+            "uts46_width_mapping",
+            "https://\u{ff25}xample.com",
+            Some("https://example.com"),
+            false,
+        ),
+        (
+            "uts46_context_joiner_invalid",
+            "https://a\u{200d}b.com",
+            None,
+            false,
+        ),
+    ] {
+        origin_cases.push(OriginValidationCase {
+            name: name.into(),
+            origin: origin.into(),
+            top_level_origin: origin.into(),
+            allow_dev_localhost: false,
+            entry_origin: None,
+            allow_subdomains: false,
+            expected_valid: canonical.is_some(),
+            expected_canonical: canonical.map(str::to_owned),
+            expected_idn_warning: idn,
+            expected_matches_entry: None,
+            expected_error_kind: canonical.is_none().then(|| "InvalidOrigin".into()),
+        });
+    }
 
     TestVectors {
         version: 1,

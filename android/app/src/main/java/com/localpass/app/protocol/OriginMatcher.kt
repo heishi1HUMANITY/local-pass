@@ -1,8 +1,20 @@
 package com.localpass.app.protocol
 
-import java.net.IDN
+import com.ibm.icu.text.IDNA
 import java.net.URI
 import java.util.Locale
+
+private val uts46 = IDNA.getUTS46Instance(
+    IDNA.USE_STD3_RULES or IDNA.CHECK_BIDI or IDNA.CHECK_CONTEXTJ or
+        IDNA.NONTRANSITIONAL_TO_ASCII or IDNA.NONTRANSITIONAL_TO_UNICODE
+)
+
+private fun domainToAscii(host: String): String {
+    val info = IDNA.Info()
+    val result = uts46.nameToASCII(host, StringBuilder(), info)
+    require(!info.hasErrors()) { "Invalid DNS name" }
+    return result.toString().lowercase(Locale.ROOT)
+}
 
 data class CanonicalOrigin(
     val scheme: String,
@@ -24,7 +36,7 @@ data class CanonicalOrigin(
         get() = port ?: defaultPortForScheme(scheme)
 
     val unicodeHost: String
-        get() = if (asciiHost.startsWith("[")) asciiHost else IDN.toUnicode(asciiHost)
+        get() = if (asciiHost.startsWith("[")) asciiHost else uts46.nameToUnicode(asciiHost, StringBuilder(), IDNA.Info()).toString()
 
     companion object {
         fun defaultPortForScheme(scheme: String): Int = when (scheme) {
@@ -47,20 +59,26 @@ sealed class OriginValidationResult {
 object OriginMatcher {
     private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
-    // Common multi-label public suffixes to guard eTLD+1 subdomain matching
-    private val MULTI_LABEL_PUBLIC_SUFFIXES = setOf(
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
-        "com.au", "net.au", "org.au", "edu.au", "gov.au",
-        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-        "co.kr", "or.kr", "ne.kr",
-        "com.cn", "net.cn", "org.cn", "gov.cn",
-        "com.br", "net.br", "org.br",
-        "co.in", "net.in", "org.in",
-        "co.nz", "org.nz", "net.nz",
-        "co.za", "org.za",
-        "github.io", "gitlab.io", "pages.dev", "web.app", "firebaseapp.com",
-        "herokuapp.com", "appspot.com", "cloudfront.net", "s3.amazonaws.com"
+    private data class PublicSuffixRules(
+        val exact: MutableSet<String> = HashSet(),
+        val wildcard: MutableSet<String> = HashSet(),
+        val exception: MutableSet<String> = HashSet()
     )
+
+    private val publicSuffixRules by lazy {
+        val rules = PublicSuffixRules()
+        checkNotNull(OriginMatcher::class.java.getResourceAsStream("/public_suffix_list.dat"))
+            .bufferedReader(Charsets.UTF_8).useLines { lines ->
+                lines.map(String::trim).filter { it.isNotEmpty() && !it.startsWith("//") }.forEach { line ->
+                    when {
+                        line.startsWith("*.") -> rules.wildcard.add(domainToAscii(line.drop(2)))
+                        line.startsWith("!") -> rules.exception.add(domainToAscii(line.drop(1)))
+                        else -> rules.exact.add(domainToAscii(line))
+                    }
+                }
+            }
+        rules
+    }
 
     fun canonicalize(
         rawOrigin: String,
@@ -135,7 +153,7 @@ object OriginMatcher {
             if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
                 rawHost.lowercase(Locale.US)
             } else {
-                IDN.toASCII(rawHost, IDN.ALLOW_UNASSIGNED).lowercase(Locale.US)
+                domainToAscii(rawHost)
             }
         } catch (e: Exception) {
             return OriginValidationResult.Rejected(
@@ -168,8 +186,15 @@ object OriginMatcher {
             }
         }
 
-        val port = uri.port
-        if (port < -1 || port == 0 || port > 65535) {
+        val authority = uri.rawAuthority.orEmpty()
+        val rawPort = authority.substringAfter(rawHost, "")
+        val port = when {
+            rawPort.isEmpty() || rawPort == ":" -> -1
+            rawPort.startsWith(":") && rawPort.drop(1).all { it in '0'..'9' } ->
+                rawPort.drop(1).toIntOrNull() ?: -2
+            else -> -2
+        }
+        if (port < -1 || port > 65535) {
             return OriginValidationResult.Rejected("Invalid port $port", FillStatus.ORIGIN_MISMATCH)
         }
         val defaultPort = CanonicalOrigin.defaultPortForScheme(scheme)
@@ -248,42 +273,34 @@ object OriginMatcher {
             return false
         }
 
-        if (!isRegistrableDomain(entry.asciiHost)) {
-            return false
-        }
-
-        return requestOrigin.asciiHost.endsWith(".${entry.asciiHost}")
+        val domain = registrableDomain(entry.asciiHost) ?: return false
+        return registrableDomain(requestOrigin.asciiHost) == domain &&
+            requestOrigin.asciiHost.endsWith(".${entry.asciiHost}")
     }
 
-    /**
-     * Returns true if [asciiHost] is at least an eTLD+1 registrable domain
-     * (not an IP literal, not localhost, and not a bare public suffix).
-     */
-    fun isRegistrableDomain(asciiHost: String): Boolean {
-        if (asciiHost.startsWith("[") || IPV4_REGEX.matches(asciiHost)) {
-            return false
-        }
-        if (asciiHost == "localhost") {
-            return false
-        }
-        val labels = asciiHost.split('.')
-        if (labels.size < 2 || labels.any { it.isEmpty() }) {
-            return false
-        }
-        if (asciiHost in MULTI_LABEL_PUBLIC_SUFFIXES) {
-            return false
-        }
-        val lastTwo = "${labels[labels.size - 2]}.${labels[labels.size - 1]}"
-        if (lastTwo in MULTI_LABEL_PUBLIC_SUFFIXES && labels.size < 3) {
-            return false
-        }
-        if (labels.size >= 3) {
-            val lastThree = "${labels[labels.size - 3]}.$lastTwo"
-            if (lastThree in MULTI_LABEL_PUBLIC_SUFFIXES && labels.size < 4) {
-                return false
+    fun isRegistrableDomain(asciiHost: String): Boolean =
+        registrableDomain(asciiHost.lowercase(Locale.ROOT)) != null
+
+    private fun registrableDomain(host: String): String? {
+        if (host.startsWith("[") || IPV4_REGEX.matches(host) || host.endsWith(".localhost") ||
+            host.endsWith(".local") || host.split('.').any(String::isEmpty)) return null
+
+        var suffix = host
+        var previous: String? = null
+        var best: String? = null
+        var matched = false
+        val rules = publicSuffixRules
+        while (true) {
+            val next = suffix.substringAfter('.', "")
+            if (suffix in rules.exception) return suffix
+            if (!matched && (suffix in rules.exact || next in rules.wildcard || next.isEmpty())) {
+                best = previous
+                matched = true
             }
+            if (next.isEmpty()) return best
+            previous = suffix
+            suffix = next
         }
-        return true
     }
 
     private fun extractHostFallback(authorityAndRest: String): String? {

@@ -4,7 +4,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val publicSuffixResources = tasks.register<Sync>("publicSuffixResources") {
+    from(rootProject.file("../spec/public_suffix_list.dat"))
+    into(layout.buildDirectory.dir("generated/publicSuffixResources"))
+}
+
 android {
+    sourceSets.getByName("main").resources.srcDir(layout.buildDirectory.dir("generated/publicSuffixResources"))
+
     namespace = "com.localpass.app"
     compileSdk = 35
 
@@ -53,6 +60,8 @@ android {
     }
 }
 
+tasks.named("preBuild") { dependsOn(publicSuffixResources) }
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
@@ -83,6 +92,8 @@ dependencies {
 
     // Cryptography: X25519, ChaCha20Poly1305, BLAKE2s, Argon2id, HKDF
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+
+    implementation("com.ibm.icu:icu4j:76.1")
 
     // CBOR serialization with exact text-string map keys
     implementation("co.nstant.in:cbor:0.9")
