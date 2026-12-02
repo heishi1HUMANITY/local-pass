@@ -10,6 +10,9 @@ pub const MAX_NATIVE_MSG_BYTES: usize = 1024 * 1024;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum NativeRequest {
     Status,
+    SetPreferences {
+        allow_dev_localhost: bool,
+    },
     StartPair {
         pc_name: Option<String>,
         bind_addr: Option<String>,

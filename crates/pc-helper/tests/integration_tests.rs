@@ -193,3 +193,35 @@ fn print_manifest_contains_expected_fields() {
         "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
     );
 }
+
+#[tokio::test]
+async fn preferences_are_protected_and_visible_to_a_new_native_process() {
+    let data = TempDir::new().unwrap();
+    let open =
+        || PcHelperService::open(data.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let status = open().handle_request(NativeRequest::Status).await;
+    assert_eq!(status.data["allow_dev_localhost"], false);
+    let response = open()
+        .handle_request(NativeRequest::SetPreferences {
+            allow_dev_localhost: true,
+        })
+        .await;
+    assert!(response.ok);
+    let contents = std::fs::read(data.path().join("preferences.dat")).unwrap();
+    assert!(!contents
+        .windows(b"dev_localhost_expires_at".len())
+        .any(|bytes| bytes == b"dev_localhost_expires_at"));
+    assert_eq!(
+        open().handle_request(NativeRequest::Status).await.data["allow_dev_localhost"],
+        true
+    );
+    open()
+        .handle_request(NativeRequest::SetPreferences {
+            allow_dev_localhost: false,
+        })
+        .await;
+    assert_eq!(
+        open().handle_request(NativeRequest::Status).await.data["allow_dev_localhost"],
+        false
+    );
+}

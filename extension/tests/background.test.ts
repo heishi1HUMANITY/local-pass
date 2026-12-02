@@ -24,6 +24,7 @@ function createHarness(overrides?: {
   ) => Promise<InjectCredentialsAck | undefined>;
   now?: () => number;
 }) {
+  let allowDevLocalhost = false;
   const nativeCalls: NativeCommand[] = [];
   const deliveredMessages: Array<{
     tabId: number;
@@ -38,6 +39,10 @@ function createHarness(overrides?: {
       nativeCalls.push(msg);
       if (overrides?.sendNativeMessage) {
         return (await overrides.sendNativeMessage(hostName, msg)) as NativeResponse<T>;
+      }
+      if (msg.cmd === "set_preferences") allowDevLocalhost = msg.allow_dev_localhost;
+      if (msg.cmd === "status" || msg.cmd === "set_preferences") {
+        return { ok: true, cmd: msg.cmd, data: { allow_dev_localhost: allowDevLocalhost } as T, error: null };
       }
       return {
         ok: true,
@@ -212,7 +217,7 @@ test("re-checks tab URL before delivery and aborts if tab navigated away", async
   assert.equal(deliveredMessages.length, 0);
 });
 
-test("dev-localhost toggle is in-memory and enables http://localhost active tab fill", async () => {
+test("dev-localhost toggle uses the native helper and enables http://localhost active tab fill", async () => {
   const { controller, deliveredMessages } = createHarness({
     activeTab: { id: 55, url: "http://localhost:8080/login-test.html" },
     getTab: async (tabId) => ({

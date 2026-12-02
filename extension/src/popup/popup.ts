@@ -337,10 +337,12 @@ fillBtn.addEventListener("click", () => void requestFill("login"));
 totpBtn.addEventListener("click", () => void requestFill("totp"));
 
 devLocalhostToggle.addEventListener("change", async () => {
-  await sendBg<ExtensionPreferences>({
+  const response = await sendBg<ExtensionPreferences>({
     type: "LOCALPASS_SET_PREFERENCES",
     allowDevLocalhost: devLocalhostToggle.checked,
   });
+  devLocalhostToggle.checked = response.data?.allowDevLocalhost === true;
+  if (!response.ok) setFeedback(response.error ?? "Could not update developer settings.", "err");
   await refreshActiveTab();
 });
 
