@@ -153,9 +153,14 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
 
     @Synchronized
     fun removePairedPc(pcId: String): Boolean {
-        val removed = pairedPcs.remove(pcId) != null
-        if (removed) persistLocked()
-        return removed
+        val previous = pairedPcs.remove(pcId) ?: return false
+        try {
+            persistLocked()
+        } catch (error: Exception) {
+            pairedPcs[pcId] = previous
+            throw error
+        }
+        return true
     }
 
     /**
