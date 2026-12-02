@@ -1,0 +1,617 @@
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use localpass_protocol::OriginValidator;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::crypto::{
+    decrypt_entry_payload, decrypt_vault_index, encrypt_entry_payload, encrypt_vault_index,
+    DeviceKeyWrapper,
+};
+use crate::error::VaultError;
+
+const VAULT_FILE_MAGIC: &[u8; 6] = b"LPVT\x01\x00";
+const VAULT_FORMAT_VERSION: u32 = 1;
+
+mod bytes_serde {
+    use serde::de::{Error as DeError, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize_vec<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize_vec<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct VecVisitor;
+        impl<'de> Visitor<'de> for VecVisitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a CBOR byte string")
+            }
+            fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: DeError>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+        }
+        deserializer.deserialize_bytes(VecVisitor)
+    }
+
+    pub fn serialize_12<S>(bytes: &[u8; 12], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize_12<'de, D>(deserializer: D) -> Result<[u8; 12], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct B12Visitor;
+        impl<'de> Visitor<'de> for B12Visitor {
+            type Value = [u8; 12];
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 12-byte CBOR byte string")
+            }
+            fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<Self::Value, E> {
+                v.try_into()
+                    .map_err(|_| E::invalid_length(v.len(), &"12 bytes"))
+            }
+            fn visit_byte_buf<E: DeError>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                self.visit_bytes(&v)
+            }
+        }
+        deserializer.deserialize_bytes(B12Visitor)
+    }
+}
+
+/// Decrypted vault credential entry. Secret material is zeroized on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct VaultEntry {
+    pub entry_id: String,
+    pub origin: String,
+    pub allow_subdomains: bool,
+    pub username: String,
+    pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_secret: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl std::fmt::Debug for VaultEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultEntry")
+            .field("entry_id", &self.entry_id)
+            .field("origin", &self.origin)
+            .field("allow_subdomains", &self.allow_subdomains)
+            .field("username", &self.username)
+            .field("secret", &"[REDACTED]")
+            .field(
+                "totp_secret",
+                &self.totp_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Parameters for adding a new vault entry.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct NewVaultEntry {
+    pub origin: String,
+    pub allow_subdomains: bool,
+    pub username: String,
+    pub secret: String,
+    pub totp_secret: Option<String>,
+}
+
+/// Portable CBOR snapshot used in `LPBK` offline backups (`spec/protocol.md` §7.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct VaultSnapshot {
+    pub v: u32,
+    pub created_at: u64,
+    pub entries: Vec<VaultEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EntrySecretPayload {
+    secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totp_secret: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredEntry {
+    entry_id: String,
+    origin: String,
+    allow_subdomains: bool,
+    username: String,
+    #[serde(
+        serialize_with = "bytes_serde::serialize_12",
+        deserialize_with = "bytes_serde::deserialize_12"
+    )]
+    nonce: [u8; 12],
+    #[serde(
+        serialize_with = "bytes_serde::serialize_vec",
+        deserialize_with = "bytes_serde::deserialize_vec"
+    )]
+    encrypted_secret_payload: Vec<u8>,
+    created_at: u64,
+    updated_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncryptedVaultIndex {
+    v: u32,
+    entries: Vec<StoredEntry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct VaultFileEnvelope {
+    v: u32,
+    #[serde(
+        serialize_with = "bytes_serde::serialize_vec",
+        deserialize_with = "bytes_serde::deserialize_vec"
+    )]
+    wrapped_dek: Vec<u8>,
+    #[serde(
+        serialize_with = "bytes_serde::serialize_12",
+        deserialize_with = "bytes_serde::deserialize_12"
+    )]
+    index_nonce: [u8; 12],
+    #[serde(
+        serialize_with = "bytes_serde::serialize_vec",
+        deserialize_with = "bytes_serde::deserialize_vec"
+    )]
+    encrypted_index: Vec<u8>,
+}
+
+/// Zero-knowledge encrypted credential vault.
+///
+/// While locked, no DEK or plaintext entry metadata/secrets reside in memory or on disk.
+pub struct Vault {
+    path: Option<PathBuf>,
+    envelope: VaultFileEnvelope,
+    dek: Option<Zeroizing<[u8; 32]>>,
+    entries: Vec<VaultEntry>,
+}
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        self.lock();
+    }
+}
+
+impl Vault {
+    /// Initializes a brand-new vault at `path`, generates a 256-bit DEK, wraps it via `wrapper`,
+    /// writes the zero-knowledge encrypted file to disk, and returns the unlocked `Vault`.
+    pub fn init(path: impl AsRef<Path>, wrapper: &dyn DeviceKeyWrapper) -> Result<Self, VaultError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut dek = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *dek);
+        let wrapped_dek = wrapper.wrap_dek(&dek)?;
+        let (index_nonce, encrypted_index) = Self::encrypt_entries(&dek, &[])?;
+
+        let envelope = VaultFileEnvelope {
+            v: VAULT_FORMAT_VERSION,
+            wrapped_dek,
+            index_nonce,
+            encrypted_index,
+        };
+        let mut vault = Self {
+            path: Some(path),
+            envelope,
+            dek: Some(dek),
+            entries: Vec::new(),
+        };
+        vault.save()?;
+        Ok(vault)
+    }
+
+    /// Creates an in-memory unlocked vault (useful for automated tests).
+    pub fn in_memory(wrapper: &dyn DeviceKeyWrapper) -> Result<Self, VaultError> {
+        let mut dek = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *dek);
+        let wrapped_dek = wrapper.wrap_dek(&dek)?;
+        let (index_nonce, encrypted_index) = Self::encrypt_entries(&dek, &[])?;
+        Ok(Self {
+            path: None,
+            envelope: VaultFileEnvelope {
+                v: VAULT_FORMAT_VERSION,
+                wrapped_dek,
+                index_nonce,
+                encrypted_index,
+            },
+            dek: Some(dek),
+            entries: Vec::new(),
+        })
+    }
+
+    /// Loads an existing vault file from `path` in a locked state (no DEK unwrapped yet).
+    pub fn open_locked(path: impl AsRef<Path>) -> Result<Self, VaultError> {
+        let path = path.as_ref().to_path_buf();
+        let bytes = std::fs::read(&path)?;
+        if bytes.len() < VAULT_FILE_MAGIC.len() || &bytes[..6] != VAULT_FILE_MAGIC {
+            return Err(VaultError::InvalidVaultFormat(
+                "missing LPVT magic header".to_string(),
+            ));
+        }
+        let envelope: VaultFileEnvelope = ciborium::from_reader(&bytes[6..])
+            .map_err(|e| VaultError::Cbor(e.to_string()))?;
+        if envelope.v != VAULT_FORMAT_VERSION {
+            return Err(VaultError::InvalidVaultFormat(format!(
+                "unsupported vault version {}",
+                envelope.v
+            )));
+        }
+        Ok(Self {
+            path: Some(path),
+            envelope,
+            dek: None,
+            entries: Vec::new(),
+        })
+    }
+
+    /// Returns `true` if the vault is currently unlocked in memory.
+    pub fn is_unlocked(&self) -> bool {
+        self.dek.is_some()
+    }
+
+    /// Unlocks the vault by unwrapping the DEK with `wrapper` and decrypting the index & entries.
+    pub fn unlock(&mut self, wrapper: &dyn DeviceKeyWrapper) -> Result<(), VaultError> {
+        let dek = wrapper.unwrap_dek(&self.envelope.wrapped_dek)?;
+        let index_bytes = decrypt_vault_index(
+            &dek,
+            &self.envelope.index_nonce,
+            &self.envelope.encrypted_index,
+        )?;
+        let index: EncryptedVaultIndex = ciborium::from_reader(index_bytes.as_slice())
+            .map_err(|e| VaultError::Cbor(e.to_string()))?;
+        if index.v != VAULT_FORMAT_VERSION {
+            return Err(VaultError::InvalidVaultFormat(format!(
+                "unsupported index version {}",
+                index.v
+            )));
+        }
+
+        let mut decrypted = Vec::with_capacity(index.entries.len());
+        for stored in index.entries {
+            let payload_bytes = decrypt_entry_payload(
+                &dek,
+                &stored.entry_id,
+                &stored.origin,
+                &stored.nonce,
+                &stored.encrypted_secret_payload,
+            )?;
+            let mut secret_payload: EntrySecretPayload =
+                ciborium::from_reader(payload_bytes.as_slice())
+                    .map_err(|e| VaultError::Cbor(e.to_string()))?;
+            let entry = VaultEntry {
+                entry_id: stored.entry_id,
+                origin: stored.origin,
+                allow_subdomains: stored.allow_subdomains,
+                username: stored.username,
+                secret: std::mem::take(&mut secret_payload.secret),
+                totp_secret: secret_payload.totp_secret.take(),
+                created_at: stored.created_at,
+                updated_at: stored.updated_at,
+            };
+            decrypted.push(entry);
+        }
+
+        self.dek = Some(dek);
+        self.entries = decrypted;
+        Ok(())
+    }
+
+    /// Locks the vault, zeroizing the in-memory DEK and all decrypted entries.
+    pub fn lock(&mut self) {
+        for entry in &mut self.entries {
+            entry.zeroize();
+        }
+        self.entries.clear();
+        self.dek = None;
+    }
+
+    /// Re-encrypts the vault index in memory and persists it to disk (if file-backed).
+    pub fn save(&mut self) -> Result<(), VaultError> {
+        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        let (index_nonce, encrypted_index) = Self::encrypt_entries(dek, &self.entries)?;
+        self.envelope.index_nonce = index_nonce;
+        self.envelope.encrypted_index = encrypted_index;
+
+        let Some(path) = &self.path else {
+            return Err(VaultError::NoPath);
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = Vec::from(VAULT_FILE_MAGIC.as_slice());
+        ciborium::into_writer(&self.envelope, &mut out)
+            .map_err(|e| VaultError::Cbor(e.to_string()))?;
+
+        // Write via sibling temp file then rename to avoid partial writes.
+        let tmp_path = path.with_extension("vault.tmp");
+        std::fs::write(&tmp_path, &out)?;
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Adds a new entry (canonicalizing its origin) and persists if file-backed.
+    pub fn add_entry(&mut self, new_entry: NewVaultEntry) -> Result<VaultEntry, VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        let canon = OriginValidator::new(true).canonicalize(&new_entry.origin)?;
+        let now = now_unix_secs();
+        let entry = VaultEntry {
+            entry_id: Uuid::new_v4().to_string(),
+            origin: canon.canonical,
+            allow_subdomains: new_entry.allow_subdomains,
+            username: new_entry.username.clone(),
+            secret: new_entry.secret.clone(),
+            totp_secret: new_entry.totp_secret.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.entries.push(entry.clone());
+        if self.path.is_some() {
+            self.save()?;
+        }
+        Ok(entry)
+    }
+
+    /// Inserts or replaces an entry with an explicit `entry_id` and timestamps.
+    pub fn upsert_entry(&mut self, mut entry: VaultEntry) -> Result<(), VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        let canon = OriginValidator::new(true).canonicalize(&entry.origin)?;
+        entry.origin = canon.canonical;
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.entry_id == entry.entry_id)
+        {
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
+        }
+        if self.path.is_some() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Removes an entry by `entry_id`. Returns `true` if removed.
+    pub fn remove_entry(&mut self, entry_id: &str) -> Result<bool, VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        let before = self.entries.len();
+        self.entries.retain(|e| e.entry_id != entry_id);
+        let removed = self.entries.len() != before;
+        if removed && self.path.is_some() {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    /// Fetches a cloned entry by `entry_id`.
+    pub fn get_entry(&self, entry_id: &str) -> Result<Option<VaultEntry>, VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        Ok(self
+            .entries
+            .iter()
+            .find(|e| e.entry_id == entry_id)
+            .cloned())
+    }
+
+    /// Lists all entries currently stored in the unlocked vault.
+    pub fn list_entries(&self) -> Result<Vec<VaultEntry>, VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        Ok(self.entries.clone())
+    }
+
+    /// Validates `origin` vs `top_level_origin` and returns matching entries,
+    /// with exact origin matches ordered before `allow_subdomains` matches.
+    pub fn lookup_origin(
+        &self,
+        origin: &str,
+        top_level_origin: &str,
+        allow_dev_localhost: bool,
+    ) -> Result<Vec<VaultEntry>, VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        let validator = OriginValidator::new(allow_dev_localhost);
+        let req = validator.validate_frame_origins(origin, top_level_origin)?;
+
+        let mut exact = Vec::new();
+        let mut subdomain = Vec::new();
+        for entry in &self.entries {
+            if let Ok(true) = validator.matches_entry(&req, &entry.origin, entry.allow_subdomains) {
+                if entry.origin == req.canonical {
+                    exact.push(entry.clone());
+                } else {
+                    subdomain.push(entry.clone());
+                }
+            }
+        }
+        exact.extend(subdomain);
+        Ok(exact)
+    }
+
+    /// Exports an unencrypted in-memory `VaultSnapshot` (for `OfflineBackup::export`).
+    pub fn export_snapshot(&self) -> Result<VaultSnapshot, VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        Ok(VaultSnapshot {
+            v: VAULT_FORMAT_VERSION,
+            created_at: now_unix_secs(),
+            entries: self.entries.clone(),
+        })
+    }
+
+    /// Imports entries from a restored `VaultSnapshot`, canonicalizing origins and persisting.
+    pub fn restore_snapshot(&mut self, snapshot: VaultSnapshot) -> Result<(), VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        let validator = OriginValidator::new(true);
+        let mut imported = Vec::with_capacity(snapshot.entries.len());
+        for entry in &snapshot.entries {
+            let canon = validator.canonicalize(&entry.origin)?;
+            let mut cloned = entry.clone();
+            cloned.origin = canon.canonical;
+            imported.push(cloned);
+        }
+        self.entries = imported;
+        if self.path.is_some() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn encrypt_entries(
+        dek: &[u8; 32],
+        entries: &[VaultEntry],
+    ) -> Result<([u8; 12], Vec<u8>), VaultError> {
+        let mut stored_entries = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut nonce = [0u8; 12];
+            OsRng.fill_bytes(&mut nonce);
+
+            let secret_payload = EntrySecretPayload {
+                secret: entry.secret.clone(),
+                totp_secret: entry.totp_secret.clone(),
+            };
+            let mut secret_bytes = Zeroizing::new(Vec::new());
+            ciborium::into_writer(&secret_payload, &mut *secret_bytes)
+                .map_err(|e| VaultError::Cbor(e.to_string()))?;
+
+            let encrypted_secret_payload = encrypt_entry_payload(
+                dek,
+                &entry.entry_id,
+                &entry.origin,
+                &nonce,
+                &secret_bytes,
+            )?;
+
+            stored_entries.push(StoredEntry {
+                entry_id: entry.entry_id.clone(),
+                origin: entry.origin.clone(),
+                allow_subdomains: entry.allow_subdomains,
+                username: entry.username.clone(),
+                nonce,
+                encrypted_secret_payload,
+                created_at: entry.created_at,
+                updated_at: entry.updated_at,
+            });
+        }
+
+        let index = EncryptedVaultIndex {
+            v: VAULT_FORMAT_VERSION,
+            entries: stored_entries,
+        };
+        let mut index_bytes = Zeroizing::new(Vec::new());
+        ciborium::into_writer(&index, &mut *index_bytes)
+            .map_err(|e| VaultError::Cbor(e.to_string()))?;
+
+        let mut index_nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut index_nonce);
+        let encrypted_index = encrypt_vault_index(dek, &index_nonce, &index_bytes)?;
+        Ok((index_nonce, encrypted_index))
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::LocalSoftwareKeyWrapper;
+
+    #[test]
+    fn zero_knowledge_disk_persistence_and_lock_unlock() {
+        let dir = std::env::temp_dir().join(format!("lp-vault-test-{}", Uuid::new_v4()));
+        let vault_path = dir.join("vault.dat");
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+
+        {
+            let mut vault = Vault::init(&vault_path, &wrapper).unwrap();
+            vault
+                .add_entry(NewVaultEntry {
+                    origin: "HTTPS://Accounts.Example.COM:443/".to_string(),
+                    allow_subdomains: false,
+                    username: "alice@example.com".to_string(),
+                    secret: "Correct-Horse-Battery-Staple-99".to_string(),
+                    totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+                })
+                .unwrap();
+            vault.lock();
+            assert!(!vault.is_unlocked());
+            assert!(matches!(vault.list_entries(), Err(VaultError::Locked)));
+        }
+
+        // Verify zero plaintext on disk
+        let raw_bytes = std::fs::read(&vault_path).unwrap();
+        let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+        assert!(!raw_lossy.contains("example.com"));
+        assert!(!raw_lossy.contains("alice"));
+        assert!(!raw_lossy.contains("Correct-Horse"));
+        assert!(!raw_lossy.contains("JBSWY3DPEHPK3PXP"));
+
+        // Reopen locked, unlock, and lookup
+        let mut reopened = Vault::open_locked(&vault_path).unwrap();
+        assert!(!reopened.is_unlocked());
+        reopened.unlock(&wrapper).unwrap();
+        assert!(reopened.is_unlocked());
+
+        let found = reopened
+            .lookup_origin("https://accounts.example.com", "https://accounts.example.com", false)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].origin, "https://accounts.example.com");
+        assert_eq!(found[0].secret, "Correct-Horse-Battery-Staple-99");
+
+        // Wrong wrapper fails unlock
+        let wrong = LocalSoftwareKeyWrapper::generate();
+        let mut reopened2 = Vault::open_locked(&vault_path).unwrap();
+        assert!(reopened2.unlock(&wrong).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

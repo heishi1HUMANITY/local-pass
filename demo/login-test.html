@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalPass Demo — Login &amp; Anti-Phishing Test Harness</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #263248;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --ok: #34d399;
+      --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 900px;
+      margin: 0 auto;
+      display: grid;
+      gap: 20px;
+    }
+    .banner {
+      background: #172554;
+      border: 1px solid #1d4ed8;
+      border-radius: 10px;
+      padding: 14px 18px;
+      font-size: 14px;
+    }
+    .banner code {
+      background: rgba(15, 23, 42, 0.7);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 20px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    h2 { margin: 0; font-size: 16px; }
+    p { margin: 0; color: var(--muted); font-size: 13px; }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    input[type="text"],
+    input[type="email"],
+    input[type="password"] {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 14px;
+    }
+    button {
+      padding: 9px 14px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #1e293b;
+      border-color: var(--border);
+    }
+    .log {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+      color: var(--ok);
+    }
+    iframe {
+      width: 100%;
+      height: 220px;
+      border: 1px dashed var(--warn);
+      border-radius: 8px;
+      background: #0f172a;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="banner">
+      <h1>LocalPass Extension Test Page</h1>
+      <p>
+        Serve this directory over <code>http://localhost:8080/login-test.html</code> (e.g.
+        <code>python -m http.server 8080</code>) and enable <strong>Dev Localhost Mode</strong> in
+        the LocalPass popup to test local autofill and cross-origin iframe protection.
+      </p>
+    </div>
+
+    <div class="grid">
+      <!-- 1. Standard HTML Login Form -->
+      <section class="card">
+        <h2>1. Standard Login Form</h2>
+        <p>Classic form with <code>autocomplete="username"</code> and <code>type="password"</code>.</p>
+        <form id="standard-form">
+          <label>
+            Username / Email
+            <input id="std-user" name="username" type="email" autocomplete="username" placeholder="alice@example.com" />
+          </label>
+          <label>
+            Password
+            <input id="std-pass" name="password" type="password" autocomplete="current-password" placeholder="••••••••" />
+          </label>
+          <button type="submit">Sign In (Standard)</button>
+        </form>
+        <div id="std-log" class="log">Waiting for autofill or submit...</div>
+      </section>
+
+      <!-- 2. JS-Controlled Input Form (React/Vue value-tracker simulation) -->
+      <section class="card">
+        <h2>2. JS-Controlled Input Form</h2>
+        <p>
+          Simulates React/Vue controlled inputs: overrides instance <code>input.value</code> setter and
+          verifies native <code>HTMLInputElement.prototype.value</code> + <code>input</code> &amp; <code>change</code> events.
+        </p>
+        <form id="controlled-form">
+          <label>
+            Controlled Username
+            <input id="ctrl-user" name="ctrl_username" type="text" autocomplete="username" placeholder="react-user" />
+          </label>
+          <label>
+            Controlled Password
+            <input id="ctrl-pass" name="ctrl_password" type="password" autocomplete="current-password" placeholder="••••••••" />
+          </label>
+          <div style="display:flex; gap:8px;">
+            <button type="submit">Verify Controlled State</button>
+            <button id="mount-spa-btn" type="button" class="secondary">Mount Dynamic SPA Form</button>
+          </div>
+        </form>
+        <div id="ctrl-log" class="log">input events: 0 | change events: 0 | synced: false</div>
+        <div id="spa-mount"></div>
+      </section>
+    </div>
+
+    <!-- 3. Sandboxed / Cross-Origin Iframe Test Case -->
+    <section class="card">
+      <h2>3. Sandboxed Cross-Origin Iframe (Expected: ORIGIN_MISMATCH)</h2>
+      <p>
+        This iframe uses <code>sandbox="allow-scripts allow-forms"</code> (without <code>allow-same-origin</code>),
+        giving it an opaque <code>null</code> origin. LocalPass MUST reject fill attempts originating inside it.
+      </p>
+      <iframe
+        id="sandboxed-iframe"
+        title="Sandboxed Cross-Origin Login Frame"
+        sandbox="allow-scripts allow-forms"
+        srcdoc="<!DOCTYPE html><html><body style='font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:12px;margin:0;'><form onsubmit='event.preventDefault();document.getElementById(&quot;s&quot;).textContent=&quot;Submitted inside sandbox&quot;;'><div style='margin-bottom:8px;font-size:12px;color:#fbbf24;'>Sandboxed iframe (origin: null)</div><input type='text' autocomplete='username' placeholder='iframe user' style='display:block;width:100%;margin-bottom:8px;padding:6px;background:#1e293b;color:#fff;border:1px solid #334155;border-radius:6px;'/><input type='password' placeholder='iframe password' style='display:block;width:100%;margin-bottom:8px;padding:6px;background:#1e293b;color:#fff;border:1px solid #334155;border-radius:6px;'/><button type='submit' style='padding:6px 10px;border-radius:6px;border:0;background:#3b82f6;color:#fff;'>Submit Frame</button><div id='s' style='margin-top:6px;font-size:12px;'></div></form></body></html>"
+      ></iframe>
+    </section>
+  </div>
+
+  <script>
+    // 1. Standard Form Handler
+    const stdForm = document.getElementById("standard-form");
+    const stdUser = document.getElementById("std-user");
+    const stdPass = document.getElementById("std-pass");
+    const stdLog = document.getElementById("std-log");
+    stdForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      stdLog.textContent =
+        `Submitted standard form:\n` +
+        `username="${stdUser.value}" (len=${stdUser.value.length})\n` +
+        `password_set=${stdPass.value.length > 0} (len=${stdPass.value.length})`;
+    });
+
+    // 2. JS-Controlled Input Simulation (React-like instance descriptor override)
+    const ctrlUser = document.getElementById("ctrl-user");
+    const ctrlPass = document.getElementById("ctrl-pass");
+    const ctrlLog = document.getElementById("ctrl-log");
+    const ctrlForm = document.getElementById("controlled-form");
+    const nativeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+
+    const state = {
+      username: "",
+      passwordLen: 0,
+      inputEvents: 0,
+      changeEvents: 0,
+      nativeBypassDetected: false,
+    };
+
+    function wrapControlledInput(el, field) {
+      let tracked = "";
+      Object.defineProperty(el, "value", {
+        configurable: true,
+        get() {
+          return nativeDesc.get.call(el);
+        },
+        set(v) {
+          tracked = String(v);
+          nativeDesc.set.call(el, v);
+        },
+      });
+
+      el.addEventListener("input", () => {
+        const current = nativeDesc.get.call(el);
+        if (current !== tracked) {
+          state.nativeBypassDetected = true;
+          tracked = current;
+        }
+        state.inputEvents += 1;
+        if (field === "user") state.username = current;
+        if (field === "pass") state.passwordLen = current.length;
+        renderControlledLog();
+      });
+
+      el.addEventListener("change", () => {
+        state.changeEvents += 1;
+        renderControlledLog();
+      });
+    }
+
+    function renderControlledLog() {
+      const synced = state.inputEvents > 0 && state.changeEvents > 0 && state.passwordLen > 0;
+      ctrlLog.textContent =
+        `input events: ${state.inputEvents} | change events: ${state.changeEvents} | ` +
+        `native setter used: ${state.nativeBypassDetected} | synced: ${synced}\n` +
+        `state.username="${state.username}" | state.passwordLen=${state.passwordLen}`;
+    }
+
+    wrapControlledInput(ctrlUser, "user");
+    wrapControlledInput(ctrlPass, "pass");
+
+    ctrlForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      renderControlledLog();
+    });
+
+    // Dynamic SPA form mount test for MutationObserver
+    document.getElementById("mount-spa-btn").addEventListener("click", () => {
+      const mount = document.getElementById("spa-mount");
+      if (mount.childElementCount > 0) return;
+      const div = document.createElement("div");
+      div.style.cssText = "margin-top:10px;padding-top:10px;border-top:1px solid #263248;display:grid;gap:8px;";
+      const u = document.createElement("input");
+      u.type = "email";
+      u.autocomplete = "username";
+      u.placeholder = "SPA dynamic username";
+      const p = document.createElement("input");
+      p.type = "password";
+      p.placeholder = "SPA dynamic password";
+      div.append(u, p);
+      mount.appendChild(div);
+    });
+  </script>
+</body>
+</html>

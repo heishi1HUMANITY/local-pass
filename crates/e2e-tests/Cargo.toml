@@ -1,0 +1,19 @@
+[package]
+name = "localpass-e2e-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+localpass-protocol = { path = "../protocol" }
+localpass-vault = { path = "../vault" }
+anyhow.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+localpass-pc-helper = { path = "../pc-helper" }
+localpass-phone-sim = { path = "../phone-sim" }
+ciborium.workspace = true
+rand.workspace = true
+tempfile = "3"

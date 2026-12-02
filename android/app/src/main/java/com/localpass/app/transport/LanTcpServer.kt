@@ -1,0 +1,87 @@
+package com.localpass.app.transport
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.Closeable
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+
+/**
+ * Local LAN TCP server accepting framed Noise sessions from PC Native Helper.
+ * Reads the initial 1-byte demultiplex frame (`0x01` = pairing, `0x02` = fill)
+ * and delegates to the caller's session handler.
+ */
+class LanTcpServer(
+    private val scope: CoroutineScope,
+    private val onSession: suspend (demuxByte: Byte, transport: ReliableFrameTransport) -> Unit
+) : Closeable {
+
+    private var serverSocket: ServerSocket? = null
+    private var acceptJob: Job? = null
+
+    val localPort: Int
+        get() = serverSocket?.localPort ?: -1
+
+    fun start(port: Int = DEFAULT_PORT): Int {
+        if (serverSocket != null) return localPort
+        val socket = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(port))
+        }
+        serverSocket = socket
+
+        acceptJob = scope.launch(Dispatchers.IO) {
+            while (isActive && !socket.isClosed) {
+                val client: Socket = try {
+                    socket.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                launch(Dispatchers.IO) {
+                    handleClient(client)
+                }
+            }
+        }
+        return socket.localPort
+    }
+
+    private suspend fun handleClient(socket: Socket) {
+        val transport = FramedStreamTransport(
+            input = socket.getInputStream(),
+            output = socket.getOutputStream(),
+            closeable = socket
+        )
+        try {
+            socket.tcpNoDelay = true
+            val demuxFrame = transport.readFrame()
+            if (demuxFrame.size != 1) {
+                transport.close()
+                return
+            }
+            val demux = demuxFrame[0]
+            if (demux != ProtocolFraming.DEMUX_PAIRING && demux != ProtocolFraming.DEMUX_FILL) {
+                transport.close()
+                return
+            }
+            onSession(demux, transport)
+        } catch (_: Exception) {
+            transport.close()
+        }
+    }
+
+    override fun close() {
+        acceptJob?.cancel()
+        acceptJob = null
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+    }
+
+    companion object {
+        const val DEFAULT_PORT = 54321
+    }
+}

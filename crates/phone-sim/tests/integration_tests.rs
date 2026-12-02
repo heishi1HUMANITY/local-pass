@@ -1,0 +1,204 @@
+use localpass_pc_helper::native_messaging::NativeRequest;
+use localpass_pc_helper::service::{PairingMode, PcHelperService};
+use localpass_phone_sim::pair::pair_with_pc;
+use localpass_phone_sim::server::{start_phone_server, ServeConfig};
+use localpass_phone_sim::state::PhoneState;
+use localpass_vault::{NewVaultEntry, OfflineBackup, RecoveryKey};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[test]
+fn vault_and_lpbk_backup_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let state = PhoneState::init(dir.path(), Some("MyPhone".into())).unwrap();
+    let mut vault = state.open_unlocked_vault().unwrap();
+    vault
+        .add_entry(NewVaultEntry {
+            origin: "https://github.com".into(),
+            allow_subdomains: false,
+            username: "octocat".into(),
+            secret: "gh_s3cr3t!".into(),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
+        })
+        .unwrap();
+
+    let snapshot = vault.export_snapshot().unwrap();
+    let rk = RecoveryKey::generate();
+    let lpbk = OfflineBackup::export(&snapshot, &rk, Some("correct-horse")).unwrap();
+
+    let dir2 = TempDir::new().unwrap();
+    let state2 = PhoneState::init(dir2.path(), Some("RestoredPhone".into())).unwrap();
+    let mut vault2 = state2.open_unlocked_vault().unwrap();
+    let restored_snap = OfflineBackup::restore(&lpbk, &rk, Some("correct-horse")).unwrap();
+    vault2.restore_snapshot(restored_snap).unwrap();
+
+    let list = vault2.list_entries().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].origin, "https://github.com");
+    assert_eq!(list[0].username, "octocat");
+    assert_eq!(list[0].secret, "gh_s3cr3t!");
+}
+
+#[tokio::test]
+async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
+    let pc_dir = TempDir::new().unwrap();
+    let phone_dir = TempDir::new().unwrap();
+
+    let pc_svc =
+        PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let mut phone_state = PhoneState::init(phone_dir.path(), Some("SimPhone".into())).unwrap();
+
+    // Seed credentials including an IDN/Punycode domain
+    {
+        let mut vault = phone_state.open_unlocked_vault().unwrap();
+        vault
+            .add_entry(NewVaultEntry {
+                origin: "https://example.com".into(),
+                allow_subdomains: false,
+                username: "alice@example.com".into(),
+                secret: "p@ssw0rd!".into(),
+                totp_secret: None,
+            })
+            .unwrap();
+        vault
+            .add_entry(NewVaultEntry {
+                origin: "https://xn--pple-43d.com".into(),
+                allow_subdomains: false,
+                username: "bob@idn".into(),
+                secret: "idn-secret".into(),
+                totp_secret: None,
+            })
+            .unwrap();
+    }
+
+    // 1. Pair PC and Phone-Sim
+    let start = pc_svc
+        .handle_request(NativeRequest::StartPair {
+            pc_name: Some("DevPC".into()),
+            bind_addr: Some("127.0.0.1:0".into()),
+        })
+        .await;
+    assert!(start.ok);
+    let qr_payload = start.data["qr_payload"].as_str().unwrap();
+
+    let pair_res = pair_with_pc(&mut phone_state, qr_payload, None).await.unwrap();
+    let wait_res = pc_svc
+        .handle_request(NativeRequest::WaitPair {
+            timeout_ms: Some(3000),
+        })
+        .await;
+    assert_eq!(wait_res.data["paired"], true);
+    assert_eq!(wait_res.data["sas"].as_str().unwrap(), pair_res.sas);
+
+    // 2. Start phone-sim server in interactive UI mode (with mDNS disabled for deterministic local test)
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: false,
+            auto_deny: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let phone_ep = server.listen_addr.to_string();
+    let ui_addr = server.ui_addr.unwrap();
+
+    // 3. Request Punycode fill while UI is waiting, check UI renders IDN warning, then approve via API
+    let pc_svc_clone = pc_svc.clone();
+    let ep_clone = phone_ep.clone();
+    let fill_task = tokio::spawn(async move {
+        pc_svc_clone
+            .handle_request(NativeRequest::Fill {
+                origin: "https://xn--pple-43d.com".into(),
+                top_level_origin: "https://xn--pple-43d.com".into(),
+                action: "login".into(),
+                phone_id: None,
+                endpoint: Some(ep_clone),
+                timeout_ms: Some(5000),
+            })
+            .await
+    });
+
+    // Poll /api/pending until request appears
+    let pending_id = loop {
+        let resp = http_request(ui_addr, "GET", "/api/pending", "").await;
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let arr = v.as_array().unwrap();
+        if let Some(item) = arr.first() {
+            assert_eq!(item["idn_warning"], true);
+            assert_eq!(item["raw_host"], "xn--pple-43d.com");
+            break item["id"].as_str().unwrap().to_string();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+
+    // Verify HTML page shows Punycode warning
+    let html = http_request(ui_addr, "GET", "/", "").await;
+    assert!(html.contains("IDN / PUNYCODE WARNING"));
+    assert!(html.contains("xn--pple-43d.com"));
+
+    // Approve via /api/decide
+    let decide_body = serde_json::json!({ "id": pending_id, "decision": "approve" }).to_string();
+    let decide_resp = http_request(ui_addr, "POST", "/api/decide", &decide_body).await;
+    assert!(decide_resp.contains("true"));
+
+    let fill_resp = fill_task.await.unwrap();
+    assert!(fill_resp.ok);
+    assert_eq!(fill_resp.data["status"], "APPROVED");
+    assert_eq!(fill_resp.data["username"], "bob@idn");
+    assert_eq!(fill_resp.data["secret"], "idn-secret");
+    assert!(fill_resp.data["max_use_ttl_ms"].as_u64().unwrap() <= 5000);
+
+    // 4. Cross-origin iframe rejected locally and by phone
+    let mismatch = pc_svc
+        .handle_request(NativeRequest::Fill {
+            origin: "https://evil.com".into(),
+            top_level_origin: "https://example.com".into(),
+            action: "login".into(),
+            phone_id: None,
+            endpoint: Some(phone_ep.clone()),
+            timeout_ms: Some(3000),
+        })
+        .await;
+    assert!(!mismatch.ok);
+
+    // 5. Missing credential returns NOT_FOUND without secret
+    let not_found = pc_svc
+        .handle_request(NativeRequest::Fill {
+            origin: "https://missing.example.org".into(),
+            top_level_origin: "https://missing.example.org".into(),
+            action: "login".into(),
+            phone_id: None,
+            endpoint: Some(phone_ep),
+            timeout_ms: Some(3000),
+        })
+        .await;
+    assert_eq!(not_found.data["status"], "NOT_FOUND");
+    assert!(not_found.data.get("secret").is_none());
+
+    server.abort();
+}
+
+async fn http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let full = String::from_utf8_lossy(&buf).to_string();
+    full.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+}

@@ -1,0 +1,21 @@
+# Rust
+target/
+Cargo.lock
+
+# Node / Extension
+node_modules/
+extension/dist/
+extension/.test-dist/
+extension/node_modules/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/local.properties
+
+# Local runtime / secrets
+*.local.key
+*.lpbk
+.localpass-sim/

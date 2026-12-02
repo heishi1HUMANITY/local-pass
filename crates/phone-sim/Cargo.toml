@@ -1,0 +1,29 @@
+[package]
+name = "localpass-phone-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "localpass-phone-sim"
+path = "src/main.rs"
+
+[dependencies]
+localpass-protocol = { path = "../protocol" }
+localpass-vault = { path = "../vault" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+uuid.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+localpass-pc-helper = { path = "../pc-helper" }

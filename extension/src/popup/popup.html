@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalPass</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/>
+            <circle cx="12" cy="11" r="2.2"/>
+          </svg>
+        </div>
+        <div>
+          <h1>LocalPass</h1>
+          <p id="pc-meta" class="sub">Checking native host...</p>
+        </div>
+      </div>
+      <span id="host-badge" class="badge badge-neutral">Checking</span>
+    </header>
+
+    <section class="card">
+      <div class="row-between">
+        <span class="label">Active Tab Origin</span>
+        <span id="idn-badge" class="badge badge-warn hidden">IDN / Punycode</span>
+      </div>
+      <div id="tab-origin" class="origin-box">Detecting active tab...</div>
+      <div class="actions-row">
+        <button id="fill-btn" class="btn btn-primary" type="button">
+          Fill Active Tab
+        </button>
+      </div>
+      <p id="fill-status" class="feedback hidden" role="status"></p>
+    </section>
+
+    <section class="card toggle-card">
+      <label class="toggle-row" for="dev-localhost-toggle">
+        <span>
+          <strong>Dev Localhost Mode</strong>
+          <small>Allow <code>http://localhost</code> &amp; <code>127.0.0.1</code> (in-memory only)</small>
+        </span>
+        <input id="dev-localhost-toggle" type="checkbox" />
+      </label>
+    </section>
+
+    <section class="card">
+      <div class="row-between">
+        <h2>Paired Phones</h2>
+        <button id="pair-btn" class="btn btn-secondary btn-sm" type="button">
+          Pair New Phone
+        </button>
+      </div>
+
+      <div id="pair-panel" class="pair-panel hidden">
+        <div class="pair-header">
+          <span>Scan QR with LocalPass Mobile</span>
+          <span id="pair-timer" class="timer">02:00</span>
+        </div>
+        <div class="qr-wrap">
+          <img id="pair-qr-img" alt="LocalPass pairing QR code" />
+        </div>
+        <div class="sas-row">
+          <span class="label">Verification SAS</span>
+          <code id="pair-sas" class="sas-code">------</code>
+        </div>
+        <div class="pair-footer">
+          <span id="pair-addr" class="sub"></span>
+          <button id="cancel-pair-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+        </div>
+      </div>
+
+      <ul id="devices-list" class="device-list">
+        <li class="empty-state">No paired phones yet.</li>
+      </ul>
+    </section>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

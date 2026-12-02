@@ -1,0 +1,246 @@
+# LocalPass
+
+LocalPass is a **zero-cloud, phone-backed credential vault and browser autofill system**. All long-term secrets remain encrypted inside your phone's hardware-backed vault (`Android Keystore` StrongBox/TEE on Android, or `localpass-phone-sim` on desktop for local testing). Your PC never persists passwords or vault keys: it holds only an ephemeral-session X25519 identity protected by Windows DPAPI and requests a single credential over an authenticated Noise channel only after explicit per-request approval.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Page["Web Page / Login Form"] <-->|DOM value + input/change events| Content["MV3 Content Script"]
+    Content <-->|chrome.runtime| Background["Extension Service Worker"]
+    Popup["Extension Popup (QR / SAS / Status)"] <-->|chrome.runtime| Background
+    Background <-->|"Native Messaging (4B LE JSON stdio)"| PcHelper["localpass-pc-helper (Windows DPAPI Keystore)"]
+    PcHelper <-->|"Noise_IK (0x01) / Noise_KK (0x02) over TCP or BLE"| Phone["Android App or localpass-phone-sim"]
+    Phone <-->|mDNS _localpass._tcp.local.| PcHelper
+    Phone <-->|"StrongBox / TEE BiometricPrompt CryptoObject"| Vault["Zero-Knowledge Encrypted Vault (HKDF + AES-256-GCM)"]
+    Phone -->|Offline Export / Restore| Backup["LPBK Encrypted Backup + 256-bit Recovery Key"]
+```
+
+### Pairing & Autofill Flow
+
+```mermaid
+sequenceDiagram
+    participant Ext as "Browser Extension (MV3)"
+    participant PC as "localpass-pc-helper"
+    participant Phone as "Android / phone-sim"
+
+    Ext->>PC: Native Messaging {cmd: "start_pair"}
+    PC-->>Ext: QR JSON + SVG QR (120s token, pc_pub, endpoints)
+    Phone->>PC: TCP demux 0x01 + Noise_IK_25519_ChaChaPoly_BLAKE2s
+    Note over PC,Phone: Both derive identical 6-digit SAS from handshake hash
+    Phone->>PC: CBOR pair_req (token, phone_id, phone_name)
+    PC-->>Phone: CBOR pair_res (accepted = true)
+
+    Ext->>PC: Native Messaging {cmd: "fill", origin, top_level_origin, action}
+    PC->>Phone: TCP demux 0x02 + Noise_KK (mutual static key auth)
+    PC->>Phone: CBOR fill_req (16B request_id, timestamp_ms, origin, top_level_origin)
+    Phone->>Phone: Replay & skew check (+-30s), HTTPS/iframe/Punycode check
+    Note over Phone: BiometricPrompt CryptoObject / Approval Gate UI
+    Phone-->>PC: CBOR fill_res (APPROVED, single credential, max_use_ttl_ms <= 5000)
+    PC-->>Ext: Native Messaging JSON credential (buffer zeroized)
+    Ext->>Ext: Re-verify active tab URL & inject directly into DOM inputs
+```
+
+---
+
+## Security Guarantees & Threat Model
+
+### Core Guarantees
+
+- **Zero-Cloud & Zero-PC Secret Persistence**: Passwords and TOTP seeds never touch cloud servers and are never written to disk by `localpass-pc-helper` or the browser extension. The PC stores only its static X25519 identity and paired phone public metadata wrapped with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
+- **Mutual Cryptographic Authentication**:
+  - **Pairing (`0x01`)**: `Noise_IK_25519_ChaChaPoly_BLAKE2s` (prologue `localpass-v1-pair`) authenticated out-of-band by QR `pc_pub`, 128-bit pairing token, and 6-digit BLAKE2s Short Authentication String (`SAS`).
+  - **Autofill (`0x02`)**: `Noise_KK_25519_ChaChaPoly_BLAKE2s` (prologue `localpass-v1-sess`); unpaired peers fail handshake authentication immediately.
+- **Zero-Knowledge Locked Vault**: On disk, the entire serialized vault index (`origin`, `username`, metadata) is encrypted under `HKDF-SHA256(DEK, "localpass-vault-v1", "__index__")` with `AES-256-GCM` (`AAD = "localpass-vault-index-v1"`), and each secret payload is encrypted under `HKDF-SHA256(DEK, "localpass-vault-v1", entry_id)` with `AAD = "{entry_id}|{canonical_origin}|v1"`. While locked, zero plaintext origins, domains, usernames, or passwords appear on disk.
+- **Hardware-Backed Biometric Approval (Android)**: The 256-bit DEK is wrapped by an Android Keystore AES-256-GCM Device KEK (StrongBox preferred, TEE fallback) configured with `setUserAuthenticationRequired(true)` and `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)`, requiring `BiometricPrompt.CryptoObject` authentication for every credential release.
+- **Single-Credential Ephemeral Release**: Each approved `FillResponse` releases at most one credential with `max_use_ttl_ms <= 5000`. The extension enforces `max_use_ttl_ms <= 5000`, re-checks the active tab URL before injection, uses the native `HTMLInputElement.prototype.value` setter, and never touches `navigator.clipboard` or `chrome.storage` (`manifest.json` requests only `nativeMessaging`, `activeTab`, `tabs`).
+- **Anti-Phishing & Replay Protection**:
+  - Canonical origin parsing requires `https://` (unless explicit dev-localhost mode permits `http://localhost` / `http://127.0.0.1` only).
+  - Cross-origin iframes (`origin != top_level_origin`) are rejected with `ORIGIN_MISMATCH`.
+  - Punycode/IDN hosts (`xn--`) trigger an explicit `idn_warning` banner displaying the raw ASCII Punycode host in the approval UI.
+  - Subdomain matching (`allow_subdomains`) refuses bare public suffixes (e.g., `co.uk`).
+  - `ReplayGuard` enforces `±30,000 ms` clock skew and deduplicates 16-byte `request_id` values for `>= 60,000 ms`.
+- **Tamper-Evident Offline Backups (`LPBK`)**: Encrypted with `AES-256-GCM` using `HKDF-SHA256(recovery_key || argon2id(passphrase), salt, "localpass-backup-v1")` and authenticated `AAD = magic || header_len || header_cbor`. Recovery Keys are 256-bit secrets formatted as 56 Base32 characters (`XXXX-XXXX-...`) including a 20-bit BLAKE2s typo-detection checksum.
+
+### Threat Model Boundaries
+
+- **Protected against**: Passive/active LAN sniffing or MITM (`Noise_KK` + SAS), offline extraction of a locked phone vault or backup file, rogue cross-origin iframes, lookalike HTTP or typo-domain phishing, replay attacks, and PC-disk forensic recovery of user passwords.
+- **Out of scope / residual risk**: A compromised host OS kernel or malicious browser extension running in the same user session as the active browser tab can inspect DOM inputs at the instant credentials are injected.
+
+---
+
+## Directory Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| [spec/protocol.md](file:///c:/Users/iwann/git/local-pass/spec/protocol.md) | Canonical wire protocol, Noise parameters, CBOR keys, origin rules, vault crypto, and `LPBK` spec |
+| [spec/test-vectors.json](file:///c:/Users/iwann/git/local-pass/spec/test-vectors.json) | Deterministic cross-language test vectors shared by Rust and Android |
+| [crates/protocol/](file:///c:/Users/iwann/git/local-pass/crates/protocol) | `localpass-protocol`: Noise IK/KK, SAS, TCP framing, BLE chunking, mDNS, CBOR messages, `OriginValidator`, `ReplayGuard` |
+| [crates/vault/](file:///c:/Users/iwann/git/local-pass/crates/vault) | `localpass-vault`: zero-knowledge vault storage, HKDF/AES-GCM, `DeviceKeyWrapper`, `LPBK` offline backup & Recovery Key |
+| [crates/pc-helper/](file:///c:/Users/iwann/git/local-pass/crates/pc-helper) | `localpass-pc-helper`: Chrome/Edge Native Messaging host, Windows DPAPI keystore, pairing server, `Noise_KK` fill client |
+| [crates/phone-sim/](file:///c:/Users/iwann/git/local-pass/crates/phone-sim) | `localpass-phone-sim`: CLI & local Approval Gate HTTP UI mirroring Android vault, pairing, fill, and backup workflows |
+| [crates/e2e-tests/](file:///c:/Users/iwann/git/local-pass/crates/e2e-tests) | `localpass-e2e-tests`: workspace E2E, negative security, `LPBK` tamper, and Native Messaging binary tests |
+| [extension/](file:///c:/Users/iwann/git/local-pass/extension) | Manifest V3 TypeScript browser extension (`esbuild` bundle into `extension/dist/`) + unit tests |
+| [demo/login-test.html](file:///c:/Users/iwann/git/local-pass/demo/login-test.html) | Local HTML harness for standard forms, React-style controlled inputs, and sandboxed cross-origin iframes |
+| [scripts/](file:///c:/Users/iwann/git/local-pass/scripts) | Windows PowerShell scripts for Native Messaging registration and E2E verification |
+| [android/](file:///c:/Users/iwann/git/local-pass/android) | Kotlin + Jetpack Compose Android app (`minSdk = 29`, `targetSdk = 35`) + JUnit test suite |
+
+---
+
+## Quickstart (Windows)
+
+### Prerequisites
+
+- **Rust toolchain** (`cargo` in `%USERPROFILE%\.cargo\bin`)
+- **Node.js 20+** (`npm.cmd`)
+- **Google Chrome or Microsoft Edge** (for the MV3 extension)
+- **Python 3** (optional, to serve `demo/` over `http://localhost:8080`)
+
+In Windows PowerShell, ensure Cargo is on `PATH` and use `npm.cmd` (avoiding `npm.ps1` execution policy blocks):
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+```
+
+### 1. Build the Rust Binaries
+
+```powershell
+cargo build --workspace
+```
+
+This builds `target\debug\localpass-pc-helper.exe` and `target\debug\localpass-phone-sim.exe`.
+
+### 2. Build & Load the Browser Extension
+
+```powershell
+Set-Location extension
+npm.cmd install
+npm.cmd run build
+```
+
+1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
+2. Click **Load unpacked** and select `extension\dist\`.
+3. Copy the 32-character **Extension ID** shown on the card.
+
+### 3. Install the Native Messaging Host
+
+Register `com.localpass.helper` in `HKCU` for Chrome and Edge:
+
+```powershell
+.\scripts\install-native-host.ps1 -ExtensionId "<YOUR_32_CHAR_EXTENSION_ID>"
+```
+
+To remove the host registration later:
+
+```powershell
+.\scripts\uninstall-native-host.ps1
+```
+
+### 4. Run Phone Simulator + Extension Demo (`demo/login-test.html`)
+
+**Terminal 1 — Initialize `phone-sim`, add a demo credential, and pair:**
+
+```powershell
+# Initialize phone-sim identity and zero-knowledge vault
+cargo run -p localpass-phone-sim -- init --name "Dev-Phone-Sim"
+
+# Add a credential for the local demo page
+cargo run -p localpass-phone-sim -- vault add `
+  --origin "http://localhost:8080" `
+  --username "alice@example.com" `
+  --secret "DemoPass!2026"
+```
+
+**Browser — Start pairing from the extension popup:**
+
+1. Click the **LocalPass** extension icon in the toolbar and click **Pair New Phone**.
+2. Copy the QR JSON or use `localpass-pc-helper.exe --pair-test` for CLI testing, then pair `phone-sim`:
+
+```powershell
+cargo run -p localpass-phone-sim -- pair '<PASTE_QR_JSON_HERE>'
+```
+
+Verify the 6-digit SAS printed by `phone-sim` matches the SAS displayed in the extension popup.
+
+**Terminal 1 — Start the `phone-sim` server with the Approval Gate UI:**
+
+```powershell
+cargo run -p localpass-phone-sim -- serve `
+  --bind 127.0.0.1:54321 `
+  --ui-bind 127.0.0.1:8765 `
+  --allow-dev-localhost
+```
+
+**Terminal 2 — Serve `demo/login-test.html`:**
+
+```powershell
+Set-Location demo
+python -m http.server 8080
+```
+
+**Test Autofill in Browser:**
+
+1. Open `http://localhost:8080/login-test.html`.
+2. Open the LocalPass popup, enable **Dev Localhost Mode** (in-memory only), and click **Fill Active Tab** (or click the inline LocalPass button inside a password field).
+3. Open `http://127.0.0.1:8765/` to inspect the **Approval Gate UI** (showing PC name, target origin, and any Punycode `xn--` warning) and click **Approve**.
+4. Confirm the standard and JS-controlled forms fill and dispatch `input`/`change` events, while the sandboxed cross-origin `<iframe>` is rejected.
+
+### 5. Offline Backup & Restore (`LPBK`)
+
+```powershell
+# Export encrypted LPBK backup (prints 56-char Recovery Key with BLAKE2s checksum)
+cargo run -p localpass-phone-sim -- backup export --out .\vault-backup.lpbk --passphrase "optional-passphrase"
+
+# Restore into a fresh phone-sim data directory
+cargo run -p localpass-phone-sim -- --data-dir .\restored-phone backup restore `
+  --in .\vault-backup.lpbk `
+  --recovery-key "XXXX-XXXX-..." `
+  --passphrase "optional-passphrase"
+```
+
+---
+
+## Android Studio Build & Test Guide
+
+The Android companion app lives in [android/](file:///c:/Users/iwann/git/local-pass/android) (`minSdk = 29`, `targetSdk = 35`, Java 17, Jetpack Compose).
+
+1. Open the `android/` directory in **Android Studio** (or configure the Android SDK + JDK 17 on a build host).
+2. Sync Gradle (`settings.gradle.kts` / `app/build.gradle.kts`).
+3. Run the JVM unit test suite (including `TestVectorsTest`, which validates `spec/test-vectors.json` compatibility for Noise SAS, HKDF, AES-GCM, CBOR, `LPBK`, Recovery Key checksum, and `OriginMatcher`):
+
+```bash
+cd android
+./gradlew testDebugUnitTest
+```
+
+4. Build and install on a physical Android 10+ (API 29+) device with enrolled Strong Biometrics (recommended for StrongBox/TEE `BiometricPrompt.CryptoObject` verification):
+
+```bash
+./gradlew assembleDebug
+```
+
+---
+
+## Verification & Test Commands
+
+Run the full automated verification script (Rust workspace + extension build & unit tests):
+
+```powershell
+.\scripts\verify-e2e.ps1
+```
+
+Or run each suite individually:
+
+```powershell
+# All Rust unit, integration, test-vector, and E2E security tests
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+cargo test --workspace
+
+# Browser extension typecheck, build, and unit tests
+Set-Location extension
+npm.cmd run typecheck
+npm.cmd run build
+npm.cmd test
+```

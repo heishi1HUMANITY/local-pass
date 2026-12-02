@@ -1,0 +1,295 @@
+use anyhow::{anyhow, Result};
+use localpass_protocol::{
+    Credential, FillAction, FillRequest, FillResponse, FillStatus, MdnsAdvertiser, MdnsDiscovery,
+    NoiseHandshake, OriginValidator, ProtocolError, ReliableFrameTransport, ReplayGuard,
+    SessionKind, TcpFrameTransport, MAX_CREDENTIAL_TTL_MS,
+};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+use zeroize::Zeroize;
+
+use crate::approval_ui::{start_approval_ui_server, ApprovalDecision, ApprovalQueue};
+use crate::state::PhoneState;
+
+#[derive(Debug, Clone)]
+pub enum ApprovalMode {
+    AutoApprove,
+    AutoDeny,
+    Interactive(ApprovalQueue),
+}
+
+#[derive(Debug, Clone)]
+pub struct ServeConfig {
+    pub bind_addr: SocketAddr,
+    pub ui_bind_addr: SocketAddr,
+    pub enable_mdns: bool,
+    pub allow_dev_localhost: bool,
+    pub auto_approve: bool,
+    pub auto_deny: bool,
+}
+
+pub struct RunningPhoneServer {
+    pub listen_addr: SocketAddr,
+    pub ui_addr: Option<SocketAddr>,
+    _mdns: Option<MdnsAdvertiser>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RunningPhoneServer {
+    pub fn abort(self) {
+        self.task.abort();
+    }
+}
+
+pub async fn start_phone_server(
+    state: PhoneState,
+    config: ServeConfig,
+) -> Result<RunningPhoneServer> {
+    let listener = TcpListener::bind(config.bind_addr).await?;
+    let listen_addr = listener.local_addr()?;
+
+    let mdns = if config.enable_mdns {
+        Some(MdnsDiscovery::advertise_phone(
+            &state.phone_id,
+            &state.phone_name,
+            listen_addr.port(),
+        )?)
+    } else {
+        None
+    };
+
+    let (approval_mode, ui_addr) = if config.auto_approve {
+        (ApprovalMode::AutoApprove, None)
+    } else if config.auto_deny {
+        (ApprovalMode::AutoDeny, None)
+    } else {
+        let queue = ApprovalQueue::new();
+        let addr = start_approval_ui_server(config.ui_bind_addr, queue.clone()).await?;
+        (ApprovalMode::Interactive(queue), Some(addr))
+    };
+
+    let shared_state = Arc::new(Mutex::new(state));
+    let replay_guard = Arc::new(Mutex::new(ReplayGuard::default()));
+    let allow_dev_localhost = config.allow_dev_localhost;
+
+    let task = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _peer)) => {
+                    let st = Arc::clone(&shared_state);
+                    let rg = Arc::clone(&replay_guard);
+                    let mode = approval_mode.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) =
+                            handle_fill_connection(stream, st, rg, mode, allow_dev_localhost).await
+                        {
+                            tracing::warn!("phone-sim session error: {}", err);
+                        }
+                    });
+                }
+                Err(err) => {
+                    tracing::error!("phone-sim accept error: {}", err);
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(RunningPhoneServer {
+        listen_addr,
+        ui_addr,
+        _mdns: mdns,
+        task,
+    })
+}
+
+async fn handle_fill_connection(
+    stream: TcpStream,
+    state: Arc<Mutex<PhoneState>>,
+    replay_guard: Arc<Mutex<ReplayGuard>>,
+    approval_mode: ApprovalMode,
+    allow_dev_localhost: bool,
+) -> Result<()> {
+    let mut transport = TcpFrameTransport::from_stream(stream);
+    let kind = transport.recv_demux().await?;
+    if kind != SessionKind::Session {
+        let _ = transport.close().await;
+        return Err(anyhow!("unexpected session kind: {:?}", kind));
+    }
+
+    let (phone_kp, known_pcs) = {
+        let guard = state.lock().await;
+        let mut pubs = Vec::with_capacity(guard.paired_pcs.len());
+        for pc in &guard.paired_pcs {
+            if let Ok(pk) = pc.pc_pub_bytes() {
+                pubs.push((pk, pc.pc_name.clone()));
+            }
+        }
+        (guard.keypair(), pubs)
+    };
+
+    if known_pcs.is_empty() {
+        let _ = transport.close().await;
+        return Err(anyhow!("no paired PCs registered"));
+    }
+
+    let known_pub_list: Vec<[u8; 32]> = known_pcs.iter().map(|(pk, _)| *pk).collect();
+    let msg1 = transport.recv_frame().await?;
+    let (matched_pc_pub, mut hs, _) =
+        NoiseHandshake::accept_session_from_known(&phone_kp, &known_pub_list, &msg1)?;
+    let pc_name = known_pcs
+        .iter()
+        .find(|(pk, _)| *pk == matched_pc_pub)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| "Paired-PC".to_string());
+
+    let msg2 = hs.write_message(b"")?;
+    transport.send_frame(&msg2).await?;
+
+    let mut noise = hs.into_transport()?;
+    let req_ct = transport.recv_frame().await?;
+    let req_cbor = noise.decrypt(&req_ct)?;
+    let req = FillRequest::from_cbor(&req_cbor)?;
+
+    let mut resp = process_fill_request(
+        &req,
+        &pc_name,
+        &state,
+        &replay_guard,
+        &approval_mode,
+        allow_dev_localhost,
+    )
+    .await?;
+
+    let mut res_cbor = resp.to_cbor()?;
+    let res_ct = noise.encrypt(&res_cbor)?;
+    resp.zeroize();
+    res_cbor.zeroize();
+
+    transport.send_frame(&res_ct).await?;
+    let _ = transport.close().await;
+    Ok(())
+}
+
+async fn process_fill_request(
+    req: &FillRequest,
+    pc_name: &str,
+    state: &Arc<Mutex<PhoneState>>,
+    replay_guard: &Arc<Mutex<ReplayGuard>>,
+    approval_mode: &ApprovalMode,
+    allow_dev_localhost: bool,
+) -> Result<FillResponse> {
+    // 1. Replay & clock skew protection (+-30s, 16-byte request_id cache)
+    {
+        let mut rg = replay_guard.lock().await;
+        if let Err(e) = rg.check_and_record_now(&req.request_id, req.timestamp_ms) {
+            return Ok(FillResponse::rejected(
+                req.request_id,
+                FillStatus::Expired,
+                Some(e.to_string()),
+            )?);
+        }
+    }
+
+    // 2. Origin & cross-origin iframe validation
+    let validator = OriginValidator::new(allow_dev_localhost);
+    let canon = match validator.validate_frame_origins(&req.origin, &req.top_level_origin) {
+        Ok(c) => c,
+        Err(e) => {
+            let status = match e {
+                ProtocolError::CrossOriginIframe { .. } | ProtocolError::InvalidOrigin(_) => {
+                    FillStatus::OriginMismatch
+                }
+                _ => FillStatus::OriginMismatch,
+            };
+            return Ok(FillResponse::rejected(
+                req.request_id,
+                status,
+                Some(e.to_string()),
+            )?);
+        }
+    };
+
+    // 3. Lookup credential in unlocked vault
+    let mut matched_entry = {
+        let guard = state.lock().await;
+        let vault = guard.open_unlocked_vault()?;
+        let entries = vault.lookup_origin(&req.origin, &req.top_level_origin, allow_dev_localhost)?;
+        entries.into_iter().next()
+    };
+
+    let Some(mut entry) = matched_entry.take() else {
+        return Ok(FillResponse::rejected(
+            req.request_id,
+            FillStatus::NotFound,
+            Some(format!("no credential stored for {}", canon.canonical)),
+        )?);
+    };
+
+    let secret_opt = match req.action {
+        FillAction::Login => Some(std::mem::take(&mut entry.secret)),
+        FillAction::Totp => entry.totp_secret.take(),
+    };
+
+    let Some(mut secret_val) = secret_opt else {
+        entry.zeroize();
+        return Ok(FillResponse::rejected(
+            req.request_id,
+            FillStatus::NotFound,
+            Some(format!("no TOTP secret stored for {}", canon.canonical)),
+        )?);
+    };
+
+    let username = std::mem::take(&mut entry.username);
+    entry.zeroize();
+
+    // 4. Approval Gate
+    let decision = match approval_mode {
+        ApprovalMode::AutoApprove => ApprovalDecision::Approve,
+        ApprovalMode::AutoDeny => ApprovalDecision::Deny,
+        ApprovalMode::Interactive(queue) => {
+            let action_label = match req.action {
+                FillAction::Login => "login",
+                FillAction::Totp => "totp",
+            };
+            let (id, rx) = queue
+                .enqueue(
+                    pc_name.to_string(),
+                    canon.canonical.clone(),
+                    req.top_level_origin.clone(),
+                    action_label.to_string(),
+                    username.clone(),
+                    canon.idn_warning,
+                    canon.ascii_host.clone(),
+                )
+                .await;
+            let wait_ms = (req.timeout_ms as u64).clamp(1_000, 60_000);
+            match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
+                Ok(Ok(d)) => d,
+                _ => {
+                    queue.cancel(&id).await;
+                    ApprovalDecision::Deny
+                }
+            }
+        }
+    };
+
+    if decision != ApprovalDecision::Approve {
+        secret_val.zeroize();
+        return Ok(FillResponse::rejected(
+            req.request_id,
+            FillStatus::Denied,
+            Some("fill request denied on phone".to_string()),
+        )?);
+    }
+
+    let cred = Credential {
+        username,
+        secret: secret_val,
+        max_use_ttl_ms: MAX_CREDENTIAL_TTL_MS,
+    };
+    Ok(FillResponse::approved(req.request_id, cred)?)
+}

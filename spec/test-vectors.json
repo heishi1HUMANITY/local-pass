@@ -1,0 +1,249 @@
+{
+  "version": 1,
+  "sas": {
+    "handshake_hash_hex": "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f",
+    "context_utf8": "localpass-sas-v1",
+    "expected_sas": "546855"
+  },
+  "hkdf_entry_key": {
+    "dek_hex": "4a7e91025c883fd4196ba0e723518dc670942af3116482b5390ec857a1d9446f",
+    "salt_utf8": "localpass-vault-v1",
+    "entry_id": "550e8400-e29b-41d4-a716-446655440000",
+    "expected_entry_key_hex": "efb3ebb79ba2f77124710d83edf7c846615a00f99fe09a47a3193e173a114f35"
+  },
+  "aes_gcm_entry": {
+    "dek_hex": "4a7e91025c883fd4196ba0e723518dc670942af3116482b5390ec857a1d9446f",
+    "entry_id": "550e8400-e29b-41d4-a716-446655440000",
+    "canonical_origin": "https://accounts.example.com",
+    "nonce_hex": "123456789abcdef011223344",
+    "plaintext_utf8": "correct-horse-battery-staple",
+    "plaintext_hex": "636f72726563742d686f7273652d626174746572792d737461706c65",
+    "expected_aad_utf8": "550e8400-e29b-41d4-a716-446655440000|https://accounts.example.com|v1",
+    "expected_aad_hex": "35353065383430302d653239622d343164342d613731362d3434363635353434303030307c68747470733a2f2f6163636f756e74732e6578616d706c652e636f6d7c7631",
+    "expected_ciphertext_hex": "40bdebf292cbec25fcbef7ce4b731284d42dca10cc804641d2f75d3f0505435c1eceedf601f04dd0310a1f94"
+  },
+  "cbor_messages": {
+    "pairing_request": {
+      "token_hex": "0102030405060708090a0b0c0d0e0f10",
+      "phone_id": "11111111-2222-4333-8444-555555555555",
+      "phone_name": "Pixel-9-Pro",
+      "cbor_hex": "a4647479706568706169725f72657165746f6b656e500102030405060708090a0b0c0d0e0f106870686f6e655f6964782431313131313131312d323232322d343333332d383434342d3535353535353535353535356a70686f6e655f6e616d656b506978656c2d392d50726f"
+    },
+    "pairing_response_accepted": {
+      "accepted": true,
+      "error": null,
+      "cbor_hex": "a2647479706568706169725f726573686163636570746564f5"
+    },
+    "fill_request": {
+      "request_id_hex": "aabbccddeeff00112233445566778899",
+      "timestamp_ms": 1796194800123,
+      "timeout_ms": 30000,
+      "origin": "https://accounts.example.com",
+      "top_level_origin": "https://accounts.example.com",
+      "action": "login",
+      "cbor_hex": "a764747970656866696c6c5f7265716a726571756573745f696450aabbccddeeff001122334455667788996c74696d657374616d705f6d731b000001a2358d91fb6a74696d656f75745f6d73197530666f726967696e781c68747470733a2f2f6163636f756e74732e6578616d706c652e636f6d70746f705f6c6576656c5f6f726967696e781c68747470733a2f2f6163636f756e74732e6578616d706c652e636f6d66616374696f6e656c6f67696e"
+    },
+    "fill_response_approved": {
+      "request_id_hex": "aabbccddeeff00112233445566778899",
+      "status": "APPROVED",
+      "username": "alice@example.com",
+      "secret": "Tr0ub4dor&3",
+      "max_use_ttl_ms": 5000,
+      "cbor_hex": "a464747970656866696c6c5f7265736a726571756573745f696450aabbccddeeff001122334455667788996673746174757368415050524f5645446a63726564656e7469616ca368757365726e616d6571616c696365406578616d706c652e636f6d667365637265746b547230756234646f7226336e6d61785f7573655f74746c5f6d73191388"
+    },
+    "fill_response_denied": {
+      "request_id_hex": "aabbccddeeff00112233445566778899",
+      "status": "DENIED",
+      "error": "User denied autofill",
+      "cbor_hex": "a464747970656866696c6c5f7265736a726571756573745f696450aabbccddeeff00112233445566778899667374617475736644454e494544656572726f7274557365722064656e696564206175746f66696c6c"
+    }
+  },
+  "recovery_key": {
+    "raw_key_hex": "7f2a914ce30855d16b19a43e82f70c539e2147b8d0663a8f14c27905e84b6d33",
+    "encoded": "P4VJ-CTHD-BBK5-C2YZ-UQ7I-F5YM-KOPC-CR5Y-2BTD-VDYU-YJ4Q-L2CL-NUZQ-UOZ2",
+    "checksum_chars": "UOZ2",
+    "invalid_checksum_example": "P4VJ-CTHD-BBK5-C2YZ-UQ7I-F5YM-KOPC-CR5Y-2BTD-VDYU-YJ4Q-L2CL-NUZQ-UOZA"
+  },
+  "lpbk_backup": {
+    "without_passphrase": {
+      "recovery_key_hex": "7f2a914ce30855d16b19a43e82f70c539e2147b8d0663a8f14c27905e84b6d33",
+      "recovery_key_encoded": "P4VJ-CTHD-BBK5-C2YZ-UQ7I-F5YM-KOPC-CR5Y-2BTD-VDYU-YJ4Q-L2CL-NUZQ-UOZ2",
+      "passphrase": null,
+      "salt_hex": "21212121212121212121212121212121",
+      "nonce_hex": "313131313131313131313131",
+      "snapshot": {
+        "v": 1,
+        "created_at": 1796194800,
+        "entries": [
+          {
+            "entry_id": "550e8400-e29b-41d4-a716-446655440000",
+            "origin": "https://accounts.example.com",
+            "allow_subdomains": false,
+            "username": "alice@example.com",
+            "secret": "Tr0ub4dor&3",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+            "created_at": 1796194700,
+            "updated_at": 1796194700
+          }
+        ]
+      },
+      "lpbk_hex": "4c50424b01000000005ba8617601636b6466686172676f6e326964656d5f6b69621a000100006174036170016473616c745021212121212121212121212121212121656e6f6e63654c3131313131313131313131316e6861735f70617373706872617365f4a944ea31549a72f91f59a61904bf8df221a064f9a2f24bfa50c9888a45db81386a0b2df86868bacbcd3b19c86338e34b2420712399ffed8c3e2dfbcdc81562476f5369976ae157c776d13b0d7cf7f4e6000e8d15e53a0d06f42dc7eacf498ecb7875b1fbf0a0c845503964538a085b030bdc9e602add9bb33c6a62fee358077f226515b9cde5fde4720f5cdd0743260101e431c248d90a892664d0601af914a103d3da6246bd19e86adf0782e97676f4d6d3d9715fdf0bf3a0d9efeb779a81213b678bb39bcc5a72aacd05931a40af4ac1109bda1d9be5b865de5103d78f65697de4fc9793e7dd56a347518a104c7159c25c5f8d5f4923ceb6fd23865d7a56"
+    },
+    "with_passphrase": {
+      "recovery_key_hex": "7f2a914ce30855d16b19a43e82f70c539e2147b8d0663a8f14c27905e84b6d33",
+      "recovery_key_encoded": "P4VJ-CTHD-BBK5-C2YZ-UQ7I-F5YM-KOPC-CR5Y-2BTD-VDYU-YJ4Q-L2CL-NUZQ-UOZ2",
+      "passphrase": "test-passphrase-123",
+      "salt_hex": "41414141414141414141414141414141",
+      "nonce_hex": "515151515151515151515151",
+      "snapshot": {
+        "v": 1,
+        "created_at": 1796194800,
+        "entries": [
+          {
+            "entry_id": "550e8400-e29b-41d4-a716-446655440000",
+            "origin": "https://accounts.example.com",
+            "allow_subdomains": false,
+            "username": "alice@example.com",
+            "secret": "Tr0ub4dor&3",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+            "created_at": 1796194700,
+            "updated_at": 1796194700
+          }
+        ]
+      },
+      "lpbk_hex": "4c50424b01000000005ba8617601636b6466686172676f6e326964656d5f6b69621a000100006174036170016473616c745041414141414141414141414141414141656e6f6e63654c5151515151515151515151516e6861735f70617373706872617365f5eafc52da19fef922e4e7134abafc9d15ed4251db5c61a7356ca0cba5357584a5e23dc6c3b88067eca86f785a78de9c4b6888915b030f140073c8cfcb9a0e83fbeb6ba656f7a42350cb7254f9e6361321cd5b0ef27bca60d4b10e2a367fb3a76fef5bfcae066bfa4c14c6929f743cbe24aac17fd2ed00a4a9fe498caaf10205fa2fb84e96dc6c15063e1c9a0da9fa470ebcae51aecc7e7cdc04e71f5aee629354ee69d4ff4faa36a996f1c8798befbdb5df0f7608b8e6d6a3bccc61e618c3e2bcf142e41811c2d710289ac25946e25858cc64cb0354f6a0055239d569d6b820d718cf4be66fb2ac0b2c23170b3b221fb8eb1ce4a753df713bae44c5ba1efb67"
+    }
+  },
+  "origin_validation": [
+    {
+      "name": "canonical_https_default_port_trailing_slash",
+      "origin": "HTTPS://Accounts.Example.COM:443/",
+      "top_level_origin": "https://accounts.example.com",
+      "allow_dev_localhost": false,
+      "entry_origin": "https://accounts.example.com",
+      "allow_subdomains": false,
+      "expected_valid": true,
+      "expected_canonical": "https://accounts.example.com",
+      "expected_idn_warning": false,
+      "expected_matches_entry": true,
+      "expected_error_kind": null
+    },
+    {
+      "name": "reject_http_in_production",
+      "origin": "http://localhost:3000",
+      "top_level_origin": "http://localhost:3000",
+      "allow_dev_localhost": false,
+      "entry_origin": null,
+      "allow_subdomains": false,
+      "expected_valid": false,
+      "expected_canonical": null,
+      "expected_idn_warning": false,
+      "expected_matches_entry": null,
+      "expected_error_kind": "InvalidOrigin"
+    },
+    {
+      "name": "allow_dev_localhost_127",
+      "origin": "http://127.0.0.1:8080/",
+      "top_level_origin": "http://127.0.0.1:8080",
+      "allow_dev_localhost": true,
+      "entry_origin": "http://127.0.0.1:8080",
+      "allow_subdomains": false,
+      "expected_valid": true,
+      "expected_canonical": "http://127.0.0.1:8080",
+      "expected_idn_warning": false,
+      "expected_matches_entry": true,
+      "expected_error_kind": null
+    },
+    {
+      "name": "reject_dev_zero_addr_and_lan_ip",
+      "origin": "http://0.0.0.0:8080",
+      "top_level_origin": "http://0.0.0.0:8080",
+      "allow_dev_localhost": true,
+      "entry_origin": null,
+      "allow_subdomains": false,
+      "expected_valid": false,
+      "expected_canonical": null,
+      "expected_idn_warning": false,
+      "expected_matches_entry": null,
+      "expected_error_kind": "InvalidOrigin"
+    },
+    {
+      "name": "reject_userinfo",
+      "origin": "https://user:pass@example.com",
+      "top_level_origin": "https://user:pass@example.com",
+      "allow_dev_localhost": false,
+      "entry_origin": null,
+      "allow_subdomains": false,
+      "expected_valid": false,
+      "expected_canonical": null,
+      "expected_idn_warning": false,
+      "expected_matches_entry": null,
+      "expected_error_kind": "InvalidOrigin"
+    },
+    {
+      "name": "reject_path_in_origin",
+      "origin": "https://example.com/login",
+      "top_level_origin": "https://example.com/login",
+      "allow_dev_localhost": false,
+      "entry_origin": null,
+      "allow_subdomains": false,
+      "expected_valid": false,
+      "expected_canonical": null,
+      "expected_idn_warning": false,
+      "expected_matches_entry": null,
+      "expected_error_kind": "InvalidOrigin"
+    },
+    {
+      "name": "reject_cross_origin_iframe",
+      "origin": "https://login.example.com",
+      "top_level_origin": "https://evil.example.org",
+      "allow_dev_localhost": false,
+      "entry_origin": null,
+      "allow_subdomains": false,
+      "expected_valid": false,
+      "expected_canonical": null,
+      "expected_idn_warning": false,
+      "expected_matches_entry": null,
+      "expected_error_kind": "CrossOriginIframe"
+    },
+    {
+      "name": "detect_punycode_idn_warning",
+      "origin": "https://xn--pple-43d.com",
+      "top_level_origin": "https://xn--pple-43d.com",
+      "allow_dev_localhost": false,
+      "entry_origin": "https://apple.com",
+      "allow_subdomains": true,
+      "expected_valid": true,
+      "expected_canonical": "https://xn--pple-43d.com",
+      "expected_idn_warning": true,
+      "expected_matches_entry": false,
+      "expected_error_kind": null
+    },
+    {
+      "name": "subdomain_match_allowed_for_registrable_domain",
+      "origin": "https://auth.example.com",
+      "top_level_origin": "https://auth.example.com",
+      "allow_dev_localhost": false,
+      "entry_origin": "https://example.com",
+      "allow_subdomains": true,
+      "expected_valid": true,
+      "expected_canonical": "https://auth.example.com",
+      "expected_idn_warning": false,
+      "expected_matches_entry": true,
+      "expected_error_kind": null
+    },
+    {
+      "name": "subdomain_match_rejected_for_public_suffix",
+      "origin": "https://evil.co.uk",
+      "top_level_origin": "https://evil.co.uk",
+      "allow_dev_localhost": false,
+      "entry_origin": "https://co.uk",
+      "allow_subdomains": true,
+      "expected_valid": true,
+      "expected_canonical": "https://evil.co.uk",
+      "expected_idn_warning": false,
+      "expected_matches_entry": false,
+      "expected_error_kind": null
+    }
+  ]
+}

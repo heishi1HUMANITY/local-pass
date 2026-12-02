@@ -1,0 +1,167 @@
+use localpass_pc_helper::native_messaging::{
+    build_native_manifest, read_native_frame, write_native_frame, NativeRequest, NativeResponse,
+};
+use localpass_pc_helper::service::{run_stdio_loop_with_io, PairingMode, PcHelperService};
+use localpass_protocol::{
+    Credential, FillRequest, FillResponse, FillStatus, NoiseHandshake, PairingQrPayload,
+    PairingRequest, PairingResponse, ReliableFrameTransport, SessionKind, StaticKeypair,
+    TcpFrameTransport,
+};
+use std::io::Cursor;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn native_messaging_stdio_status_pair_wait_list_remove() {
+    let dir = TempDir::new().unwrap();
+    let svc = PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+
+    // Build a stdio input stream: status -> start_pair -> list_devices
+    let mut stdin_bytes = Vec::new();
+    write_native_frame(&mut stdin_bytes, br#"{"cmd":"status"}"#).unwrap();
+    write_native_frame(&mut stdin_bytes, br#"{"cmd":"start_pair","pc_name":"Test-Laptop","bind_addr":"127.0.0.1:0"}"#).unwrap();
+
+    let mut stdout_bytes = Vec::new();
+    run_stdio_loop_with_io(svc.clone(), Cursor::new(stdin_bytes), &mut stdout_bytes)
+        .await
+        .unwrap();
+
+    let mut out_cursor = Cursor::new(stdout_bytes);
+    let f1 = read_native_frame(&mut out_cursor).unwrap().unwrap();
+    let r1: NativeResponse = serde_json::from_slice(&f1).unwrap();
+    assert!(r1.ok);
+    assert_eq!(r1.cmd, "status");
+    assert_eq!(r1.data["paired_count"], 0);
+
+    let f2 = read_native_frame(&mut out_cursor).unwrap().unwrap();
+    let r2: NativeResponse = serde_json::from_slice(&f2).unwrap();
+    assert!(r2.ok);
+    assert_eq!(r2.cmd, "start_pair");
+    assert!(r2.data["qr_svg"].as_str().unwrap().contains("<svg"));
+
+    let qr_json = r2.data["qr_payload"].as_str().unwrap();
+    let qr = PairingQrPayload::from_json(qr_json).unwrap();
+    let validated = qr.validate(None).unwrap();
+
+    // Connect as phone (Noise_IK initiator)
+    let phone_kp = StaticKeypair::generate().unwrap();
+    let mut transport = TcpFrameTransport::connect(&validated.endpoints[0]).await.unwrap();
+    transport.send_demux(SessionKind::Pairing).await.unwrap();
+    let mut hs = NoiseHandshake::new_pairing_initiator(&phone_kp, &validated.pc_pub).unwrap();
+    let m1 = hs.write_message(b"").unwrap();
+    transport.send_frame(&m1).await.unwrap();
+    let m2 = transport.recv_frame().await.unwrap();
+    hs.read_message(&m2).unwrap();
+    let mut noise = hs.into_transport().unwrap();
+    let phone_sas = noise.sas();
+
+    let req = PairingRequest::new(validated.token, "phone-uuid-1", "Pixel-9");
+    let req_ct = noise.encrypt(&req.to_cbor().unwrap()).unwrap();
+    transport.send_frame(&req_ct).await.unwrap();
+    let res_ct = transport.recv_frame().await.unwrap();
+    let res = PairingResponse::from_cbor(&noise.decrypt(&res_ct).unwrap()).unwrap();
+    assert!(res.accepted);
+
+    // WaitPair observes pairing completion & matching SAS
+    let wait_resp = svc
+        .handle_request(NativeRequest::WaitPair {
+            timeout_ms: Some(2000),
+        })
+        .await;
+    assert!(wait_resp.ok);
+    assert_eq!(wait_resp.data["paired"], true);
+    assert_eq!(wait_resp.data["sas"], phone_sas);
+    assert_eq!(wait_resp.data["phone_id"], "phone-uuid-1");
+
+    // List devices
+    let list_resp = svc.handle_request(NativeRequest::ListDevices).await;
+    assert_eq!(list_resp.data["devices"].as_array().unwrap().len(), 1);
+
+    // Remove device
+    let rem_resp = svc
+        .handle_request(NativeRequest::RemoveDevice {
+            phone_id: "phone-uuid-1".into(),
+        })
+        .await;
+    assert_eq!(rem_resp.data["removed"], true);
+}
+
+#[tokio::test]
+async fn fill_client_checks_ttl_and_request_id_echo() {
+    let dir = TempDir::new().unwrap();
+    let svc = PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+
+    // Register a mock phone key directly in PcKeyStore
+    let phone_kp = StaticKeypair::generate().unwrap();
+    {
+        let mut store = svc.store().lock().await;
+        store
+            .upsert_device(localpass_pc_helper::keystore::PairedPhone::new(
+                "phone-fill-1".into(),
+                "MockPhone".into(),
+                phone_kp.public_bytes(),
+                None,
+            ))
+            .unwrap();
+    }
+    let pc_pub = { *svc.store().lock().await.pc_pub() };
+
+    // Spawn mock Noise_KK responder that returns an over-limit TTL (6000 > 5000)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let phone_kp_clone = phone_kp.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut transport = TcpFrameTransport::from_stream(stream);
+        assert_eq!(transport.recv_demux().await.unwrap(), SessionKind::Session);
+        let mut hs = NoiseHandshake::new_session_responder(&phone_kp_clone, &pc_pub).unwrap();
+        let m1 = transport.recv_frame().await.unwrap();
+        hs.read_message(&m1).unwrap();
+        let m2 = hs.write_message(b"").unwrap();
+        transport.send_frame(&m2).await.unwrap();
+        let mut noise = hs.into_transport().unwrap();
+
+        let req_ct = transport.recv_frame().await.unwrap();
+        let req = FillRequest::from_cbor(&noise.decrypt(&req_ct).unwrap()).unwrap();
+        // Send invalid TTL = 6000 directly via CBOR bytes (bypassing FillResponse::approved check)
+        let bad_resp = FillResponse {
+            msg_type: "fill_res".into(),
+            request_id: req.request_id,
+            status: FillStatus::Approved,
+            credential: Some(Credential {
+                username: "alice".into(),
+                secret: "hunter2".into(),
+                max_use_ttl_ms: 6000,
+            }),
+            error: None,
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&bad_resp, &mut cbor).unwrap();
+        let ct = noise.encrypt(&cbor).unwrap();
+        transport.send_frame(&ct).await.unwrap();
+    });
+
+    let resp = svc
+        .handle_request(NativeRequest::Fill {
+            origin: "https://example.com".into(),
+            top_level_origin: "https://example.com".into(),
+            action: "login".into(),
+            phone_id: Some("phone-fill-1".into()),
+            endpoint: Some(addr),
+            timeout_ms: Some(5000),
+        })
+        .await;
+    assert!(!resp.ok);
+}
+
+#[test]
+fn print_manifest_contains_expected_fields() {
+    let manifest = build_native_manifest(r"C:\path\localpass-pc-helper.exe", &["abcdefghijklmnopabcdefghijklmnop".into()]);
+    assert_eq!(manifest["name"], "com.localpass.helper");
+    assert_eq!(manifest["type"], "stdio");
+    assert_eq!(
+        manifest["allowed_origins"][0],
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+    );
+}

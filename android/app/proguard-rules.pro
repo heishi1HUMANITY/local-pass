@@ -1,0 +1,2 @@
+-keep class co.nstant.in.cbor.** { *; }
+-keep class org.bouncycastle.** { *; }
