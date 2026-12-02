@@ -102,7 +102,7 @@ class MainActivity : FragmentActivity() {
 
         keystoreManager = KeystoreManager(applicationContext)
         vaultRepository = VaultRepository(File(filesDir, "vault"))
-        pairingStore = PairingStore(File(filesDir, "pairing"))
+        pairingStore = PairingStore(File(filesDir, "pairing"), keystoreManager.pairingKeyWrapper())
 
         isVaultInitialized = vaultRepository.isInitialized()
         isStrongBoxBacked = keystoreManager.isStrongBoxBacked()

@@ -1,6 +1,8 @@
 package com.localpass.app.vault
 
 import android.os.Build
+import com.localpass.app.crypto.PairingKeyWrapper
+import com.localpass.app.crypto.zeroize
 import com.localpass.app.crypto.NoiseCrypto
 import com.localpass.app.crypto.NoiseRole
 import com.localpass.app.crypto.NoiseSession
@@ -15,6 +17,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Base64
@@ -57,8 +61,9 @@ data class PendingPairingHandshake(
  * Persists the Phone's identity (UUID, display name, X25519 static keypair)
  * and paired PC public keys inside app-private storage (excluded from backups).
  */
-class PairingStore(private val storeDir: File) {
-    private val storeFile = File(storeDir, "pairing_store.json")
+class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWrapper) {
+    private val storeFile = File(storeDir, "pairing_store.enc")
+    private val legacyFile = File(storeDir, "pairing_store.json")
     private val b64 = Base64.getEncoder()
     private val b64Dec = Base64.getDecoder()
 
@@ -71,12 +76,18 @@ class PairingStore(private val storeDir: File) {
 
     init {
         if (!storeDir.exists()) storeDir.mkdirs()
-        if (storeFile.exists()) {
-            val root = JSONObject(storeFile.readText(Charsets.UTF_8))
+        val encrypted = storeFile.exists()
+        if (encrypted || legacyFile.exists()) {
+            val bytes = if (encrypted) wrapper.unprotect(storeFile.readBytes()) else legacyFile.readBytes()
+            val root = try {
+                JSONObject(bytes.toString(Charsets.UTF_8))
+            } finally {
+                bytes.zeroize()
+            }
             phoneId = root.getString("phone_id")
             phoneName = root.getString("phone_name")
             val priv = b64Dec.decode(root.getString("phone_priv"))
-            phoneKeyPair = NoiseCrypto.x25519FromPrivateKey(priv)
+            phoneKeyPair = try { NoiseCrypto.x25519FromPrivateKey(priv) } finally { priv.zeroize() }
             val pcs = root.optJSONArray("pcs") ?: JSONArray()
             for (i in 0 until pcs.length()) {
                 val obj = pcs.getJSONObject(i)
@@ -89,6 +100,8 @@ class PairingStore(private val storeDir: File) {
                 )
                 pairedPcs[rec.pcId] = rec
             }
+            if (!encrypted) persistLocked()
+            Files.deleteIfExists(legacyFile.toPath())
         } else {
             phoneId = UUID.randomUUID().toString()
             phoneName = "${Build.MANUFACTURER ?: "Android"} ${Build.MODEL ?: "Phone"}".trim()
@@ -227,6 +240,21 @@ class PairingStore(private val storeDir: File) {
             put("phone_priv", b64.encodeToString(phoneKeyPair.privateKey))
             put("pcs", pcsArr)
         }
-        storeFile.writeText(root.toString(2), Charsets.UTF_8)
+        val plaintext = root.toString().toByteArray(Charsets.UTF_8)
+        val protected = try {
+            wrapper.protect(plaintext)
+        } finally {
+            plaintext.zeroize()
+        }
+        val tmp = File.createTempFile(".pairing-", ".tmp", storeDir)
+        try {
+            tmp.outputStream().use {
+                it.write(protected)
+                it.fd.sync()
+            }
+            Files.move(tmp.toPath(), storeFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
+        }
     }
 }

@@ -9,10 +9,11 @@ use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const KEYSTORE_FILENAME: &str = "pc_keystore.dat";
-#[cfg(windows)]
-const DPAPI_ENTROPY: &[u8] = b"localpass-pc-keystore-v1";
-#[cfg(not(windows))]
-const NON_WINDOWS_MAGIC: &[u8] = b"LPKS1\x00";
+const KEYSTORE_AAD: &[u8] = b"localpass-pc-keystore-v1";
+#[cfg(unix)]
+const LEGACY_MAGIC: &[u8] = b"LPKS1\x00";
+#[cfg(unix)]
+const NON_WINDOWS_MAGIC: &[u8] = b"LPKS2\x00";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairedPhone {
@@ -95,7 +96,17 @@ impl PcKeyStore {
         if path.exists() {
             let protected = fs::read(&path)
                 .with_context(|| format!("failed to read keystore {}", path.display()))?;
-            let plaintext = Zeroizing::new(unprotect_bytes(&protected)?);
+            let mut migrate = false;
+            #[cfg(unix)]
+            let payload = if let Some(plaintext) = protected.strip_prefix(LEGACY_MAGIC) {
+                migrate = true;
+                Zeroizing::new(plaintext.to_vec())
+            } else {
+                Zeroizing::new(unprotect_local(data_dir, KEYSTORE_AAD, &protected)?)
+            };
+            #[cfg(windows)]
+            let payload = Zeroizing::new(unprotect_local(data_dir, KEYSTORE_AAD, &protected)?);
+            let plaintext = payload;
             let disk: KeyStoreDisk = serde_json::from_slice(&plaintext)
                 .context("failed to deserialize protected PC keystore")?;
             let priv_vec = Zeroizing::new(
@@ -125,8 +136,11 @@ impl PcKeyStore {
             if let Some(name) = default_pc_name {
                 if !name.trim().is_empty() && name != store.pc_name {
                     store.pc_name = name;
-                    store.save()?;
+                    migrate = true;
                 }
+            }
+            if migrate {
+                store.save()?;
             }
             return Ok(store);
         }
@@ -157,7 +171,11 @@ impl PcKeyStore {
             devices: self.devices.clone(),
         };
         let plaintext = Zeroizing::new(serde_json::to_vec(&disk)?);
-        let protected = protect_bytes(&plaintext)?;
+        let protected = protect_local(
+            self.path.parent().context("missing keystore directory")?,
+            KEYSTORE_AAD,
+            &plaintext,
+        )?;
         write_atomic(&self.path, &protected)
     }
 
@@ -285,30 +303,23 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("invalid keystore path"))?;
-    let tmp_path = parent.join(format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("keystore"),
-        Uuid::new_v4()
-    ));
-    fs::write(&tmp_path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp_path, path)?;
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("invalid keystore path")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
     Ok(())
 }
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn protect_local(
+    _data_dir: &Path,
+    entropy_bytes: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -320,8 +331,8 @@ fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
         pbData: plaintext.as_ptr() as *mut u8,
     };
     let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_ptr() as *mut u8,
     };
     let mut data_out = CRYPT_INTEGER_BLOB {
         cbData: 0,
@@ -358,7 +369,11 @@ fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unprotect_local(
+    _data_dir: &Path,
+    entropy_bytes: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -370,8 +385,8 @@ fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
         pbData: ciphertext.as_ptr() as *mut u8,
     };
     let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_ptr() as *mut u8,
     };
     let mut data_out = CRYPT_INTEGER_BLOB {
         cbData: 0,
@@ -398,32 +413,98 @@ fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
         ));
     }
     let out = unsafe {
-        let slice = std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize);
-        let mut vec = slice.to_vec();
-        // Zero Windows heap buffer before freeing.
-        std::ptr::write_bytes(data_out.pbData, 0, data_out.cbData as usize);
+        let slice = std::slice::from_raw_parts_mut(data_out.pbData, data_out.cbData as usize);
+        let vec = slice.to_vec();
+        slice.zeroize();
         LocalFree(data_out.pbData as _);
-        let ret = vec.clone();
-        vec.zeroize();
-        ret
+        vec
     };
     Ok(out)
 }
 
-#[cfg(not(windows))]
-fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(NON_WINDOWS_MAGIC.len() + plaintext.len());
-    out.extend_from_slice(NON_WINDOWS_MAGIC);
-    out.extend_from_slice(plaintext);
-    Ok(out)
+#[cfg(unix)]
+fn local_wrap_key(data_dir: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>> {
+    use rand::{rngs::OsRng, RngCore};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = data_dir.join(".pc_keystore.kek");
+    if create && !path.exists() {
+        let mut key = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(key.as_mut());
+        let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(key.as_ref())?;
+        file.as_file().sync_all()?;
+        match file.persist_noclobber(&path) {
+            Ok(_) => return Ok(key),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::ensure!(
+        !fs::symlink_metadata(&path)?.file_type().is_symlink(),
+        "invalid keystore wrap key"
+    );
+    let mut file = fs::File::open(&path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.permissions().mode() & 0o777 == 0o600
+            && metadata.len() == 32,
+        "keystore wrap key must be a 32-byte file with permissions 0600"
+    );
+    let mut key = Zeroizing::new([0; 32]);
+    file.read_exact(key.as_mut())?;
+    Ok(key)
 }
 
-#[cfg(not(windows))]
-fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
-    if !ciphertext.starts_with(NON_WINDOWS_MAGIC) {
-        return Err(anyhow!("invalid non-Windows keystore envelope"));
-    }
-    Ok(ciphertext[NON_WINDOWS_MAGIC.len()..].to_vec())
+#[cfg(unix)]
+pub(crate) fn protect_local(data_dir: &Path, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::{
+        aead::{Aead, Payload},
+        Aes256Gcm, KeyInit, Nonce,
+    };
+    use rand::{rngs::OsRng, RngCore};
+    let key = local_wrap_key(data_dir, true)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("256-bit wrap key");
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let encrypted = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| anyhow!("keystore encryption failed"))?;
+    Ok([NON_WINDOWS_MAGIC, &nonce, &encrypted].concat())
+}
+
+#[cfg(unix)]
+pub(crate) fn unprotect_local(data_dir: &Path, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::{
+        aead::{Aead, Payload},
+        Aes256Gcm, KeyInit, Nonce,
+    };
+    let payload = ciphertext
+        .strip_prefix(NON_WINDOWS_MAGIC)
+        .context("invalid protected keystore envelope")?;
+    anyhow::ensure!(payload.len() >= 28, "truncated protected keystore envelope");
+    let (nonce, encrypted) = payload.split_at(12);
+    let key = local_wrap_key(data_dir, false)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("256-bit wrap key");
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: encrypted,
+                aad,
+            },
+        )
+        .map_err(|_| anyhow!("keystore authentication failed"))
 }
 
 #[cfg(test)]
