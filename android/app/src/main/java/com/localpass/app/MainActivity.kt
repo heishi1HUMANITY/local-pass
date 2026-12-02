@@ -29,85 +29,54 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.localpass.app.crypto.BackupCrypto
-import com.localpass.app.crypto.KeystoreManager
-import com.localpass.app.crypto.NoiseRole
-import com.localpass.app.crypto.NoiseSession
 import com.localpass.app.crypto.VaultCrypto
 import com.localpass.app.crypto.zeroize
-import com.localpass.app.protocol.CanonicalOrigin
 import com.localpass.app.protocol.CborCodec
 import com.localpass.app.protocol.CredentialPayload
 import com.localpass.app.protocol.FillAction
-import com.localpass.app.protocol.FillRequest
 import com.localpass.app.protocol.FillResponse
 import com.localpass.app.protocol.FillStatus
-import com.localpass.app.protocol.OriginMatcher
-import com.localpass.app.protocol.OriginValidationResult
-import com.localpass.app.protocol.ReplayCheckResult
-import com.localpass.app.protocol.ReplayGuard
-import com.localpass.app.transport.BleGattTransport
-import com.localpass.app.transport.LanTcpServer
-import com.localpass.app.transport.NsdAdvertiser
-import com.localpass.app.transport.ProtocolFraming
-import com.localpass.app.transport.ReliableFrameTransport
 import com.localpass.app.ui.ApprovalGateScreen
 import com.localpass.app.ui.BackupRestoreScreen
-import com.localpass.app.ui.PendingApprovalUiModel
 import com.localpass.app.ui.QrPairingScreen
 import com.localpass.app.ui.VaultScreen
 import com.localpass.app.vault.PairedPcRecord
-import com.localpass.app.vault.PairingStore
 import com.localpass.app.vault.PendingPairingHandshake
-import com.localpass.app.vault.VaultEntryMetadata
 import com.localpass.app.vault.VaultRepository
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.Mutex
-import java.io.File
 import javax.crypto.Cipher
 
-private data class PendingApprovalSession(
-    val request: FillRequest,
-    val canonicalOrigin: CanonicalOrigin,
-    val ui: PendingApprovalUiModel,
-    val deferred: CompletableDeferred<FillResponse> = CompletableDeferred()
-)
-
 class MainActivity : FragmentActivity() {
-    private lateinit var keystoreManager: KeystoreManager
-    private lateinit var vaultRepository: VaultRepository
-    private lateinit var pairingStore: PairingStore
-
-    private val replayGuard = ReplayGuard()
-    private var lanServer: LanTcpServer? = null
-    private var nsdAdvertiser: NsdAdvertiser? = null
-    private var bleGattTransport: BleGattTransport? = null
+    private val model by lazy { ViewModelProvider(this)[MainViewModel::class.java] }
+    private val runtime get() = model.runtime
+    private val keystoreManager get() = runtime.keystore
+    private val vaultRepository get() = runtime.vaultRepository
+    private val pairingStore get() = runtime.pairingStore
+    private val pendingApproval get() = runtime.pendingApproval.value
+    private var biometricsInProgress: PendingApprovalSession? = null
+    private var pickingBackupFile = false
 
     private var activeTab by mutableIntStateOf(0)
-    private var isVaultInitialized by mutableStateOf(false)
-    private var isVaultUnlocked by mutableStateOf(false)
-    private var isStrongBoxBacked by mutableStateOf(false)
-    private var vaultEntries by mutableStateOf<List<VaultEntryMetadata>>(emptyList())
     private var pairedPcs by mutableStateOf<List<PairedPcRecord>>(emptyList())
     private var pendingPairing by mutableStateOf<PendingPairingHandshake?>(null)
     private var statusMessage by mutableStateOf<String?>(null)
     private var pairingStatus by mutableStateOf<String?>(null)
 
-    private val approvalMutex = Mutex()
-    private var pendingApproval by mutableStateOf<PendingApprovalSession?>(null)
-    private var biometricsInProgress: PendingApprovalSession? = null
-
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
         if (granted.values.all { it }) {
-            bleGattTransport?.start()
+            runtime.setExperimentalBle(true)
         }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) LocalPassListenerService.setEnabled(this, true)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,25 +85,21 @@ class MainActivity : FragmentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) window.setHideOverlayWindows(true)
         window.decorView.filterTouchesWhenObscured = true
 
-        keystoreManager = KeystoreManager(applicationContext)
-        vaultRepository = VaultRepository(File(filesDir, "vault"))
-        pairingStore = PairingStore(File(filesDir, "pairing"), keystoreManager.pairingKeyWrapper())
-
-        isVaultInitialized = vaultRepository.isInitialized()
-        isStrongBoxBacked = keystoreManager.isStrongBoxBacked()
+        pickingBackupFile = savedInstanceState?.getBoolean("pickingBackupFile") ?: false
         pairedPcs = pairingStore.listPairedPcs()
-
-        startTransports()
 
         setContent {
             MaterialTheme {
-                val approval = pendingApproval
-                if (approval != null) {
+                val approval by model.pendingApproval.collectAsStateWithLifecycle()
+                val vault by model.vault.collectAsStateWithLifecycle()
+                val settings by model.settings.collectAsStateWithLifecycle()
+                val activeApproval = approval
+                if (activeApproval != null) {
                     ApprovalGateScreen(
-                        request = approval.ui,
-                        onApproveWithBiometric = { handleApproveFill(approval) },
-                        onDeny = { approval.deferred.complete(FillResponse(
-                            requestId = approval.request.requestId, status = FillStatus.DENIED, error = "Denied by user"
+                        request = activeApproval.ui,
+                        onApproveWithBiometric = { handleApproveFill(activeApproval) },
+                        onDeny = { activeApproval.deferred.complete(FillResponse(
+                            requestId = activeApproval.request.requestId, status = FillStatus.DENIED, error = "Denied by user"
                         )) }
                     )
                 } else {
@@ -164,16 +129,14 @@ class MainActivity : FragmentActivity() {
                     ) { innerPadding ->
                         when (activeTab) {
                             0 -> VaultScreen(
-                                isInitialized = isVaultInitialized,
-                                isUnlocked = isVaultUnlocked,
-                                isStrongBoxBacked = isStrongBoxBacked,
-                                entries = vaultEntries,
+                                isInitialized = vault.initialized,
+                                isUnlocked = vault.unlocked,
+                                isStrongBoxBacked = vault.strongBox,
+                                entries = vault.entries,
                                 statusMessage = statusMessage,
                                 onUnlockVault = { triggerVaultUnlockOrInit() },
                                 onLockVault = {
-                                    vaultRepository.lock()
-                                    isVaultUnlocked = false
-                                    vaultEntries = emptyList()
+                                    runtime.lockVault()
                                     statusMessage = "Vault locked."
                                 },
                                 onAddEntry = { origin, user, pass, totp, sub ->
@@ -183,18 +146,25 @@ class MainActivity : FragmentActivity() {
                                             username = user,
                                             secret = pass,
                                             totpSecret = totp,
-                                            allowSubdomains = sub
+                                            allowSubdomains = sub,
+                                            allowDevLocalhost = settings.allowDevLocalhost
                                         )
                                     }.onSuccess {
-                                        vaultEntries = vaultRepository.listEntries()
+                                        runtime.refreshVault()
                                         statusMessage = "Saved ${it.canonicalOrigin}"
                                     }.onFailure {
                                         statusMessage = "Failed: ${it.message}"
                                     }
                                 },
+                                backgroundListening = settings.backgroundListening,
+                                experimentalBle = settings.experimentalBle,
+                                allowDevLocalhost = settings.allowDevLocalhost,
+                                onSetBackgroundListening = ::setBackgroundListening,
+                                onSetExperimentalBle = ::setExperimentalBle,
+                                onSetDevLocalhost = runtime::setDevLocalhost,
                                 onDeleteEntry = { entryId ->
                                     vaultRepository.deleteEntry(entryId)
-                                    vaultEntries = vaultRepository.listEntries()
+                                    runtime.refreshVault()
                                 },
                                 modifier = Modifier.padding(innerPadding)
                             )
@@ -214,8 +184,12 @@ class MainActivity : FragmentActivity() {
                             )
 
                             2 -> BackupRestoreScreen(
-                                isVaultUnlocked = isVaultUnlocked,
+                                isVaultUnlocked = vault.unlocked,
                                 statusMessage = statusMessage,
+                                onFilePickerActive = { active ->
+                                    pickingBackupFile = active
+                                    if (!active && !runtime.visible) runtime.lockVault()
+                                },
                                 onExportBackupBytes = { recoveryKey, passphrase ->
                                     val snapshot = vaultRepository.exportSnapshot()
                                     BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase)
@@ -223,7 +197,7 @@ class MainActivity : FragmentActivity() {
                                 onImportBackupBytes = { bytes, recoveryKey, passphrase, merge ->
                                     val snapshot = BackupCrypto.restoreBackup(bytes, recoveryKey, passphrase)
                                     val count = vaultRepository.importSnapshot(snapshot, merge)
-                                    vaultEntries = vaultRepository.listEntries()
+                                    runtime.refreshVault()
                                     count
                                 },
                                 onStatusMessage = { msg -> statusMessage = msg },
@@ -236,163 +210,44 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun startTransports() {
-        val server = LanTcpServer(lifecycleScope) { demux, transport ->
-            handleIncomingSession(demux, transport)
-        }
-        val port = runCatching { server.start(LanTcpServer.DEFAULT_PORT) }.getOrElse {
-            runCatching { server.start(0) }.getOrDefault(-1)
-        }
-        lanServer = server
-        if (port > 0) {
-            nsdAdvertiser = NsdAdvertiser(applicationContext).also {
-                it.start(port = port, phoneId = pairingStore.phoneId)
-            }
-        }
-
-        val ble = BleGattTransport(applicationContext, lifecycleScope) { demux, transport ->
-            handleIncomingSession(demux, transport)
-        }
-        bleGattTransport = ble
-        if (hasBlePermissions()) {
-            ble.start()
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            blePermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.BLUETOOTH_ADVERTISE,
-                    Manifest.permission.BLUETOOTH_CONNECT
-                )
-            )
-        }
-    }
-
-    private fun hasBlePermissions(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE) ==
-                PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
-                PackageManager.PERMISSION_GRANTED
+    private fun setBackgroundListening(enabled: Boolean) {
+        if (enabled && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            true
+            LocalPassListenerService.setEnabled(this, enabled)
         }
     }
 
-    private suspend fun handleIncomingSession(
-        demux: Byte,
-        transport: ReliableFrameTransport
-    ) {
-        try {
-            if (demux != ProtocolFraming.DEMUX_FILL) {
-                transport.close()
+    private fun setExperimentalBle(enabled: Boolean) {
+        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val permissions = arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
+            if (permissions.any { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }) {
+                blePermissionLauncher.launch(permissions)
                 return
             }
-
-            // Noise_KK_25519_ChaChaPoly_BLAKE2s: PC = Initiator, Phone = Responder
-            // Read KK msg 1 -> e, es, ss
-            val msg1 = transport.readFrame()
-            // Try matching against known paired PCs; each paired PC key is tested
-            var matchedPc: PairedPcRecord? = null
-            var noiseSession: NoiseSession? = null
-
-            for (pc in pairingStore.listPairedPcs()) {
-                val candidate = NoiseSession.createAuthenticatedSession(
-                    role = NoiseRole.RESPONDER,
-                    localStatic = pairingStore.getPhoneKeyPair(),
-                    remoteStaticPub = pc.pcPub
-                )
-                val decrypted = runCatching { candidate.readMessage(msg1) }.getOrNull()
-                if (decrypted != null) {
-                    matchedPc = pc
-                    noiseSession = candidate
-                    break
-                }
-            }
-
-            if (matchedPc == null || noiseSession == null) {
-                transport.close()
-                return
-            }
-
-            // Complete KK msg 2 <- e, ee, se
-            val msg2 = noiseSession.writeMessage(ByteArray(0))
-            transport.writeFrame(msg2)
-            val session = noiseSession.intoTransport()
-
-            try {
-                val fillReqCipher = transport.readFrame()
-                val fillReqPlain = session.decrypt(fillReqCipher)
-                val fillReq = CborCodec.decodeFillRequest(fillReqPlain)
-
-                val response = processFillRequest(matchedPc, fillReq)
-                val resBytes = CborCodec.encodeFillResponse(response)
-                transport.writeFrame(session.encrypt(resBytes))
-            } finally {
-                session.zeroize()
-            }
-        } catch (_: Exception) {
-            // Connection closed or failed authentication
-        } finally {
-            transport.close()
         }
+        runtime.setExperimentalBle(enabled)
     }
 
-    private suspend fun processFillRequest(
-        pc: PairedPcRecord,
-        req: FillRequest
-    ): FillResponse {
-        // 1. Replay & clock skew check (±30s, unique 16-byte request_id)
-        when (val replay = replayGuard.checkAndRecord(req.requestId, req.timestampMs)) {
-            is ReplayCheckResult.Rejected -> {
-                return FillResponse(
-                    requestId = req.requestId,
-                    status = FillStatus.EXPIRED,
-                    error = replay.reason
-                )
-            }
-            ReplayCheckResult.Accepted -> Unit
-        }
+    override fun onStart() {
+        super.onStart()
+        runtime.showUi()
+    }
 
-        // 2. Origin & cross-origin iframe validation
-        val originResult = OriginMatcher.validateRequestOrigins(
-            originRaw = req.origin,
-            topLevelOriginRaw = req.topLevelOrigin
-        )
-        val canonicalOrigin = when (originResult) {
-            is OriginValidationResult.Valid -> originResult.origin
-            is OriginValidationResult.Rejected -> {
-                return FillResponse(
-                    requestId = req.requestId,
-                    status = originResult.status,
-                    error = originResult.reason
-                )
-            }
-        }
+    override fun onStop() {
+        runtime.hideUi(isChangingConfigurations, pickingBackupFile)
+        super.onStop()
+    }
 
-        if (!approvalMutex.tryLock()) {
-            return FillResponse(req.requestId, FillStatus.DENIED,
-                error = "Another approval request is already pending")
-        }
-        val session = PendingApprovalSession(req, canonicalOrigin, PendingApprovalUiModel(
-            requestIdHex = req.requestId.joinToString("") { "%02x".format(it) },
-            pcName = pc.pcName,
-            rawOrigin = req.origin,
-            rawTopLevelOrigin = req.topLevelOrigin,
-            canonicalOrigin = canonicalOrigin,
-            isCrossOrigin = false,
-            action = req.action
-        ))
-        try {
-            withContext(Dispatchers.Main.immediate) { pendingApproval = session }
-            return withTimeoutOrNull(req.timeoutMs.coerceIn(1_000L, 60_000L)) { session.deferred.await() }
-                ?: FillResponse(req.requestId, FillStatus.EXPIRED, error = "Approval timed out")
-        } finally {
-            session.deferred.cancel()
-            withContext(NonCancellable + Dispatchers.Main.immediate) {
-                if (pendingApproval === session) pendingApproval = null
-                if (biometricsInProgress === session) biometricsInProgress = null
-            }
-            approvalMutex.unlock()
-        }
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        runtime.recordInteraction()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("pickingBackupFile", pickingBackupFile)
+        super.onSaveInstanceState(outState)
     }
 
     private fun handleApproveFill(session: PendingApprovalSession) {
@@ -430,7 +285,12 @@ class MainActivity : FragmentActivity() {
             subtitle = "${session.ui.pcName} → ${canonical.canonicalString}",
             cipher = cipher,
             onAuthenticated = { authCipher ->
+                if (biometricsInProgress === session) biometricsInProgress = null
                 if (pendingApproval !== session || !session.deferred.isActive) return@authenticateBiometric
+                if (canonical.scheme == "http" && !runtime.settings.value.allowDevLocalhost) {
+                    session.deferred.complete(FillResponse(req.requestId, FillStatus.DENIED, error = "Development mode expired"))
+                    return@authenticateBiometric
+                }
                 val dek = try {
                     keystoreManager.unwrapDek(authCipher, wrappedDek)
                 } catch (_: Exception) {
@@ -438,7 +298,7 @@ class MainActivity : FragmentActivity() {
                     return@authenticateBiometric
                 }
                 try {
-                    val match = vaultRepository.releaseSingleCredential(dek, canonical)
+                    val match = vaultRepository.releaseSingleCredential(dek, canonical, runtime.settings.value.allowDevLocalhost)
                     if (match == null) {
                         session.deferred.complete(
                             FillResponse(
@@ -489,6 +349,7 @@ class MainActivity : FragmentActivity() {
                 }
             },
             onError = { err ->
+                if (biometricsInProgress === session) biometricsInProgress = null
                 session.deferred.complete(
                     FillResponse(
                         requestId = req.requestId,
@@ -508,20 +369,19 @@ class MainActivity : FragmentActivity() {
 
     private fun triggerVaultUnlockOrInit() {
         if (!vaultRepository.isInitialized()) {
-            isStrongBoxBacked = keystoreManager.ensureDeviceKek(invalidatedByBiometricEnrollment = true)
+            keystoreManager.ensureDeviceKek(invalidatedByBiometricEnrollment = true)
             val cipher = keystoreManager.createWrapCipher()
             authenticateBiometric(
                 title = "Initialize LocalPass Vault",
                 subtitle = "Protect your vault DEK with Strong Biometrics",
                 cipher = cipher,
                 onAuthenticated = { authCipher ->
+                    if (!runtime.visible) return@authenticateBiometric
                     val dek = VaultCrypto.generateDek()
                     try {
                         val wrapped = keystoreManager.wrapDek(authCipher, dek)
                         vaultRepository.initializeNewVault(dek, wrapped)
-                        isVaultInitialized = true
-                        isVaultUnlocked = true
-                        vaultEntries = vaultRepository.listEntries()
+                        runtime.refreshVault()
                         statusMessage = "Vault initialized."
                     } finally {
                         dek.zeroize()
@@ -537,10 +397,11 @@ class MainActivity : FragmentActivity() {
                 subtitle = "Decrypt zero-knowledge vault index",
                 cipher = cipher,
                 onAuthenticated = { authCipher ->
+                    if (!runtime.visible) return@authenticateBiometric
                     val dek = keystoreManager.unwrapDek(authCipher, wrappedDek)
                     try {
-                        vaultEntries = vaultRepository.unlockWithDek(dek)
-                        isVaultUnlocked = true
+                        vaultRepository.unlockWithDek(dek)
+                        runtime.refreshVault()
                         statusMessage = "Vault unlocked."
                     } finally {
                         dek.zeroize()
@@ -629,9 +490,5 @@ class MainActivity : FragmentActivity() {
     override fun onDestroy() {
         pendingPairing?.close()
         super.onDestroy()
-        vaultRepository.lock()
-        nsdAdvertiser?.stop()
-        lanServer?.close()
-        bleGattTransport?.stop()
     }
 }
