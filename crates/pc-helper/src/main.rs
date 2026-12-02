@@ -31,6 +31,14 @@ struct Cli {
     #[arg(long, value_name = "EXTENSION_ID")]
     print_manifest: Option<String>,
 
+    /// Native Messaging caller origin supplied by Chromium.
+    #[arg(value_name = "CALLER_ORIGIN")]
+    caller_origin: Option<String>,
+
+    /// Chromium parent window handle on Windows.
+    #[arg(long)]
+    parent_window: Option<String>,
+
     /// Internal detached pairing worker mode for one-shot Native Messaging calls.
     #[arg(long, hide = true)]
     pair_worker: bool,
@@ -108,6 +116,16 @@ fn main() -> Result<()> {
             println!("Pairing result: {}", serde_json::to_string_pretty(&wait)?);
             Ok(())
         });
+    }
+
+    if let Some(origin) = cli.caller_origin.as_deref() {
+        let valid = origin
+            .strip_prefix("chrome-extension://")
+            .and_then(|id| id.strip_suffix('/'))
+            .is_some_and(|id| {
+                id.len() == 32 && id.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
+            });
+        anyhow::ensure!(valid, "invalid Native Messaging caller origin");
     }
 
     rt.block_on(async move {

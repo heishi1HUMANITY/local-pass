@@ -858,6 +858,10 @@ fn test_4_native_messaging_binary_e2e() {
     // 4b. Spawn compiled localpass-pc-helper in Native Messaging stdio mode
     let mut pc_child = ChildGuard(
         Command::new(&pc_helper_bin)
+            .args([
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+                "--parent-window=0",
+            ])
             .arg("--data-dir")
             .arg(pc_dir.path())
             .stdin(Stdio::piped())
