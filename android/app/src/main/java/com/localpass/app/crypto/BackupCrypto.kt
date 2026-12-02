@@ -158,6 +158,8 @@ object BackupCrypto {
     /**
      * Restores a [BackupVaultSnapshot] from `LPBK\x01\x00` binary bytes.
      */
+    const val MAX_BACKUP_HEADER_BYTES = 4096
+
     fun restoreBackup(
         backupBytes: ByteArray,
         recoveryKey: ByteArray,
@@ -177,7 +179,8 @@ object BackupCrypto {
         val headerLen = ByteBuffer.wrap(backupBytes, MAGIC.size, 4)
             .order(ByteOrder.BIG_ENDIAN)
             .int
-        require(headerLen > 0 && MAGIC.size + 4 + headerLen + VaultCrypto.TAG_SIZE_BYTES <= backupBytes.size) {
+        require(headerLen in 1..MAX_BACKUP_HEADER_BYTES &&
+            MAGIC.size.toLong() + 4L + headerLen.toLong() + VaultCrypto.TAG_SIZE_BYTES <= backupBytes.size.toLong()) {
             "Invalid backup header length: $headerLen"
         }
 
@@ -196,6 +199,8 @@ object BackupCrypto {
         if (header.hasPassphrase && passphrase.isNullOrEmpty()) {
             throw IllegalArgumentException("This backup requires a passphrase")
         }
+
+        require(header.hasPassphrase || passphrase.isNullOrEmpty()) { "Backup does not use a passphrase" }
 
         val passKey = derivePassKey(passphrase, header.hasPassphrase, header.salt)
         val ikm = ByteArray(RECOVERY_KEY_BYTES + 32)

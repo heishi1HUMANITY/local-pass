@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -49,7 +50,7 @@ fun BackupRestoreScreen(
     isVaultUnlocked: Boolean,
     statusMessage: String?,
     onExportBackupBytes: (recoveryKey: ByteArray, passphrase: String?) -> ByteArray,
-    onImportBackupBytes: (backupBytes: ByteArray, recoveryKey: ByteArray, passphrase: String?) -> Int,
+    onImportBackupBytes: (backupBytes: ByteArray, recoveryKey: ByteArray, passphrase: String?, merge: Boolean) -> Int,
     onStatusMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -61,6 +62,7 @@ fun BackupRestoreScreen(
 
     var importRecoveryKeyInput by remember { mutableStateOf("") }
     var importPassphrase by remember { mutableStateOf("") }
+    var mergeEntries by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -103,7 +105,8 @@ fun BackupRestoreScreen(
                 val count = onImportBackupBytes(
                     backupBytes,
                     rawKey,
-                    importPassphrase.ifEmpty { null }
+                    importPassphrase.ifEmpty { null },
+                    mergeEntries
                 )
                 onStatusMessage("Restored $count entries from encrypted backup.")
             } finally {
@@ -247,6 +250,10 @@ fun BackupRestoreScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Checkbox(checked = mergeEntries, onCheckedChange = { mergeEntries = it })
+                    Text(if (mergeEntries) "Merge with existing entries" else "Replace existing entries")
+                }
                 Row(modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = { importLauncher.launch(arrayOf("*/*")) },

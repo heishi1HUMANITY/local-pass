@@ -215,7 +215,7 @@ Always:
 
 ### 7.2 Backup File Binary Layout
 1. Magic: `b"LPBK\x01\x00"` (6 bytes)
-2. Header length: `u32 BE` (4 bytes)
+2. Header length: `u32 BE` (4 bytes), from 1 through `MAX_BACKUP_HEADER_BYTES = 4096`. The remaining data must contain at least a 16-byte AEAD tag.
 3. Header CBOR (`header_len` bytes, text string keys):
    ```text
    {

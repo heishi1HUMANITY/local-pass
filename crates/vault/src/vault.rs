@@ -496,7 +496,20 @@ impl Vault {
         }
         let validator = OriginValidator::new(true);
         let mut imported = Vec::with_capacity(snapshot.entries.len());
+        let mut ids = std::collections::HashSet::new();
         for entry in &snapshot.entries {
+            if entry.entry_id.is_empty()
+                || entry.entry_id.chars().count() > 128
+                || entry.entry_id.chars().any(char::is_control)
+                || !ids.insert(&entry.entry_id)
+            {
+                return Err(VaultError::InvalidBackupFormat(
+                    "invalid or duplicate vault entry ID".into(),
+                ));
+            }
+            if let Some(secret) = &entry.totp_secret {
+                crate::totp::decode_totp_secret(secret)?;
+            }
             let canon = validator.canonicalize(&entry.origin)?;
             let mut cloned = entry.clone();
             cloned.origin = canon.canonical;
