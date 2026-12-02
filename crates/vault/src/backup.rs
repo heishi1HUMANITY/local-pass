@@ -217,6 +217,8 @@ struct BackupHeader {
 }
 
 /// Offline `LPBK\x01\x00` encrypted backup exporter and restorer (`spec/protocol.md` §7.2).
+pub const MAX_BACKUP_HEADER_BYTES: usize = 4096;
+
 pub struct OfflineBackup;
 
 impl OfflineBackup {
@@ -241,6 +243,7 @@ impl OfflineBackup {
         salt: [u8; 16],
         nonce: [u8; 12],
     ) -> Result<Vec<u8>, VaultError> {
+        let passphrase = passphrase.filter(|value| !value.is_empty());
         let has_passphrase = passphrase.is_some();
         let header = BackupHeader {
             v: BACKUP_VERSION,
@@ -256,6 +259,9 @@ impl OfflineBackup {
         let mut header_cbor = Vec::new();
         ciborium::into_writer(&header, &mut header_cbor)
             .map_err(|e| VaultError::Cbor(e.to_string()))?;
+        if header_cbor.len() > MAX_BACKUP_HEADER_BYTES {
+            return Err(VaultError::InvalidBackupFormat("header too large".into()));
+        }
         let header_len_be = u32::try_from(header_cbor.len())
             .map_err(|_| VaultError::InvalidBackupFormat("header too large".into()))?
             .to_be_bytes();
@@ -294,6 +300,7 @@ impl OfflineBackup {
         recovery_key: &RecoveryKey,
         passphrase: Option<&str>,
     ) -> Result<VaultSnapshot, VaultError> {
+        let passphrase = passphrase.filter(|value| !value.is_empty());
         if data.len() < 10 {
             return Err(VaultError::InvalidBackupFormat(
                 "backup shorter than 10-byte prefix".to_string(),
@@ -305,7 +312,8 @@ impl OfflineBackup {
             ));
         }
         let header_len = u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize;
-        if header_len == 0 || data.len() < 10 + header_len {
+        if !(1..=MAX_BACKUP_HEADER_BYTES).contains(&header_len) || data.len() < 10 + header_len + 16
+        {
             return Err(VaultError::InvalidBackupFormat(
                 "invalid or truncated header length".to_string(),
             ));

@@ -65,6 +65,7 @@ class VaultCryptoTest {
                 allowSubdomains = false
             )
             repo.lock()
+            assertEquals(listOf("vault.enc"), tempDir.list()?.toList())
             assertFalse(repo.isUnlocked())
 
             // Scan every file in tempDir for any plaintext leak

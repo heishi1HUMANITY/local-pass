@@ -218,9 +218,9 @@ class MainActivity : FragmentActivity() {
                                     val snapshot = vaultRepository.exportSnapshot()
                                     BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase)
                                 },
-                                onImportBackupBytes = { bytes, recoveryKey, passphrase ->
+                                onImportBackupBytes = { bytes, recoveryKey, passphrase, merge ->
                                     val snapshot = BackupCrypto.restoreBackup(bytes, recoveryKey, passphrase)
-                                    val count = vaultRepository.importSnapshot(snapshot)
+                                    val count = vaultRepository.importSnapshot(snapshot, merge)
                                     vaultEntries = vaultRepository.listEntries()
                                     count
                                 },

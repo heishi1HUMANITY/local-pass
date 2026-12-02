@@ -4,6 +4,7 @@ import co.nstant.`in`.cbor.CborDecoder
 import co.nstant.`in`.cbor.CborEncoder
 import co.nstant.`in`.cbor.model.Array as CborArray
 import co.nstant.`in`.cbor.model.DataItem
+import co.nstant.`in`.cbor.model.ByteString
 import co.nstant.`in`.cbor.model.Map as CborMap
 import co.nstant.`in`.cbor.model.SimpleValue
 import co.nstant.`in`.cbor.model.SimpleValueType
@@ -19,6 +20,8 @@ import com.localpass.app.protocol.OriginValidationResult
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.UUID
 import javax.crypto.Mac
@@ -41,96 +44,63 @@ data class VaultEntrySecret(
 )
 
 /**
- * Zero-knowledge encrypted vault repository.
- *
- * Disk layout inside [vaultDir]:
- * - `wrapped_dek.bin`: Hardware-wrapped 32-byte DEK (`iv(12) || ciphertext_with_tag`).
- * - `vault_index.enc`: Entire entry index encrypted under `HKDF(DEK, "localpass-vault-v1", "__index__")`
- *   with `AAD = "localpass-vault-index-v1"`. Zero plaintext origins, domains, usernames, or secrets
- *   ever exist on disk while locked.
- * - `entries/<entryId>.enc`: Per-entry secrets encrypted under `HKDF(DEK, "localpass-vault-v1", entryId)`
- *   with `AAD = "{entryId}|{canonicalOrigin}|v1"`.
+ * Stores the hardware-wrapped DEK and encrypted index together in vault.enc.
+ * The index contains independently encrypted per-entry payloads.
  */
 class VaultRepository(private val vaultDir: File) {
-    private val entriesDir = File(vaultDir, "entries")
-    private val wrappedDekFile = File(vaultDir, "wrapped_dek.bin")
-    private val encryptedIndexFile = File(vaultDir, "vault_index.enc")
+    private val vaultFile = File(vaultDir, "vault.enc")
+    private val legacyEntriesDir = File(vaultDir, "entries")
+    private val legacyWrappedDek = File(vaultDir, "wrapped_dek.bin")
+    private val legacyIndex = File(vaultDir, "vault_index.enc")
 
+    private data class StoredEntry(val metadata: VaultEntryMetadata, val ciphertext: ByteArray)
+    private data class Envelope(val wrappedDek: ByteArray, val encryptedIndex: ByteArray)
     private var unlockedDek: ByteArray? = null
-    private val unlockedIndex = mutableListOf<VaultEntryMetadata>()
+    private var unlockedEntries = emptyList<StoredEntry>()
 
     init {
-        if (!vaultDir.exists()) vaultDir.mkdirs()
-        if (!entriesDir.exists()) entriesDir.mkdirs()
+        require(vaultDir.isDirectory || vaultDir.mkdirs()) { "Unable to create vault directory" }
     }
 
     @Synchronized
-    fun isInitialized(): Boolean = wrappedDekFile.exists()
+    fun isInitialized(): Boolean = vaultFile.isFile || legacyWrappedDek.isFile
 
     @Synchronized
     fun isUnlocked(): Boolean = unlockedDek != null
 
     @Synchronized
     fun readWrappedDek(): ByteArray? =
-        if (wrappedDekFile.exists()) wrappedDekFile.readBytes() else null
+        if (vaultFile.exists()) readEnvelope().wrappedDek else legacyWrappedDek.takeIf(File::isFile)?.readBytes()
 
-    @Synchronized
-    fun saveWrappedDek(wrappedDek: ByteArray) {
-        wrappedDekFile.writeBytes(wrappedDek)
-    }
-
-    /**
-     * Initializes a new empty vault with [dek] and [wrappedDek].
-     * Leaves the vault unlocked in memory until [lock] is called.
-     */
     @Synchronized
     fun initializeNewVault(dek: ByteArray, wrappedDek: ByteArray) {
         require(dek.size == VaultCrypto.KEY_SIZE_BYTES) { "Invalid DEK size" }
-        saveWrappedDek(wrappedDek)
-        unlockedDek?.zeroize()
+        writeVault(dek, wrappedDek, emptyList())
+        lock()
         unlockedDek = dek.copyOf()
-        unlockedIndex.clear()
-        persistEncryptedIndexLocked(dek)
     }
 
-    /**
-     * Unlocks the vault using a biometric-unwrapped [dek] and decrypts the entry index in memory.
-     */
     @Synchronized
     fun unlockWithDek(dek: ByteArray): List<VaultEntryMetadata> {
         require(dek.size == VaultCrypto.KEY_SIZE_BYTES) { "Invalid DEK size" }
-        val loaded = if (encryptedIndexFile.exists()) {
-            val blob = encryptedIndexFile.readBytes()
-            val plain = VaultCrypto.decryptIndex(dek, blob)
-            try {
-                decodeIndexCbor(plain)
-            } finally {
-                plain.zeroize()
-            }
-        } else {
-            emptyList()
-        }
-        unlockedDek?.zeroize()
+        val entries = loadEntries(dek)
+        lock()
         unlockedDek = dek.copyOf()
-        unlockedIndex.clear()
-        unlockedIndex.addAll(loaded)
-        return unlockedIndex.toList()
+        unlockedEntries = entries
+        return entries.map(StoredEntry::metadata)
     }
 
-    /**
-     * Zeroizes the in-memory DEK and clears the decrypted index.
-     */
     @Synchronized
     fun lock() {
         unlockedDek?.zeroize()
         unlockedDek = null
-        unlockedIndex.clear()
+        unlockedEntries = emptyList()
     }
 
     @Synchronized
     fun listEntries(): List<VaultEntryMetadata> {
         check(unlockedDek != null) { "Vault is locked" }
-        return unlockedIndex.toList()
+        return unlockedEntries.map(StoredEntry::metadata)
     }
 
     @Synchronized
@@ -145,147 +115,72 @@ class VaultRepository(private val vaultDir: File) {
         nowEpochSec: Long = System.currentTimeMillis() / 1000L
     ): VaultEntryMetadata {
         val dek = unlockedDek ?: error("Vault is locked")
-        val canonical = when (val res = OriginMatcher.canonicalize(rawOrigin, allowDevLocalhost)) {
-            is OriginValidationResult.Valid -> res.origin.canonicalString
-            is OriginValidationResult.Rejected -> throw IllegalArgumentException(res.reason)
-        }
-
-        val existingIdx = unlockedIndex.indexOfFirst { it.entryId == entryId }
-        val createdAt = if (existingIdx >= 0) unlockedIndex[existingIdx].createdAt else nowEpochSec
-        val normalizedTotp = totpSecret?.also { decodeBase32(it).zeroize() }
-
-        val meta = VaultEntryMetadata(
-            entryId = entryId,
-            canonicalOrigin = canonical,
-            allowSubdomains = allowSubdomains,
-            username = username,
-            hasTotp = normalizedTotp != null,
-            createdAt = createdAt,
-            updatedAt = nowEpochSec
+        validateEntryId(entryId)
+        val canonical = requireCanonicalOrigin(rawOrigin, allowDevLocalhost)
+        val existing = unlockedEntries.firstOrNull { it.metadata.entryId == entryId }
+        val metadata = VaultEntryMetadata(
+            entryId, canonical, allowSubdomains, username, totpSecret != null,
+            existing?.metadata?.createdAt ?: nowEpochSec, nowEpochSec
         )
-
-        val secretPayload = encodeEntrySecretCbor(
-            VaultEntrySecret(
-                username = username,
-                secret = secret,
-                totpSecret = normalizedTotp
-            )
-        )
-        try {
-            val encryptedBlob = VaultCrypto.encryptEntry(
-                dek = dek,
-                entryId = entryId,
-                canonicalOrigin = canonical,
-                plaintext = secretPayload
-            )
-            entryFile(entryId).writeBytes(encryptedBlob)
-        } finally {
-            secretPayload.zeroize()
-        }
-
-        if (existingIdx >= 0) {
-            unlockedIndex[existingIdx] = meta
-        } else {
-            unlockedIndex.add(meta)
-        }
-        persistEncryptedIndexLocked(dek)
-        return meta
+        val entry = encryptEntry(dek, metadata, VaultEntrySecret(username, secret, totpSecret))
+        val updated = if (existing == null) unlockedEntries + entry else
+            unlockedEntries.map { if (it.metadata.entryId == entryId) entry else it }
+        persistEntries(dek, updated)
+        return metadata
     }
 
     @Synchronized
     fun deleteEntry(entryId: String): Boolean {
         val dek = unlockedDek ?: error("Vault is locked")
-        val removed = unlockedIndex.removeAll { it.entryId == entryId }
-        entryFile(entryId).delete()
-        if (removed) {
-            persistEncryptedIndexLocked(dek)
-        }
-        return removed
+        val updated = unlockedEntries.filterNot { it.metadata.entryId == entryId }
+        if (updated.size == unlockedEntries.size) return false
+        persistEntries(dek, updated)
+        return true
     }
 
-    /**
-     * Finds and decrypts ONLY the single credential matching [requestOrigin] using [dek].
-     * Does not require keeping the vault unlocked if called directly with a transient [dek]
-     * from a single-shot biometric approval.
-     */
     @Synchronized
     fun releaseSingleCredential(
         dek: ByteArray,
         requestOrigin: CanonicalOrigin,
         allowDevLocalhost: Boolean = false
     ): Pair<VaultEntryMetadata, VaultEntrySecret>? {
-        val index = if (unlockedDek != null) {
-            unlockedIndex.toList()
-        } else if (encryptedIndexFile.exists()) {
-            val plain = VaultCrypto.decryptIndex(dek, encryptedIndexFile.readBytes())
-            try {
-                decodeIndexCbor(plain)
-            } finally {
-                plain.zeroize()
-            }
-        } else {
-            emptyList()
-        }
+        val entries = if (unlockedDek != null) unlockedEntries else loadEntries(dek)
+        val match = entries.firstOrNull { it.metadata.canonicalOrigin == requestOrigin.canonicalString }
+            ?: entries.firstOrNull {
+                OriginMatcher.matchesEntry(requestOrigin, it.metadata.canonicalOrigin,
+                    it.metadata.allowSubdomains, allowDevLocalhost)
+            } ?: return null
+        return match.metadata to decryptEntry(dek, match)
+    }
 
-        // Prefer exact host match before subdomain match
-        val exactMatch = index.firstOrNull { meta ->
-            OriginMatcher.matchesEntry(
-                requestOrigin = requestOrigin,
-                entryRawOrigin = meta.canonicalOrigin,
-                allowSubdomains = false,
-                allowDevLocalhost = allowDevLocalhost
-            )
-        }
-        val matched = exactMatch ?: index.firstOrNull { meta ->
-            meta.allowSubdomains && OriginMatcher.matchesEntry(
-                requestOrigin = requestOrigin,
-                entryRawOrigin = meta.canonicalOrigin,
-                allowSubdomains = true,
-                allowDevLocalhost = allowDevLocalhost
-            )
-        } ?: return null
-
-        val file = entryFile(matched.entryId)
-        if (!file.exists()) return null
-        val decrypted = VaultCrypto.decryptEntry(
-            dek = dek,
-            entryId = matched.entryId,
-            canonicalOrigin = matched.canonicalOrigin,
-            blob = file.readBytes()
-        )
+    private fun decryptEntry(dek: ByteArray, entry: StoredEntry): VaultEntrySecret {
+        val metadata = entry.metadata
+        val plain = VaultCrypto.decryptEntry(dek, metadata.entryId, metadata.canonicalOrigin, entry.ciphertext)
         return try {
-            matched to decodeEntrySecretCbor(decrypted)
+            decodeEntrySecretCbor(plain)
         } finally {
-            decrypted.zeroize()
+            plain.zeroize()
+        }
+    }
+
+    private fun encryptEntry(dek: ByteArray, meta: VaultEntryMetadata, secret: VaultEntrySecret): StoredEntry {
+        secret.totpSecret?.let { decodeBase32(it).zeroize() }
+        val plain = encodeEntrySecretCbor(secret)
+        return try {
+            StoredEntry(meta, VaultCrypto.encryptEntry(dek, meta.entryId, meta.canonicalOrigin, plain))
+        } finally {
+            plain.zeroize()
         }
     }
 
     @Synchronized
     fun exportSnapshot(nowEpochSec: Long = System.currentTimeMillis() / 1000L): BackupVaultSnapshot {
         val dek = unlockedDek ?: error("Vault must be unlocked to export backup")
-        val entries = unlockedIndex.map { meta ->
-            val blob = entryFile(meta.entryId).readBytes()
-            val plain = VaultCrypto.decryptEntry(
-                dek = dek,
-                entryId = meta.entryId,
-                canonicalOrigin = meta.canonicalOrigin,
-                blob = blob
-            )
-            try {
-                val sec = decodeEntrySecretCbor(plain)
-                BackupVaultEntry(
-                    entryId = meta.entryId,
-                    origin = meta.canonicalOrigin,
-                    allowSubdomains = meta.allowSubdomains,
-                    username = sec.username,
-                    secret = sec.secret,
-                    totpSecret = sec.totpSecret,
-                    createdAt = meta.createdAt,
-                    updatedAt = meta.updatedAt
-                )
-            } finally {
-                plain.zeroize()
-            }
+        val entries = unlockedEntries.map { entry ->
+            val meta = entry.metadata
+            val secret = decryptEntry(dek, entry)
+            BackupVaultEntry(meta.entryId, meta.canonicalOrigin, meta.allowSubdomains,
+                secret.username, secret.secret, secret.totpSecret, meta.createdAt, meta.updatedAt)
         }
         return BackupVaultSnapshot(
             version = 1,
@@ -295,74 +190,109 @@ class VaultRepository(private val vaultDir: File) {
     }
 
     @Synchronized
-    fun importSnapshot(snapshot: BackupVaultSnapshot, allowDevLocalhost: Boolean = false): Int {
+    fun importSnapshot(snapshot: BackupVaultSnapshot, merge: Boolean = false): Int {
         val dek = unlockedDek ?: error("Vault must be unlocked to import backup")
-        var imported = 0
-        snapshot.entries.forEach { entry -> entry.totpSecret?.let { decodeBase32(it).zeroize() } }
+        val imported = linkedMapOf<String, StoredEntry>()
         for (entry in snapshot.entries) {
-            val canonical = when (
-                val res = OriginMatcher.canonicalize(entry.origin, allowDevLocalhost)
-            ) {
-                is OriginValidationResult.Valid -> res.origin.canonicalString
-                is OriginValidationResult.Rejected -> continue
-            }
-            val meta = VaultEntryMetadata(
-                entryId = entry.entryId,
-                canonicalOrigin = canonical,
-                allowSubdomains = entry.allowSubdomains,
-                username = entry.username,
-                hasTotp = !entry.totpSecret.isNullOrEmpty(),
-                createdAt = entry.createdAt,
-                updatedAt = entry.updatedAt
-            )
-            val secretBytes = encodeEntrySecretCbor(
-                VaultEntrySecret(
-                    username = entry.username,
-                    secret = entry.secret,
-                    totpSecret = entry.totpSecret
-                )
-            )
-            try {
-                val blob = VaultCrypto.encryptEntry(
-                    dek = dek,
-                    entryId = entry.entryId,
-                    canonicalOrigin = canonical,
-                    plaintext = secretBytes
-                )
-                entryFile(entry.entryId).writeBytes(blob)
-            } finally {
-                secretBytes.zeroize()
-            }
-            val idx = unlockedIndex.indexOfFirst { it.entryId == entry.entryId }
-            if (idx >= 0) {
-                unlockedIndex[idx] = meta
-            } else {
-                unlockedIndex.add(meta)
-            }
-            imported++
+            validateEntryId(entry.entryId)
+            require(entry.entryId !in imported) { "Duplicate vault entry ID" }
+            val canonical = requireCanonicalOrigin(entry.origin, allowDevLocalhost = true)
+            val meta = VaultEntryMetadata(entry.entryId, canonical, entry.allowSubdomains,
+                entry.username, entry.totpSecret != null, entry.createdAt, entry.updatedAt)
+            imported[entry.entryId] = encryptEntry(dek, meta,
+                VaultEntrySecret(entry.username, entry.secret, entry.totpSecret))
         }
-        persistEncryptedIndexLocked(dek)
-        return imported
+        val updated = if (merge) {
+            val entries = unlockedEntries.associateByTo(linkedMapOf()) { it.metadata.entryId }
+            entries.putAll(imported)
+            entries.values.toList()
+        } else imported.values.toList()
+        persistEntries(dek, updated)
+        return imported.size
     }
 
-    private fun entryFile(entryId: String): File {
-        val safeId = entryId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-        return File(entriesDir, "$safeId.enc")
+    private fun validateEntryId(id: String) {
+        require(id.codePointCount(0, id.length) in 1..128 && id.none(Char::isISOControl)) {
+            "Invalid vault entry ID"
+        }
     }
 
-    private fun persistEncryptedIndexLocked(dek: ByteArray) {
-        val plain = encodeIndexCbor(unlockedIndex)
-        try {
-            val blob = VaultCrypto.encryptIndex(dek, plain)
-            encryptedIndexFile.writeBytes(blob)
+    private fun requireCanonicalOrigin(raw: String, allowDevLocalhost: Boolean): String =
+        when (val result = OriginMatcher.canonicalize(raw, allowDevLocalhost)) {
+            is OriginValidationResult.Valid -> result.origin.canonicalString
+            is OriginValidationResult.Rejected -> throw IllegalArgumentException(result.reason)
+        }
+
+    private fun loadEntries(dek: ByteArray): List<StoredEntry> {
+        if (vaultFile.exists()) {
+            val entries = decryptIndex(dek, readEnvelope().encryptedIndex, legacy = false)
+            removeLegacyFiles()
+            return entries
+        }
+        val wrapped = legacyWrappedDek.takeIf(File::isFile)?.readBytes() ?: return emptyList()
+        val entries = if (legacyIndex.exists()) decryptIndex(dek, legacyIndex.readBytes(), legacy = true) else emptyList()
+        writeVault(dek, wrapped, entries)
+        removeLegacyFiles()
+        return entries
+    }
+
+    private fun removeLegacyFiles() {
+        Files.deleteIfExists(legacyIndex.toPath())
+        Files.deleteIfExists(legacyWrappedDek.toPath())
+        legacyEntriesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".enc") }
+            ?.forEach { Files.deleteIfExists(it.toPath()) }
+        if (legacyEntriesDir.list()?.isEmpty() == true) Files.deleteIfExists(legacyEntriesDir.toPath())
+    }
+
+    private fun decryptIndex(dek: ByteArray, encrypted: ByteArray, legacy: Boolean): List<StoredEntry> {
+        val plain = VaultCrypto.decryptIndex(dek, encrypted)
+        return try {
+            decodeIndexCbor(plain, if (legacy) dek else null)
         } finally {
             plain.zeroize()
         }
     }
 
-    private fun encodeIndexCbor(items: List<VaultEntryMetadata>): ByteArray {
+    private fun readEnvelope(): Envelope {
+        val bytes = vaultFile.readBytes()
+        val indexStart = VAULT_MAGIC.size + WRAPPED_KEY_BYTES
+        require(bytes.size >= indexStart + VaultCrypto.NONCE_SIZE_BYTES + VaultCrypto.TAG_SIZE_BYTES &&
+            bytes.copyOfRange(0, VAULT_MAGIC.size).contentEquals(VAULT_MAGIC)) { "Invalid vault file" }
+        return Envelope(bytes.copyOfRange(VAULT_MAGIC.size, indexStart), bytes.copyOfRange(indexStart, bytes.size))
+    }
+
+    private fun persistEntries(dek: ByteArray, entries: List<StoredEntry>) {
+        writeVault(dek, checkNotNull(readWrappedDek()), entries)
+        unlockedEntries = entries
+    }
+
+    private fun writeVault(dek: ByteArray, wrapped: ByteArray, entries: List<StoredEntry>) {
+        require(wrapped.size == WRAPPED_KEY_BYTES) { "Invalid wrapped vault key" }
+        val plain = encodeIndexCbor(entries)
+        val encrypted = try {
+            VaultCrypto.encryptIndex(dek, plain)
+        } finally {
+            plain.zeroize()
+        }
+        val temp = File.createTempFile(".vault-", ".tmp", vaultDir)
+        try {
+            temp.outputStream().use {
+                it.write(VAULT_MAGIC)
+                it.write(wrapped)
+                it.write(encrypted)
+                it.fd.sync()
+            }
+            Files.move(temp.toPath(), vaultFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun encodeIndexCbor(items: List<StoredEntry>): ByteArray {
         val arr = CborArray()
-        for (m in items) {
+        for (entry in items) {
+            val m = entry.metadata
             val map = CborMap().apply {
                 put(UnicodeString("entry_id"), UnicodeString(m.entryId))
                 put(UnicodeString("origin"), UnicodeString(m.canonicalOrigin))
@@ -377,6 +307,7 @@ class VaultRepository(private val vaultDir: File) {
                 )
                 put(UnicodeString("created_at"), UnsignedInteger(m.createdAt))
                 put(UnicodeString("updated_at"), UnsignedInteger(m.updatedAt))
+                put(UnicodeString("encrypted_secret"), ByteString(entry.ciphertext))
             }
             arr.add(map)
         }
@@ -385,13 +316,13 @@ class VaultRepository(private val vaultDir: File) {
         return baos.toByteArray()
     }
 
-    private fun decodeIndexCbor(bytes: ByteArray): List<VaultEntryMetadata> {
+    private fun decodeIndexCbor(bytes: ByteArray, dekForLegacyMigration: ByteArray?): List<StoredEntry> {
         val items = CborDecoder.decode(bytes)
         require(items.size == 1 && items[0] is CborArray) { "Invalid index CBOR" }
         val arr = items[0] as CborArray
         return arr.dataItems.map { item ->
             val m = item as CborMap
-            VaultEntryMetadata(
+            val metadata = VaultEntryMetadata(
                 entryId = (m.get(UnicodeString("entry_id")) as UnicodeString).string,
                 canonicalOrigin = (m.get(UnicodeString("origin")) as UnicodeString).string,
                 allowSubdomains = (m.get(UnicodeString("allow_subdomains")) as SimpleValue)
@@ -402,7 +333,19 @@ class VaultRepository(private val vaultDir: File) {
                 createdAt = (m.get(UnicodeString("created_at")) as UnsignedInteger).value.toLong(),
                 updatedAt = (m.get(UnicodeString("updated_at")) as UnsignedInteger).value.toLong()
             )
-        }
+            validateEntryId(metadata.entryId)
+            val ciphertext = if (dekForLegacyMigration != null) {
+                val legacyId = metadata.entryId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                File(legacyEntriesDir, "$legacyId.enc").readBytes().also {
+                    // Authenticate before dropping the legacy files.
+                    VaultCrypto.decryptEntry(dekForLegacyMigration,
+                        metadata.entryId, metadata.canonicalOrigin, it).zeroize()
+                }
+            } else {
+                (m.get(UnicodeString("encrypted_secret")) as ByteString).bytes
+            }
+            StoredEntry(metadata, ciphertext)
+        }.also { entries -> require(entries.map { it.metadata.entryId }.toSet().size == entries.size) { "Duplicate vault entry ID" } }
     }
 
     private fun encodeEntrySecretCbor(sec: VaultEntrySecret): ByteArray {
@@ -431,6 +374,8 @@ class VaultRepository(private val vaultDir: File) {
     }
 
     companion object {
+        private val VAULT_MAGIC = byteArrayOf(0x4c, 0x50, 0x56, 0x41, 1, 0)
+        private const val WRAPPED_KEY_BYTES = 60
         /**
          * Generates an RFC 6238 6-digit TOTP code from a Base32-encoded TOTP secret.
          */
