@@ -50,9 +50,14 @@ pub async fn pair_with_pc(
         .map(|s| s.to_string())
         .unwrap_or_else(|| validated.endpoints[0].clone());
 
-    let mut transport = TcpFrameTransport::connect(&endpoint)
-        .await
-        .with_context(|| format!("failed to connect to PC pairing endpoint {}", endpoint))?;
+    let addr = localpass_protocol::transport::parse_local_endpoint(&endpoint)
+        .context("pairing endpoint must be a local IP address and port")?;
+    let mut transport = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        TcpFrameTransport::connect(addr),
+    )
+    .await?
+    .with_context(|| format!("failed to connect to PC pairing endpoint {}", endpoint))?;
     transport.send_demux(SessionKind::Pairing).await?;
 
     let phone_kp = state.keypair();

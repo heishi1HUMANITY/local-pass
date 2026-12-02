@@ -360,9 +360,8 @@ impl PcHelperService {
         endpoint: Option<String>,
         timeout_ms: Option<u32>,
     ) -> NativeResponse {
-        let mut guard = self.store.lock().await;
         match execute_fill(
-            &mut guard,
+            &self.store,
             FillParams {
                 origin: &origin,
                 top_level_origin: &top_level_origin,

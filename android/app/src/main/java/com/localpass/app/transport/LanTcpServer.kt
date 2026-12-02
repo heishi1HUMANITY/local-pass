@@ -5,6 +5,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import java.util.concurrent.ConcurrentHashMap
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -21,6 +23,8 @@ class LanTcpServer(
     private val onSession: suspend (demuxByte: Byte, transport: ReliableFrameTransport) -> Unit
 ) : Closeable {
 
+    private val connections = Semaphore(8)
+    private val clients = ConcurrentHashMap.newKeySet<Socket>()
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
 
@@ -42,15 +46,28 @@ class LanTcpServer(
                 } catch (_: IOException) {
                     break
                 }
-                launch(Dispatchers.IO) {
-                    handleClient(client)
+                if (!connections.tryAcquire()) {
+                    client.close()
+                    continue
                 }
+                clients.add(client)
+                launch(Dispatchers.IO) {
+                    try {
+                        handleClient(client)
+                    } finally {
+                        clients.remove(client)
+                        client.close()
+                        connections.release()
+                    }
+                }
+
             }
         }
         return socket.localPort
     }
 
     private suspend fun handleClient(socket: Socket) {
+        socket.soTimeout = 10_000
         val transport = FramedStreamTransport(
             input = socket.getInputStream(),
             output = socket.getOutputStream(),
@@ -79,6 +96,7 @@ class LanTcpServer(
         acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
+        clients.forEach { runCatching { it.close() } }
     }
 
     companion object {

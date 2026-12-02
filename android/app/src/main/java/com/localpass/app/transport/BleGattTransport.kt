@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
@@ -51,8 +52,7 @@ class BleGattTransport(
 
     private val sessions = ConcurrentHashMap<String, BleDeviceTransport>()
     private val notifyLock = Mutex()
-    @Volatile
-    private var pendingNotificationAck: CompletableDeferred<Int>? = null
+    private val pendingNotificationAcks = ConcurrentHashMap<String, CompletableDeferred<Int>>()
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) = Unit
@@ -62,6 +62,7 @@ class BleGattTransport(
     private val gattCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                pendingNotificationAcks.remove(device.address)?.cancel()
                 sessions.remove(device.address)?.close()
             }
         }
@@ -130,7 +131,7 @@ class BleGattTransport(
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
-            pendingNotificationAck?.complete(status)
+            pendingNotificationAcks[device.address]?.complete(status)
         }
     }
 
@@ -200,6 +201,8 @@ class BleGattTransport(
         advertiser = null
         sessions.values.forEach { it.close() }
         sessions.clear()
+        pendingNotificationAcks.values.forEach { it.cancel() }
+        pendingNotificationAcks.clear()
         runCatching { gattServer?.close() }
         gattServer = null
         notifyCharacteristic = null
@@ -210,25 +213,27 @@ class BleGattTransport(
             val server = gattServer ?: throw IOException("BLE GATT server is closed")
             val char = notifyCharacteristic ?: throw IOException("Notify characteristic unavailable")
             val deferred = CompletableDeferred<Int>()
-            pendingNotificationAck = deferred
+            pendingNotificationAcks[device.address] = deferred
+            try {
 
-            val queued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                server.notifyCharacteristicChanged(device, char, false, chunk) ==
-                    BluetoothGatt.GATT_SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                char.value = chunk
-                @Suppress("DEPRECATION")
-                server.notifyCharacteristicChanged(device, char, false)
-            }
-            if (!queued) {
-                pendingNotificationAck = null
-                throw IOException("Failed to queue BLE notification chunk")
-            }
-            val status = deferred.await()
-            pendingNotificationAck = null
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                throw IOException("BLE notification failed with GATT status $status")
+                val queued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    server.notifyCharacteristicChanged(device, char, false, chunk) ==
+                        BluetoothGatt.GATT_SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    char.value = chunk
+                    @Suppress("DEPRECATION")
+                    server.notifyCharacteristicChanged(device, char, false)
+                }
+                if (!queued) {
+                    throw IOException("Failed to queue BLE notification chunk")
+                }
+                val status = withTimeout(3_000L) { deferred.await() }
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    throw IOException("BLE notification failed with GATT status $status")
+                }
+            } finally {
+                pendingNotificationAcks.remove(device.address, deferred)
             }
         }
     }
@@ -237,7 +242,7 @@ class BleGattTransport(
         private val device: BluetoothDevice
     ) : ReliableFrameTransport {
         private val reassembler = BleFrameReassembler()
-        private val incomingFrames = Channel<ByteArray>(Channel.UNLIMITED)
+        private val incomingFrames = Channel<ByteArray>(64)
         @Volatile
         private var chunkMtu: Int = BleChunkCodec.MIN_MTU
         @Volatile
@@ -253,7 +258,7 @@ class BleGattTransport(
             try {
                 val frame = reassembler.feedChunk(packet)
                 if (frame != null) {
-                    incomingFrames.trySend(frame)
+                    if (incomingFrames.trySend(frame).isFailure) close()
                 }
             } catch (e: Exception) {
                 incomingFrames.close(e)
@@ -262,7 +267,7 @@ class BleGattTransport(
         }
 
         override suspend fun readFrame(): ByteArray {
-            return incomingFrames.receiveCatching().getOrNull()
+            return withTimeout(10_000L) { incomingFrames.receiveCatching().getOrNull() }
                 ?: throw IOException("BLE transport closed")
         }
 

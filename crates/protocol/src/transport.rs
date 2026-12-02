@@ -4,6 +4,22 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 
 use crate::error::ProtocolError;
 
+/// Permits only non-routable endpoints used by LocalPass peers.
+pub fn is_local_endpoint(addr: std::net::SocketAddr) -> bool {
+    use std::net::IpAddr;
+    addr.port() != 0
+        && match addr.ip() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => {
+                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+            }
+        }
+}
+
+pub fn parse_local_endpoint(raw: &str) -> Option<std::net::SocketAddr> {
+    raw.parse().ok().filter(|addr| is_local_endpoint(*addr))
+}
+
 /// Maximum permitted frame payload length in bytes (64 KiB).
 pub const MAX_FRAME_BYTES: usize = 65536;
 
@@ -164,6 +180,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_endpoints_require_approved_literal_addresses_and_ports() {
+        for endpoint in [
+            "127.0.0.1:123",
+            "192.168.1.1:123",
+            "169.254.20.1:123",
+            "[::1]:123",
+            "[fd00::1]:123",
+            "[fe80::1%2]:123",
+        ] {
+            assert!(parse_local_endpoint(endpoint).is_some(), "{endpoint}");
+        }
+        for endpoint in [
+            "localhost:123",
+            "0.0.0.0:123",
+            "192.168.1.1:0",
+            "8.8.8.8:123",
+            "[2001:db8::1]:123",
+        ] {
+            assert!(parse_local_endpoint(endpoint).is_none(), "{endpoint}");
+        }
+    }
+
     use tokio::net::TcpListener;
 
     #[tokio::test]
