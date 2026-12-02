@@ -9,6 +9,7 @@ name = "localpass-phone-sim"
 path = "src/main.rs"
 
 [dependencies]
+subtle = "2"
 localpass-protocol = { path = "../protocol" }
 localpass-vault = { path = "../vault" }
 anyhow.workspace = true

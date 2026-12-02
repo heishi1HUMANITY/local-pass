@@ -4,6 +4,9 @@ use thiserror::Error;
 /// Errors returned by `localpass-vault` operations.
 #[derive(Debug, Error)]
 pub enum VaultError {
+    #[error("TOTP secret must be valid Base32 and decode to at least 10 bytes")]
+    InvalidTotpSecret,
+
     #[error("vault is locked")]
     Locked,
 

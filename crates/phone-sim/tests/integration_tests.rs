@@ -67,7 +67,7 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
                 allow_subdomains: false,
                 username: "bob@idn".into(),
                 secret: "idn-secret".into(),
-                totp_secret: None,
+                totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
             })
             .unwrap();
     }
@@ -129,7 +129,7 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
 
     // Poll /api/pending until request appears
     let pending_id = loop {
-        let resp = http_request(ui_addr, "GET", "/api/pending", "").await;
+        let resp = http_request(ui_addr, "GET", "/api/pending", "", "").await;
         let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
         let arr = v.as_array().unwrap();
         if let Some(item) = arr.first() {
@@ -141,13 +141,21 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
     };
 
     // Verify HTML page shows Punycode warning
-    let html = http_request(ui_addr, "GET", "/", "").await;
+    let html = http_request(ui_addr, "GET", "/", "", "").await;
     assert!(html.contains("IDN / PUNYCODE WARNING"));
     assert!(html.contains("xn--pple-43d.com"));
 
+    let csrf = html
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
     // Approve via /api/decide
     let decide_body = serde_json::json!({ "id": pending_id, "decision": "approve" }).to_string();
-    let decide_resp = http_request(ui_addr, "POST", "/api/decide", &decide_body).await;
+    let decide_resp = http_request(ui_addr, "POST", "/api/decide", &decide_body, csrf).await;
     assert!(decide_resp.contains("true"));
 
     let fill_resp = fill_task.await.unwrap();
@@ -156,6 +164,45 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
     assert_eq!(fill_resp.data["username"], "bob@idn");
     assert_eq!(fill_resp.data["secret"], "idn-secret");
     assert!(fill_resp.data["max_use_ttl_ms"].as_u64().unwrap() <= 5000);
+
+    let sim = pc_svc.clone();
+    let endpoint = phone_ep.clone();
+    let totp = tokio::spawn(async move {
+        sim.handle_request(NativeRequest::Fill {
+            origin: "https://xn--pple-43d.com".into(),
+            top_level_origin: "https://xn--pple-43d.com".into(),
+            action: "totp".into(),
+            phone_id: None,
+            endpoint: Some(endpoint),
+            timeout_ms: Some(5000),
+        })
+        .await
+    });
+    let new_id = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let body = http_request(ui_addr, "GET", "/api/pending", "", "").await;
+            let items: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if let Some(id) = items[0]["id"].as_str() {
+                break id.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let decision = serde_json::json!({ "id": new_id, "decision": "approve" }).to_string();
+    assert!(!http_request(ui_addr, "POST", "/api/decide", &decision, "")
+        .await
+        .contains("resolved"));
+    assert!(
+        http_request(ui_addr, "POST", "/api/decide", &decision, csrf)
+            .await
+            .contains("true")
+    );
+    let response = totp.await.unwrap();
+    let code = response.data["secret"].as_str().unwrap();
+    assert!(code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()));
+    assert_eq!(response.data["username"], "");
 
     // 4. Cross-origin iframe rejected locally and by phone
     let mismatch = pc_svc
@@ -170,7 +217,7 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
         .await;
     assert!(!mismatch.ok);
 
-    // 5. Missing credential returns NOT_FOUND without secret
+    // 5. An unapproved request never discloses whether an account exists
     let not_found = pc_svc
         .handle_request(NativeRequest::Fill {
             origin: "https://missing.example.org".into(),
@@ -181,16 +228,22 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
             timeout_ms: Some(3000),
         })
         .await;
-    assert_eq!(not_found.data["status"], "NOT_FOUND");
+    assert_eq!(not_found.data["status"], "DENIED");
     assert!(not_found.data.get("secret").is_none());
 
     server.abort();
 }
 
-async fn http_request(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> String {
+async fn http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    csrf: &str,
+) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-LocalPass-Csrf: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).await.unwrap();
