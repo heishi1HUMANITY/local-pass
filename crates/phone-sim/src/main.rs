@@ -45,6 +45,8 @@ enum Commands {
         qr_json_or_file: String,
         #[arg(long)]
         endpoint: Option<String>,
+        #[arg(long)]
+        yes_trust_sas: bool,
     },
     /// Serve Noise_KK fill listener, mDNS advertisement, and Approval Gate HTTP UI.
     Serve {
@@ -211,6 +213,7 @@ fn main() -> Result<()> {
         Commands::Pair {
             qr_json_or_file,
             endpoint,
+            yes_trust_sas,
         } => {
             let mut state = PhoneState::load_or_init(&data_dir, None)?;
             let rt = tokio::runtime::Runtime::new()?;
@@ -218,6 +221,16 @@ fn main() -> Result<()> {
                 &mut state,
                 &qr_json_or_file,
                 endpoint.as_deref(),
+                |sas| {
+                    if yes_trust_sas {
+                        return Ok(true);
+                    }
+                    println!("6-digit SAS: {sas}");
+                    println!("Confirm the PC shows this code by typing yes:");
+                    let mut reply = String::new();
+                    std::io::stdin().read_line(&mut reply)?;
+                    Ok(reply.trim() == "yes")
+                },
             ))?;
             println!("Paired with PC '{}' ({})", res.pc_name, res.pc_id);
             println!("Endpoint: {}", res.endpoint);

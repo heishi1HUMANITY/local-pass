@@ -74,17 +74,30 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
 
     // 1. Pair PC and Phone-Sim
     let start = pc_svc
-        .handle_request(NativeRequest::StartPair {
-            pc_name: Some("DevPC".into()),
-            bind_addr: Some("127.0.0.1:0".into()),
-        })
-        .await;
-    assert!(start.ok);
-    let qr_payload = start.data["qr_payload"].as_str().unwrap();
-
-    let pair_res = pair_with_pc(&mut phone_state, qr_payload, None)
+        .start_pair_cli(Some("127.0.0.1:0".into()))
         .await
         .unwrap();
+    let confirm = async {
+        let ready = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5000),
+            })
+            .await;
+        assert_eq!(ready.data["stage"], "awaiting_sas");
+        assert!(pc_svc.store().lock().await.devices().is_empty());
+        let decision = pc_svc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: start.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+        assert!(decision.ok);
+    };
+    let (pair_res, ()) = tokio::join!(
+        pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+        confirm
+    );
+    let pair_res = pair_res.unwrap();
     let wait_res = pc_svc
         .handle_request(NativeRequest::WaitPair {
             timeout_ms: Some(3000),
@@ -251,4 +264,46 @@ async fn http_request(
     stream.read_to_end(&mut buf).await.unwrap();
     let full = String::from_utf8_lossy(&buf).to_string();
     full.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+}
+
+#[tokio::test]
+async fn pairing_rejection_never_persists_either_trust_record() {
+    for (pc_approval, phone_approval) in [(false, true), (true, false)] {
+        let pc_dir = tempfile::tempdir().unwrap();
+        let phone_dir = tempfile::tempdir().unwrap();
+        let pc = PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess)
+            .unwrap();
+        let mut phone = PhoneState::init(phone_dir.path(), Some("Test Phone".into())).unwrap();
+        let session = pc.start_pair_cli(Some("127.0.0.1:0".into())).await.unwrap();
+        let settle_pc = async {
+            let awaiting = pc
+                .handle_request(NativeRequest::WaitPair {
+                    timeout_ms: Some(5_000),
+                })
+                .await;
+            if awaiting.data["stage"] == "awaiting_sas" {
+                pc.handle_request(NativeRequest::ConfirmPair {
+                    session_id: session.session_id.clone(),
+                    confirmed: pc_approval,
+                })
+                .await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            pair_with_pc(&mut phone, &session.qr_payload, None, |_| Ok(
+                phone_approval
+            )),
+            settle_pc
+        );
+        assert!(result.is_err());
+        assert!(phone.paired_pcs.is_empty());
+        let status = pc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5_000),
+            })
+            .await;
+        assert_eq!(status.data["stage"], "rejected");
+        assert!(pc.store().lock().await.devices().is_empty());
+        assert!(!pc_dir.path().join("pending_pair.dat").exists());
+    }
 }

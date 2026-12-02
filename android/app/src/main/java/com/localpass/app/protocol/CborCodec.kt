@@ -266,6 +266,20 @@ object CborCodec {
         )
     }
 
+    fun requirePairingReady(bytes: ByteArray) {
+        val map = decodeMap(bytes)
+        when (map.requireText("type")) {
+            "pair_ready" -> return
+            "pair_res" -> error(map.optionalText("error") ?: "PC did not accept the pairing request")
+            else -> error("Expected type='pair_ready'")
+        }
+    }
+
+    fun encodePairingConfirmation(confirmed: Boolean): ByteArray = encodeMap(CborMap().apply {
+        put(UnicodeString("type"), UnicodeString("pair_confirm"))
+        put(UnicodeString("confirmed"), if (confirmed) SimpleValue.TRUE else SimpleValue.FALSE)
+    })
+
     fun encodePairingResponse(res: PairingResponse): ByteArray {
         val map = CborMap().apply {
             put(UnicodeString("type"), UnicodeString("pair_res"))

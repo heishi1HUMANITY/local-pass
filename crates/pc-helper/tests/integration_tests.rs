@@ -3,9 +3,9 @@ use localpass_pc_helper::native_messaging::{
 };
 use localpass_pc_helper::service::{run_stdio_loop_with_io, PairingMode, PcHelperService};
 use localpass_protocol::{
-    Credential, FillRequest, FillResponse, FillStatus, NoiseHandshake, PairingQrPayload,
-    PairingRequest, PairingResponse, ReliableFrameTransport, SessionKind, StaticKeypair,
-    TcpFrameTransport,
+    Credential, FillRequest, FillResponse, FillStatus, NoiseHandshake, PairingConfirmation,
+    PairingQrPayload, PairingReady, PairingRequest, PairingResponse, ReliableFrameTransport,
+    SessionKind, StaticKeypair, TcpFrameTransport,
 };
 use std::io::Cursor;
 use tempfile::TempDir;
@@ -20,12 +20,6 @@ async fn native_messaging_stdio_status_pair_wait_list_remove() {
     // Build a stdio input stream: status -> start_pair -> list_devices
     let mut stdin_bytes = Vec::new();
     write_native_frame(&mut stdin_bytes, br#"{"cmd":"status"}"#).unwrap();
-    write_native_frame(
-        &mut stdin_bytes,
-        br#"{"cmd":"start_pair","pc_name":"Test-Laptop","bind_addr":"127.0.0.1:0"}"#,
-    )
-    .unwrap();
-
     let mut stdout_bytes = Vec::new();
     run_stdio_loop_with_io(svc.clone(), Cursor::new(stdin_bytes), &mut stdout_bytes)
         .await
@@ -38,14 +32,11 @@ async fn native_messaging_stdio_status_pair_wait_list_remove() {
     assert_eq!(r1.cmd, "status");
     assert_eq!(r1.data["paired_count"], 0);
 
-    let f2 = read_native_frame(&mut out_cursor).unwrap().unwrap();
-    let r2: NativeResponse = serde_json::from_slice(&f2).unwrap();
-    assert!(r2.ok);
-    assert_eq!(r2.cmd, "start_pair");
-    assert!(r2.data["qr_svg"].as_str().unwrap().contains("<svg"));
-
-    let qr_json = r2.data["qr_payload"].as_str().unwrap();
-    let qr = PairingQrPayload::from_json(qr_json).unwrap();
+    let start = svc
+        .start_pair_cli(Some("127.0.0.1:0".into()))
+        .await
+        .unwrap();
+    let qr = PairingQrPayload::from_json(&start.qr_payload).unwrap();
     let validated = qr.validate(None).unwrap();
 
     // Connect as phone (Noise_IK initiator)
@@ -65,16 +56,42 @@ async fn native_messaging_stdio_status_pair_wait_list_remove() {
     let req = PairingRequest::new(validated.token, "phone-uuid-1", "Pixel-9");
     let req_ct = noise.encrypt(&req.to_cbor().unwrap()).unwrap();
     transport.send_frame(&req_ct).await.unwrap();
+    let ready = transport.recv_frame().await.unwrap();
+    PairingReady::from_cbor(&noise.decrypt(&ready).unwrap()).unwrap();
+    let pending = svc.handle_request(NativeRequest::GetPairStatus).await;
+    assert_eq!(pending.data["stage"], "awaiting_sas");
+    assert_eq!(pending.data["sas"], phone_sas);
+    assert!(svc.store().lock().await.devices().is_empty());
+    let confirm = svc
+        .handle_request(NativeRequest::ConfirmPair {
+            session_id: start.session_id,
+            confirmed: true,
+        })
+        .await;
+    assert!(confirm.ok);
+    let payload = PairingConfirmation::PairConfirm { confirmed: true }
+        .to_cbor()
+        .unwrap();
+    transport
+        .send_frame(&noise.encrypt(&payload).unwrap())
+        .await
+        .unwrap();
     let res_ct = transport.recv_frame().await.unwrap();
     let res = PairingResponse::from_cbor(&noise.decrypt(&res_ct).unwrap()).unwrap();
     assert!(res.accepted);
 
     // WaitPair observes pairing completion & matching SAS
-    let wait_resp = svc
-        .handle_request(NativeRequest::WaitPair {
-            timeout_ms: Some(2000),
-        })
-        .await;
+    let wait_resp = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let status = svc.handle_request(NativeRequest::GetPairStatus).await;
+            if status.data["stage"] == "paired" {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(wait_resp.ok);
     assert_eq!(wait_resp.data["paired"], true);
     assert_eq!(wait_resp.data["sas"], phone_sas);

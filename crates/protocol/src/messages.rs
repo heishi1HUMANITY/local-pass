@@ -258,6 +258,40 @@ impl PairingRequest {
     }
 }
 
+/// Intermediate PC message after accepting the authenticated request and token.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PairingReady {
+    PairReady,
+}
+
+impl PairingReady {
+    pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode_cbor(self)
+    }
+
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        decode_cbor(bytes)
+    }
+}
+
+/// Phone's explicit decision on the SAS shown for this Noise session.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PairingConfirmation {
+    PairConfirm { confirmed: bool },
+}
+
+impl PairingConfirmation {
+    pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode_cbor(self)
+    }
+
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        decode_cbor(bytes)
+    }
+}
+
 /// CBOR `pair_res` message (`PC -> Phone`, over `Noise_IK`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingResponse {

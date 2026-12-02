@@ -116,6 +116,14 @@ export class BackgroundController {
       case "LOCALPASS_WAIT_PAIR":
         return this.forwardNativeCommand<WaitPairData>({ cmd: "wait_pair" });
 
+      case "LOCALPASS_GET_PAIR_STATUS":
+        return this.forwardNativeCommand<WaitPairData>({ cmd: "get_pair_status" });
+
+      case "LOCALPASS_CONFIRM_PAIR":
+        return this.forwardNativeCommand<WaitPairData>({
+          cmd: "confirm_pair", session_id: message.sessionId, confirmed: message.confirmed,
+        });
+
       case "LOCALPASS_LIST_DEVICES":
         return this.forwardNativeCommand<ListDevicesData>({
           cmd: "list_devices",

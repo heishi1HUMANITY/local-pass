@@ -42,14 +42,6 @@ struct Cli {
     /// Internal detached pairing worker mode for one-shot Native Messaging calls.
     #[arg(long, hide = true)]
     pair_worker: bool,
-    #[arg(long, hide = true)]
-    worker_session_id: Option<String>,
-    #[arg(long, hide = true)]
-    worker_token_b64: Option<String>,
-    #[arg(long, hide = true)]
-    worker_expires_at: Option<u64>,
-    #[arg(long, hide = true)]
-    worker_bind: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -72,17 +64,7 @@ fn main() -> Result<()> {
     }
 
     if cli.pair_worker {
-        let session_id = cli
-            .worker_session_id
-            .context("--worker-session-id required")?;
-        let token_b64 = cli
-            .worker_token_b64
-            .context("--worker-token-b64 required")?;
-        let expires_at = cli
-            .worker_expires_at
-            .context("--worker-expires-at required")?;
-        let bind_addr = cli.worker_bind.unwrap_or_else(|| "0.0.0.0:0".to_string());
-        return run_pair_worker(&data_dir, session_id, token_b64, expires_at, bind_addr);
+        return run_pair_worker(&data_dir);
     }
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -91,29 +73,53 @@ fn main() -> Result<()> {
         return rt.block_on(async move {
             let service =
                 PcHelperService::open(data_dir, cli.allow_dev_localhost, PairingMode::InProcess)?;
-            let start = service
-                .handle_request(NativeRequest::StartPair {
-                    pc_name: None,
-                    bind_addr: None,
-                })
-                .await;
-            if !start.ok {
-                anyhow::bail!("start_pair failed: {:?}", start.error);
-            }
+            let start = service.start_pair_cli(None).await?;
             println!("=== LocalPass Pairing QR Payload ===");
-            println!("{}", start.data["qr_payload"].as_str().unwrap_or_default());
-            println!(
-                "Listening on: {}",
-                start.data["listen_addr"].as_str().unwrap_or_default()
-            );
-            println!("Waiting up to 120s for phone pairing...");
-
-            let wait = service
-                .handle_request(NativeRequest::WaitPair {
-                    timeout_ms: Some(120_000),
+            println!("{}", start.qr_payload.as_str());
+            println!("Listening on: {}", start.listen_addr);
+            let timeout = std::time::Duration::from_secs(120);
+            tokio::time::timeout(timeout, async {
+                let awaiting = service
+                    .handle_request(NativeRequest::WaitPair {
+                        timeout_ms: Some(120_000),
+                    })
+                    .await;
+                anyhow::ensure!(
+                    awaiting.data["stage"] == "awaiting_sas",
+                    "pairing did not reach SAS confirmation"
+                );
+                let sas = awaiting.data["sas"]
+                    .as_str()
+                    .context("missing pairing SAS")?;
+                println!("6-digit SAS: {sas}");
+                println!("Confirm the phone shows this code by typing yes:");
+                let confirmed = tokio::task::spawn_blocking(|| {
+                    let mut line = String::new();
+                    stdin().read_line(&mut line).map(|_| line.trim() == "yes")
                 })
-                .await;
-            println!("Pairing result: {}", serde_json::to_string_pretty(&wait)?);
+                .await??;
+                let response = service
+                    .handle_request(NativeRequest::ConfirmPair {
+                        session_id: start.session_id,
+                        confirmed,
+                    })
+                    .await;
+                anyhow::ensure!(response.ok, "pairing confirmation failed");
+                loop {
+                    let status = service.handle_request(NativeRequest::GetPairStatus).await;
+                    match status.data["stage"].as_str() {
+                        Some("paired") => {
+                            println!("Pairing complete.");
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        Some("awaiting_sas") => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await
+                        }
+                        _ => anyhow::bail!("Pairing rejected or expired"),
+                    }
+                }
+            })
+            .await??;
             Ok(())
         });
     }

@@ -35,6 +35,11 @@ export interface StartPairData {
 
 export interface WaitPairData {
   paired: boolean;
+  stage: "none" | "listening" | "awaiting_sas" | "paired" | "rejected";
+  session_id?: string;
+  expires_at?: number;
+  pc_confirmed?: boolean | null;
+  listen_addr?: string;
   phone_id?: string;
   phone_name?: string;
   sas?: string | null;
@@ -62,6 +67,8 @@ export type NativeCommand =
   | { cmd: "status" }
   | { cmd: "start_pair"; pc_name?: string }
   | { cmd: "wait_pair" }
+  | { cmd: "get_pair_status" }
+  | { cmd: "confirm_pair"; session_id: string; confirmed: boolean }
   | { cmd: "list_devices" }
   | { cmd: "remove_device"; phone_id: string }
   | {
@@ -100,6 +107,8 @@ export type BackgroundRequest =
   | { type: "LOCALPASS_GET_STATUS" }
   | { type: "LOCALPASS_START_PAIR"; pcName?: string }
   | { type: "LOCALPASS_WAIT_PAIR" }
+  | { type: "LOCALPASS_GET_PAIR_STATUS" }
+  | { type: "LOCALPASS_CONFIRM_PAIR"; sessionId: string; confirmed: boolean }
   | { type: "LOCALPASS_LIST_DEVICES" }
   | { type: "LOCALPASS_REMOVE_DEVICE"; phoneId: string }
   | { type: "LOCALPASS_GET_PREFERENCES" }
