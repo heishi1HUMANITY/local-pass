@@ -10,6 +10,9 @@ on:
         default: "2000"
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   outer-loop:
     name: Extended Property Fuzzing & State-Space Verification
