@@ -1,14 +1,14 @@
 package com.localpass.app.vault
 
-import co.nstant.in.cbor.CborDecoder
-import co.nstant.in.cbor.CborEncoder
-import co.nstant.in.cbor.model.Array as CborArray
-import co.nstant.in.cbor.model.DataItem
-import co.nstant.in.cbor.model.Map as CborMap
-import co.nstant.in.cbor.model.SimpleValue
-import co.nstant.in.cbor.model.SimpleValueType
-import co.nstant.in.cbor.model.UnicodeString
-import co.nstant.in.cbor.model.UnsignedInteger
+import co.nstant.`in`.cbor.CborDecoder
+import co.nstant.`in`.cbor.CborEncoder
+import co.nstant.`in`.cbor.model.Array as CborArray
+import co.nstant.`in`.cbor.model.DataItem
+import co.nstant.`in`.cbor.model.Map as CborMap
+import co.nstant.`in`.cbor.model.SimpleValue
+import co.nstant.`in`.cbor.model.SimpleValueType
+import co.nstant.`in`.cbor.model.UnicodeString
+import co.nstant.`in`.cbor.model.UnsignedInteger
 import com.localpass.app.crypto.BackupVaultEntry
 import com.localpass.app.crypto.BackupVaultSnapshot
 import com.localpass.app.crypto.VaultCrypto
