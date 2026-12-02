@@ -34,8 +34,9 @@ impl OriginValidator {
             return Err(ProtocolError::InvalidOrigin("empty origin".to_string()));
         }
 
-        let url = Url::parse(trimmed)
-            .map_err(|e| ProtocolError::InvalidOrigin(format!("parse error for '{trimmed}': {e}")))?;
+        let url = Url::parse(trimmed).map_err(|e| {
+            ProtocolError::InvalidOrigin(format!("parse error for '{trimmed}': {e}"))
+        })?;
 
         if url.cannot_be_a_base() {
             return Err(ProtocolError::InvalidOrigin(format!(
@@ -80,8 +81,8 @@ impl OriginValidator {
         match scheme.as_str() {
             "https" => {}
             "http" => {
-                let is_allowed_dev_host =
-                    self.allow_dev_localhost && (ascii_host == "localhost" || ascii_host == "127.0.0.1");
+                let is_allowed_dev_host = self.allow_dev_localhost
+                    && (ascii_host == "localhost" || ascii_host == "127.0.0.1");
                 if !is_allowed_dev_host {
                     return Err(ProtocolError::InvalidOrigin(format!(
                         "insecure http origin rejected: {trimmed}"
@@ -291,7 +292,9 @@ mod tests {
     #[test]
     fn rejects_userinfo_paths_queries_fragments_and_insecure_http() {
         let strict = OriginValidator::new(false);
-        assert!(strict.canonicalize("https://user:pass@example.com").is_err());
+        assert!(strict
+            .canonicalize("https://user:pass@example.com")
+            .is_err());
         assert!(strict.canonicalize("https://@example.com").is_err());
         assert!(strict.canonicalize("https://example.com/login").is_err());
         assert!(strict.canonicalize("https://example.com/?x=1").is_err());
@@ -326,7 +329,9 @@ mod tests {
             .unwrap();
         assert!(!v.matches_entry(&req, "https://example.com", false).unwrap());
         assert!(v.matches_entry(&req, "https://example.com", true).unwrap());
-        assert!(!v.matches_entry(&req, "https://example.com:8443", true).unwrap());
+        assert!(!v
+            .matches_entry(&req, "https://example.com:8443", true)
+            .unwrap());
 
         let lookalike = v.canonicalize("https://notexample.com").unwrap();
         assert!(!v

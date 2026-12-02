@@ -19,3 +19,6 @@ rand.workspace = true
 zeroize.workspace = true
 data-encoding.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

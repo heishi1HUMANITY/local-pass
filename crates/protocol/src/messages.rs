@@ -112,9 +112,9 @@ impl PairingQrPayload {
 
     /// Decodes the 32-byte X25519 PC public key (`base64url-no-pad`).
     pub fn pc_pub_bytes(&self) -> Result<[u8; 32], ProtocolError> {
-        let raw = URL_SAFE_NO_PAD
-            .decode(&self.pc_pub)
-            .map_err(|e| ProtocolError::InvalidQrPayload(format!("invalid pc_pub base64url: {e}")))?;
+        let raw = URL_SAFE_NO_PAD.decode(&self.pc_pub).map_err(|e| {
+            ProtocolError::InvalidQrPayload(format!("invalid pc_pub base64url: {e}"))
+        })?;
         raw.try_into().map_err(|v: Vec<u8>| {
             ProtocolError::InvalidQrPayload(format!("pc_pub must be 32 bytes, got {}", v.len()))
         })
@@ -122,16 +122,19 @@ impl PairingQrPayload {
 
     /// Decodes the 16-byte pairing token (`base64url-no-pad`).
     pub fn token_bytes(&self) -> Result<[u8; 16], ProtocolError> {
-        let raw = URL_SAFE_NO_PAD
-            .decode(&self.token)
-            .map_err(|e| ProtocolError::InvalidQrPayload(format!("invalid token base64url: {e}")))?;
+        let raw = URL_SAFE_NO_PAD.decode(&self.token).map_err(|e| {
+            ProtocolError::InvalidQrPayload(format!("invalid token base64url: {e}"))
+        })?;
         raw.try_into().map_err(|v: Vec<u8>| {
             ProtocolError::InvalidQrPayload(format!("token must be 16 bytes, got {}", v.len()))
         })
     }
 
     /// Validates all QR payload constraints and optionally checks `now_epoch_secs <= exp`.
-    pub fn validate(&self, now_epoch_secs: Option<u64>) -> Result<ValidatedQrPayload, ProtocolError> {
+    pub fn validate(
+        &self,
+        now_epoch_secs: Option<u64>,
+    ) -> Result<ValidatedQrPayload, ProtocolError> {
         if self.v != 1 {
             return Err(ProtocolError::InvalidQrPayload(format!(
                 "unsupported QR version {}",
@@ -220,7 +223,11 @@ pub struct PairingRequest {
 }
 
 impl PairingRequest {
-    pub fn new(token: [u8; 16], phone_id: impl Into<String>, phone_name: impl Into<String>) -> Self {
+    pub fn new(
+        token: [u8; 16],
+        phone_id: impl Into<String>,
+        phone_name: impl Into<String>,
+    ) -> Self {
         Self {
             msg_type: "pair_req".to_string(),
             token,
@@ -446,8 +453,7 @@ impl FillResponse {
 
 fn encode_cbor<T: Serialize>(val: &T) -> Result<Vec<u8>, ProtocolError> {
     let mut buf = Vec::new();
-    ciborium::into_writer(val, &mut buf)
-        .map_err(|e| ProtocolError::CborEncode(e.to_string()))?;
+    ciborium::into_writer(val, &mut buf).map_err(|e| ProtocolError::CborEncode(e.to_string()))?;
     Ok(buf)
 }
 

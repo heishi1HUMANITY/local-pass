@@ -74,7 +74,8 @@ impl PhoneState {
         state.save()?;
 
         // Initialize empty encrypted vault + software device KEK.
-        let wrapper = LocalSoftwareKeyWrapper::from_or_create_key_file(data_dir.join(KEK_FILENAME))?;
+        let wrapper =
+            LocalSoftwareKeyWrapper::from_or_create_key_file(data_dir.join(KEK_FILENAME))?;
         let vault_path = data_dir.join(VAULT_FILENAME);
         if !vault_path.exists() {
             let _ = Vault::init(&vault_path, &wrapper)?;
@@ -93,8 +94,12 @@ impl PhoneState {
 
     pub fn load(data_dir: &Path) -> Result<Self> {
         let state_path = data_dir.join(STATE_FILENAME);
-        let bytes = fs::read(&state_path)
-            .with_context(|| format!("phone state not found at {}; run `init` first", state_path.display()))?;
+        let bytes = fs::read(&state_path).with_context(|| {
+            format!(
+                "phone state not found at {}; run `init` first",
+                state_path.display()
+            )
+        })?;
         let disk: PhoneStateDisk = serde_json::from_slice(&bytes)?;
         let priv_raw = Zeroizing::new(URL_SAFE_NO_PAD.decode(&disk.phone_priv_b64)?);
         let pub_raw = URL_SAFE_NO_PAD.decode(&disk.phone_pub_b64)?;
@@ -130,7 +135,9 @@ impl PhoneState {
         };
         let bytes = Zeroizing::new(serde_json::to_vec_pretty(&disk)?);
         let path = self.data_dir.join(STATE_FILENAME);
-        let tmp = self.data_dir.join(format!(".phone_state.tmp.{}", Uuid::new_v4()));
+        let tmp = self
+            .data_dir
+            .join(format!(".phone_state.tmp.{}", Uuid::new_v4()));
         fs::write(&tmp, &*bytes)?;
         fs::rename(&tmp, &path)?;
         Ok(())
@@ -177,11 +184,17 @@ pub fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local_app_data).join("LocalPass").join("phone-sim");
+            return PathBuf::from(local_app_data)
+                .join("LocalPass")
+                .join("phone-sim");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local").join("share").join("localpass").join("phone-sim");
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("localpass")
+            .join("phone-sim");
     }
     PathBuf::from(".localpass-sim")
 }

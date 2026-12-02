@@ -40,7 +40,10 @@ pub enum ProtocolError {
     CborDecode(String),
 
     #[error("invalid message type: expected {expected}, got {actual}")]
-    InvalidMessageType { expected: &'static str, actual: String },
+    InvalidMessageType {
+        expected: &'static str,
+        actual: String,
+    },
 
     #[error("invalid credential TTL {0} ms (must be <= 5000)")]
     InvalidCredentialTtl(u32),

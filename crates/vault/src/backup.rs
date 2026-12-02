@@ -159,9 +159,10 @@ impl RecoveryKey {
         }
 
         let (key_part, csum_part) = cleaned.split_at(52);
-        let decoded = Zeroizing::new(BASE32_NOPAD.decode(key_part.as_bytes()).map_err(|e| {
-            VaultError::InvalidRecoveryKey(format!("Base32 decode failed: {e}"))
-        })?);
+        let decoded =
+            Zeroizing::new(BASE32_NOPAD.decode(key_part.as_bytes()).map_err(|e| {
+                VaultError::InvalidRecoveryKey(format!("Base32 decode failed: {e}"))
+            })?);
         let bytes: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
             VaultError::InvalidRecoveryKey("decoded key must be 32 bytes".to_string())
         })?;

@@ -2,13 +2,18 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use localpass_pc_helper::keystore::default_data_dir;
 use localpass_pc_helper::native_messaging::build_native_manifest;
-use localpass_pc_helper::service::{run_pair_worker, run_stdio_loop_with_io, PairingMode, PcHelperService};
 use localpass_pc_helper::native_messaging::NativeRequest;
+use localpass_pc_helper::service::{
+    run_pair_worker, run_stdio_loop_with_io, PairingMode, PcHelperService,
+};
 use std::io::{stdin, stdout};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
-#[command(name = "localpass-pc-helper", about = "LocalPass Chrome/Edge Native Messaging Helper")]
+#[command(
+    name = "localpass-pc-helper",
+    about = "LocalPass Chrome/Edge Native Messaging Helper"
+)]
 struct Cli {
     /// Directory for DPAPI-protected PC keypair and paired device metadata.
     #[arg(long)]
@@ -59,9 +64,15 @@ fn main() -> Result<()> {
     }
 
     if cli.pair_worker {
-        let session_id = cli.worker_session_id.context("--worker-session-id required")?;
-        let token_b64 = cli.worker_token_b64.context("--worker-token-b64 required")?;
-        let expires_at = cli.worker_expires_at.context("--worker-expires-at required")?;
+        let session_id = cli
+            .worker_session_id
+            .context("--worker-session-id required")?;
+        let token_b64 = cli
+            .worker_token_b64
+            .context("--worker-token-b64 required")?;
+        let expires_at = cli
+            .worker_expires_at
+            .context("--worker-expires-at required")?;
         let bind_addr = cli.worker_bind.unwrap_or_else(|| "0.0.0.0:0".to_string());
         return run_pair_worker(&data_dir, session_id, token_b64, expires_at, bind_addr);
     }
@@ -70,7 +81,8 @@ fn main() -> Result<()> {
 
     if cli.pair_test {
         return rt.block_on(async move {
-            let service = PcHelperService::open(data_dir, cli.allow_dev_localhost, PairingMode::InProcess)?;
+            let service =
+                PcHelperService::open(data_dir, cli.allow_dev_localhost, PairingMode::InProcess)?;
             let start = service
                 .handle_request(NativeRequest::StartPair {
                     pc_name: None,
@@ -82,7 +94,10 @@ fn main() -> Result<()> {
             }
             println!("=== LocalPass Pairing QR Payload ===");
             println!("{}", start.data["qr_payload"].as_str().unwrap_or_default());
-            println!("Listening on: {}", start.data["listen_addr"].as_str().unwrap_or_default());
+            println!(
+                "Listening on: {}",
+                start.data["listen_addr"].as_str().unwrap_or_default()
+            );
             println!("Waiting up to 120s for phone pairing...");
 
             let wait = service

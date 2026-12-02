@@ -33,3 +33,6 @@ windows-sys = { version = "0.52", features = [
 [dev-dependencies]
 tempfile = "3"
 ciborium.workspace = true
+
+[lints]
+workspace = true

@@ -261,7 +261,11 @@ fn locate_or_build_binary(bin_name: &str) -> PathBuf {
     candidate
 }
 
-fn send_native_cmd(stdin: &mut impl Write, stdout: &mut impl Read, cmd: &serde_json::Value) -> NativeResponse {
+fn send_native_cmd(
+    stdin: &mut impl Write,
+    stdout: &mut impl Read,
+    cmd: &serde_json::Value,
+) -> NativeResponse {
     let payload = serde_json::to_vec(cmd).unwrap();
     write_native_frame(stdin, &payload).unwrap();
     let resp_bytes = read_native_frame(stdout)
@@ -310,7 +314,9 @@ async fn test_1_pairing_and_noise_kk_e2e() {
         let req = PairingRequest::from_cbor(&noise.decrypt(&req_ct).unwrap()).unwrap();
         assert_eq!(req.token, token);
 
-        let res_ct = noise.encrypt(&PairingResponse::accept().to_cbor().unwrap()).unwrap();
+        let res_ct = noise
+            .encrypt(&PairingResponse::accept().to_cbor().unwrap())
+            .unwrap();
         transport.send_frame(&res_ct).await.unwrap();
         let _ = transport.close().await;
         (noise.sas(), noise.remote_static().unwrap())
@@ -320,7 +326,9 @@ async fn test_1_pairing_and_noise_kk_e2e() {
         .unwrap()
         .validate(None)
         .unwrap();
-    let mut phone_tx = TcpFrameTransport::connect(&parsed_qr.endpoints[0]).await.unwrap();
+    let mut phone_tx = TcpFrameTransport::connect(&parsed_qr.endpoints[0])
+        .await
+        .unwrap();
     phone_tx.send_demux(SessionKind::Pairing).await.unwrap();
     let mut phone_hs = NoiseHandshake::new_pairing_initiator(&phone_kp, &parsed_qr.pc_pub).unwrap();
     phone_tx
@@ -458,9 +466,10 @@ async fn test_2_negative_security_cases() {
             "https://missing-first.example.org",
             FillAction::Login,
         );
-        let first = send_raw_fill_request(&harness.endpoint, &harness.pc_kp, &harness.phone_pub, &req)
-            .await
-            .unwrap();
+        let first =
+            send_raw_fill_request(&harness.endpoint, &harness.pc_kp, &harness.phone_pub, &req)
+                .await
+                .unwrap();
         assert_eq!(first.status, FillStatus::NotFound);
 
         let replay = FillRequest::new(
@@ -471,10 +480,14 @@ async fn test_2_negative_security_cases() {
             "https://example.com",
             FillAction::Login,
         );
-        let second =
-            send_raw_fill_request(&harness.endpoint, &harness.pc_kp, &harness.phone_pub, &replay)
-                .await
-                .unwrap();
+        let second = send_raw_fill_request(
+            &harness.endpoint,
+            &harness.pc_kp,
+            &harness.phone_pub,
+            &replay,
+        )
+        .await
+        .unwrap();
         assert_eq!(second.status, FillStatus::Expired);
         assert!(second.credential.is_none());
     }
@@ -623,7 +636,10 @@ async fn test_2_negative_security_cases() {
     {
         let validator = OriginValidator::new(false);
         let canon = validator.canonicalize(punycode_origin).unwrap();
-        assert!(canon.idn_warning, "expected idn_warning = true for punycode host");
+        assert!(
+            canon.idn_warning,
+            "expected idn_warning = true for punycode host"
+        );
         assert_eq!(canon.ascii_host, "xn--exmple-cua.com");
 
         let ui_addr = harness.server.ui_addr.unwrap();
@@ -897,7 +913,11 @@ fn test_4_native_messaging_binary_e2e() {
     assert_eq!(wait_resp.data["paired"], true);
     assert_eq!(wait_resp.data["sas"], phone_sas);
 
-    let list_resp = send_native_cmd(&mut pc_stdin, &mut pc_stdout, &json!({ "cmd": "list_devices" }));
+    let list_resp = send_native_cmd(
+        &mut pc_stdin,
+        &mut pc_stdout,
+        &json!({ "cmd": "list_devices" }),
+    );
     assert!(list_resp.ok);
     let devices = list_resp.data["devices"].as_array().unwrap();
     assert_eq!(devices.len(), 1);

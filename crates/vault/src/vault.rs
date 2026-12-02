@@ -200,7 +200,10 @@ impl Drop for Vault {
 impl Vault {
     /// Initializes a brand-new vault at `path`, generates a 256-bit DEK, wraps it via `wrapper`,
     /// writes the zero-knowledge encrypted file to disk, and returns the unlocked `Vault`.
-    pub fn init(path: impl AsRef<Path>, wrapper: &dyn DeviceKeyWrapper) -> Result<Self, VaultError> {
+    pub fn init(
+        path: impl AsRef<Path>,
+        wrapper: &dyn DeviceKeyWrapper,
+    ) -> Result<Self, VaultError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -255,8 +258,8 @@ impl Vault {
                 "missing LPVT magic header".to_string(),
             ));
         }
-        let envelope: VaultFileEnvelope = ciborium::from_reader(&bytes[6..])
-            .map_err(|e| VaultError::Cbor(e.to_string()))?;
+        let envelope: VaultFileEnvelope =
+            ciborium::from_reader(&bytes[6..]).map_err(|e| VaultError::Cbor(e.to_string()))?;
         if envelope.v != VAULT_FORMAT_VERSION {
             return Err(VaultError::InvalidVaultFormat(format!(
                 "unsupported vault version {}",
@@ -517,13 +520,8 @@ impl Vault {
             ciborium::into_writer(&secret_payload, &mut *secret_bytes)
                 .map_err(|e| VaultError::Cbor(e.to_string()))?;
 
-            let encrypted_secret_payload = encrypt_entry_payload(
-                dek,
-                &entry.entry_id,
-                &entry.origin,
-                &nonce,
-                &secret_bytes,
-            )?;
+            let encrypted_secret_payload =
+                encrypt_entry_payload(dek, &entry.entry_id, &entry.origin, &nonce, &secret_bytes)?;
 
             stored_entries.push(StoredEntry {
                 entry_id: entry.entry_id.clone(),
@@ -601,7 +599,11 @@ mod tests {
         assert!(reopened.is_unlocked());
 
         let found = reopened
-            .lookup_origin("https://accounts.example.com", "https://accounts.example.com", false)
+            .lookup_origin(
+                "https://accounts.example.com",
+                "https://accounts.example.com",
+                false,
+            )
             .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].origin, "https://accounts.example.com");

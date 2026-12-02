@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use zeroize::Zeroize;
 
-use crate::fill::execute_fill;
+use crate::fill::{execute_fill, FillParams};
 use crate::keystore::PcKeyStore;
 use crate::native_messaging::{
     read_native_frame, write_native_frame, NativeRequest, NativeResponse,
@@ -93,7 +93,8 @@ impl PcHelperService {
 
     async fn handle_status(&self) -> NativeResponse {
         let guard = self.store.lock().await;
-        let devices: Vec<DeviceInfoView> = guard.devices().iter().map(DeviceInfoView::from).collect();
+        let devices: Vec<DeviceInfoView> =
+            guard.devices().iter().map(DeviceInfoView::from).collect();
         NativeResponse::success(
             "status",
             json!({
@@ -107,7 +108,8 @@ impl PcHelperService {
 
     async fn handle_list_devices(&self) -> NativeResponse {
         let guard = self.store.lock().await;
-        let devices: Vec<DeviceInfoView> = guard.devices().iter().map(DeviceInfoView::from).collect();
+        let devices: Vec<DeviceInfoView> =
+            guard.devices().iter().map(DeviceInfoView::from).collect();
         NativeResponse::success("list_devices", json!({ "devices": devices }))
     }
 
@@ -192,10 +194,8 @@ impl PcHelperService {
 
     async fn start_detached_pair(&self, bind_target: &str) -> Result<StartPairOutcome> {
         let (session_id, token, expires_at) = generate_pairing_params(None);
-        let token_b64 = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            token,
-        );
+        let token_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, token);
         let exe = std::env::current_exe().context("failed to locate current executable")?;
 
         let mut cmd = Command::new(exe);
@@ -222,7 +222,9 @@ impl PcHelperService {
             cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
         }
 
-        let mut child = cmd.spawn().context("failed to spawn detached pair worker")?;
+        let mut child = cmd
+            .spawn()
+            .context("failed to spawn detached pair worker")?;
         let stdout = child
             .stdout
             .take()
@@ -264,9 +266,11 @@ impl PcHelperService {
                 Ok(Some(state)) => {
                     if state.paired {
                         // Reload keystore in case detached pair worker wrote a new device to disk.
-                        if let Ok(reloaded) = PcKeyStore::load_or_create(&self.data_dir, None, || {
-                            Err(anyhow!("keystore missing during wait_pair reload"))
-                        }) {
+                        if let Ok(reloaded) =
+                            PcKeyStore::load_or_create(&self.data_dir, None, || {
+                                Err(anyhow!("keystore missing during wait_pair reload"))
+                            })
+                        {
                             let mut guard = self.store.lock().await;
                             *guard = reloaded;
                         }
@@ -359,13 +363,15 @@ impl PcHelperService {
         let mut guard = self.store.lock().await;
         match execute_fill(
             &mut guard,
-            &origin,
-            &top_level_origin,
-            &action,
-            phone_id.as_deref(),
-            endpoint.as_deref(),
-            timeout_ms,
-            self.allow_dev_localhost,
+            FillParams {
+                origin: &origin,
+                top_level_origin: &top_level_origin,
+                action: &action,
+                phone_id: phone_id.as_deref(),
+                explicit_endpoint: endpoint.as_deref(),
+                timeout_ms,
+                allow_dev_localhost: self.allow_dev_localhost,
+            },
         )
         .await
         {
@@ -446,7 +452,11 @@ pub fn run_pair_worker(
         let listener = TcpListener::bind(&bind_addr).await?;
         let listen_addr = advertised_endpoint(listener.local_addr()?);
         // Report bound address to parent on first stdout line, then close stdout.
-        println!("{}", json!({ "listen_addr": listen_addr }));
+        writeln!(
+            std::io::stdout().lock(),
+            "{}",
+            json!({ "listen_addr": listen_addr })
+        )?;
         let _ = std::io::stdout().flush();
 
         let store = Arc::new(Mutex::new(store));

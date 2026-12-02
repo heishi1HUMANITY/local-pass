@@ -11,7 +11,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use zeroize::Zeroize;
 
-use crate::approval_ui::{start_approval_ui_server, ApprovalDecision, ApprovalQueue};
+use crate::approval_ui::{
+    start_approval_ui_server, ApprovalDecision, ApprovalQueue, PendingApprovalInput,
+};
 use crate::state::PhoneState;
 
 #[derive(Debug, Clone)]
@@ -217,7 +219,8 @@ async fn process_fill_request(
     let mut matched_entry = {
         let guard = state.lock().await;
         let vault = guard.open_unlocked_vault()?;
-        let entries = vault.lookup_origin(&req.origin, &req.top_level_origin, allow_dev_localhost)?;
+        let entries =
+            vault.lookup_origin(&req.origin, &req.top_level_origin, allow_dev_localhost)?;
         entries.into_iter().next()
     };
 
@@ -256,15 +259,15 @@ async fn process_fill_request(
                 FillAction::Totp => "totp",
             };
             let (id, rx) = queue
-                .enqueue(
-                    pc_name.to_string(),
-                    canon.canonical.clone(),
-                    req.top_level_origin.clone(),
-                    action_label.to_string(),
-                    username.clone(),
-                    canon.idn_warning,
-                    canon.ascii_host.clone(),
-                )
+                .enqueue(PendingApprovalInput {
+                    pc_name: pc_name.to_string(),
+                    origin: canon.canonical.clone(),
+                    top_level_origin: req.top_level_origin.clone(),
+                    action: action_label.to_string(),
+                    username: username.clone(),
+                    idn_warning: canon.idn_warning,
+                    raw_host: canon.ascii_host.clone(),
+                })
                 .await;
             let wait_ms = (req.timeout_ms as u64).clamp(1_000, 60_000);
             match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {

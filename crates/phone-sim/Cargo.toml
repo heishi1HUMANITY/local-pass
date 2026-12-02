@@ -27,3 +27,6 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 tempfile = "3"
 localpass-pc-helper = { path = "../pc-helper" }
+
+[lints]
+workspace = true

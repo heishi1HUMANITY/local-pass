@@ -10,6 +10,7 @@ import type {
   StatusData,
   WaitPairData,
 } from "../shared/protocol.js";
+import { clearTimer, startUiInterval, type TimerHandle } from "../shared/timers.js";
 
 function sendBg<T>(req: BackgroundRequest): Promise<BackgroundResponse<T>> {
   return new Promise((resolve) => {
@@ -69,8 +70,8 @@ const cancelPairBtn = document.getElementById(
 const devicesListEl = document.getElementById("devices-list") as HTMLUListElement;
 
 let activeQrBlobUrl: string | null = null;
-let pairCountdownTimer: number | null = null;
-let pairPollTimer: number | null = null;
+let pairCountdownTimer: TimerHandle | null = null;
+let pairPollTimer: TimerHandle | null = null;
 let knownDeviceIds = new Set<string>();
 let hostConnected = false;
 
@@ -93,14 +94,8 @@ function clearQrBlobUrl(): void {
 }
 
 function stopPairingUi(): void {
-  if (pairCountdownTimer !== null) {
-    window.clearInterval(pairCountdownTimer);
-    pairCountdownTimer = null;
-  }
-  if (pairPollTimer !== null) {
-    window.clearInterval(pairPollTimer);
-    pairPollTimer = null;
-  }
+  pairCountdownTimer = clearTimer(pairCountdownTimer);
+  pairPollTimer = clearTimer(pairPollTimer);
   clearQrBlobUrl();
   pairPanel.classList.add("hidden");
   pairBtn.disabled = !hostConnected;
@@ -244,7 +239,7 @@ async function startPairingFlow(): Promise<void> {
     }
   };
   updateTimer();
-  pairCountdownTimer = window.setInterval(updateTimer, 500);
+  pairCountdownTimer = startUiInterval(updateTimer, 500);
 
   // Trigger optional wait_pair in parallel so SAS updates if pc-helper supports it.
   void sendBg<WaitPairData>({ type: "LOCALPASS_WAIT_PAIR" }).then((waitRes) => {
@@ -265,7 +260,7 @@ async function startPairingFlow(): Promise<void> {
   });
 
   const baselineIds = new Set(knownDeviceIds);
-  pairPollTimer = window.setInterval(async () => {
+  pairPollTimer = startUiInterval(async () => {
     const devRes = await sendBg<ListDevicesData>({
       type: "LOCALPASS_LIST_DEVICES",
     });

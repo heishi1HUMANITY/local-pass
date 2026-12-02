@@ -14,12 +14,17 @@ use tokio::net::TcpListener;
 #[tokio::test]
 async fn native_messaging_stdio_status_pair_wait_list_remove() {
     let dir = TempDir::new().unwrap();
-    let svc = PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let svc =
+        PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
 
     // Build a stdio input stream: status -> start_pair -> list_devices
     let mut stdin_bytes = Vec::new();
     write_native_frame(&mut stdin_bytes, br#"{"cmd":"status"}"#).unwrap();
-    write_native_frame(&mut stdin_bytes, br#"{"cmd":"start_pair","pc_name":"Test-Laptop","bind_addr":"127.0.0.1:0"}"#).unwrap();
+    write_native_frame(
+        &mut stdin_bytes,
+        br#"{"cmd":"start_pair","pc_name":"Test-Laptop","bind_addr":"127.0.0.1:0"}"#,
+    )
+    .unwrap();
 
     let mut stdout_bytes = Vec::new();
     run_stdio_loop_with_io(svc.clone(), Cursor::new(stdin_bytes), &mut stdout_bytes)
@@ -45,7 +50,9 @@ async fn native_messaging_stdio_status_pair_wait_list_remove() {
 
     // Connect as phone (Noise_IK initiator)
     let phone_kp = StaticKeypair::generate().unwrap();
-    let mut transport = TcpFrameTransport::connect(&validated.endpoints[0]).await.unwrap();
+    let mut transport = TcpFrameTransport::connect(&validated.endpoints[0])
+        .await
+        .unwrap();
     transport.send_demux(SessionKind::Pairing).await.unwrap();
     let mut hs = NoiseHandshake::new_pairing_initiator(&phone_kp, &validated.pc_pub).unwrap();
     let m1 = hs.write_message(b"").unwrap();
@@ -89,7 +96,8 @@ async fn native_messaging_stdio_status_pair_wait_list_remove() {
 #[tokio::test]
 async fn fill_client_checks_ttl_and_request_id_echo() {
     let dir = TempDir::new().unwrap();
-    let svc = PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let svc =
+        PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
 
     // Register a mock phone key directly in PcKeyStore
     let phone_kp = StaticKeypair::generate().unwrap();
@@ -157,7 +165,10 @@ async fn fill_client_checks_ttl_and_request_id_echo() {
 
 #[test]
 fn print_manifest_contains_expected_fields() {
-    let manifest = build_native_manifest(r"C:\path\localpass-pc-helper.exe", &["abcdefghijklmnopabcdefghijklmnop".into()]);
+    let manifest = build_native_manifest(
+        r"C:\path\localpass-pc-helper.exe",
+        &["abcdefghijklmnopabcdefghijklmnop".into()],
+    );
     assert_eq!(manifest["name"], "com.localpass.helper");
     assert_eq!(manifest["type"], "stdio");
     assert_eq!(

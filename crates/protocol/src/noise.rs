@@ -329,7 +329,10 @@ mod tests {
 
         let accepted =
             NoiseHandshake::accept_session_from_known(&phone_kp, &[*pc_kp.public_bytes()], &msg1);
-        assert!(matches!(accepted, Err(ProtocolError::UnrecognizedRemoteKey)));
+        assert!(matches!(
+            accepted,
+            Err(ProtocolError::UnrecognizedRemoteKey)
+        ));
     }
 
     #[test]
@@ -341,12 +344,9 @@ mod tests {
             NoiseHandshake::new_session_initiator(&pc_kp, phone_kp.public_bytes()).unwrap();
         let msg1 = initiator.write_message(b"").unwrap();
 
-        let (matched, mut responder, _) = NoiseHandshake::accept_session_from_known(
-            &phone_kp,
-            &[*pc_kp.public_bytes()],
-            &msg1,
-        )
-        .unwrap();
+        let (matched, mut responder, _) =
+            NoiseHandshake::accept_session_from_known(&phone_kp, &[*pc_kp.public_bytes()], &msg1)
+                .unwrap();
         assert_eq!(matched, *pc_kp.public_bytes());
 
         let msg2 = responder.write_message(b"").unwrap();

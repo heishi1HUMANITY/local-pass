@@ -15,6 +15,17 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingApprovalInput {
+    pub pc_name: String,
+    pub origin: String,
+    pub top_level_origin: String,
+    pub action: String,
+    pub username: String,
+    pub idn_warning: bool,
+    pub raw_host: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingApprovalView {
     pub id: String,
@@ -50,26 +61,20 @@ impl ApprovalQueue {
 
     pub async fn enqueue(
         &self,
-        pc_name: String,
-        origin: String,
-        top_level_origin: String,
-        action: String,
-        username: String,
-        idn_warning: bool,
-        raw_host: String,
+        input: PendingApprovalInput,
     ) -> (String, oneshot::Receiver<ApprovalDecision>) {
         let id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         let entry = PendingEntry {
             view: PendingApprovalView {
                 id: id.clone(),
-                pc_name,
-                origin,
-                top_level_origin,
-                action,
-                username,
-                idn_warning,
-                raw_host,
+                pc_name: input.pc_name,
+                origin: input.origin,
+                top_level_origin: input.top_level_origin,
+                action: input.action,
+                username: input.username,
+                idn_warning: input.idn_warning,
+                raw_host: input.raw_host,
             },
             tx,
         };
@@ -151,7 +156,13 @@ async fn handle_http_conn(mut stream: TcpStream, queue: ApprovalQueue) -> Result
         ("GET", "/") => {
             let pending = queue.list().await;
             let html = render_html(&pending);
-            write_http(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes()).await?;
+            write_http(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            )
+            .await?;
         }
         ("GET", "/api/pending") => {
             let pending = queue.list().await;
@@ -160,8 +171,16 @@ async fn handle_http_conn(mut stream: TcpStream, queue: ApprovalQueue) -> Result
         }
         ("POST", "/decision") => {
             let params = parse_form(body);
-            let id = params.iter().find(|(k, _)| k == "id").map(|(_, v)| v.as_str()).unwrap_or("");
-            let action = params.iter().find(|(k, _)| k == "action").map(|(_, v)| v.as_str()).unwrap_or("");
+            let id = params
+                .iter()
+                .find(|(k, _)| k == "id")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            let action = params
+                .iter()
+                .find(|(k, _)| k == "action")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
             let decision = if action == "approve" {
                 ApprovalDecision::Approve
             } else {
@@ -182,7 +201,13 @@ async fn handle_http_conn(mut stream: TcpStream, queue: ApprovalQueue) -> Result
                 let json = serde_json::json!({ "resolved": resolved }).to_string();
                 write_http(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
             } else {
-                write_http(&mut stream, "400 Bad Request", "application/json", br#"{"error":"invalid json"}"#).await?;
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"invalid json"}"#,
+                )
+                .await?;
             }
         }
         _ => {
@@ -192,7 +217,12 @@ async fn handle_http_conn(mut stream: TcpStream, queue: ApprovalQueue) -> Result
     Ok(())
 }
 
-async fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) -> Result<()> {
+async fn write_http(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
     let header = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,
@@ -255,7 +285,9 @@ fn html_escape(s: &str) -> String {
 fn render_html(pending: &[PendingApprovalView]) -> String {
     let mut cards = String::new();
     if pending.is_empty() {
-        cards.push_str("<p class=\"empty\">No pending fill approvals. Waiting for PC requests...</p>");
+        cards.push_str(
+            "<p class=\"empty\">No pending fill approvals. Waiting for PC requests...</p>",
+        );
     } else {
         for item in pending {
             let warning_banner = if item.idn_warning {

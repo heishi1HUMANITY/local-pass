@@ -37,3 +37,14 @@ qrcode = "0.14"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+correctness = "deny"
+suspicious = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

@@ -1,0 +1,14 @@
+# LocalPass Agent Guide
+
+1. **Architecture & Specs**: Read `spec/protocol.md` and `docs/FEATURE_MAP.md` before changing protocol, crypto, extension, or Android code. Read `docs/DEVELOPMENT_FLOW.md` for the Inverted Pyramid rules.
+2. **Hard Boundaries**:
+   - PC (`crates/pc-helper`, `extension/`) MUST NEVER persist passwords, vault data, or use clipboard/storage APIs.
+   - `crates/pc-helper` MUST NOT depend on `localpass-vault`; `crates/protocol` MUST NOT depend on downstream crates.
+   - Extension `content`, `background`, and `popup` contexts MUST NOT cross-import.
+   - Android MUST keep `allowBackup="false"`, `AUTH_BIOMETRIC_STRONG`, `timeout = 0`, and `BiometricPrompt.CryptoObject`.
+3. **No Slop**:
+   - Do NOT add `setTimeout`/`setInterval` outside `extension/src/shared/timers.ts`.
+   - Do NOT use `println!`/`print!` in non-`main.rs` Rust modules (Native Messaging uses stdout).
+   - Do NOT add `std::thread::sleep`, `todo!()`, `dbg!()`, `unsafe` (except justified DPAPI FFI), or `HACK:`/`FIXME:`/`workaround` comments.
+4. **Promote Downward**: When fixing a recurring bug, enforce the fix in types, `scripts/guardrails.mjs`, property tests, or `formal/LocalPassProtocol.tla` rather than adding prose rules here.
+5. **Single Verification Gate**: Run `powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1` (Windows) and inspect `docs/verification/latest-report.md` before finishing.

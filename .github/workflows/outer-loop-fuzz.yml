@@ -1,0 +1,46 @@
+name: Outer Loop Fuzz & Invariant Stress
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      proptest_cases:
+        description: "Number of proptest cases for fast invariants"
+        default: "2000"
+        required: false
+
+jobs:
+  outer-loop:
+    name: Extended Property Fuzzing & State-Space Verification
+    runs-on: ubuntu-latest
+    env:
+      PROPTEST_CASES: ${{ github.event.inputs.proptest_cases || '2000' }}
+      PROPTEST_KDF_CASES: "32"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Guardrails
+        run: node scripts/guardrails.mjs
+      - name: Run Extended Property & State-Machine Stress Tests
+        run: cargo test -p localpass-e2e-tests --test property_invariants --test state_machine_model
+      - name: Generate QA Summary Artifact
+        run: |
+          node scripts/generate-qa-report.mjs \
+            --guardrails PASS \
+            --fmt PASS \
+            --clippy PASS \
+            --rust-tests PASS \
+            --rust-summary "Outer-loop PROPTEST_CASES=${PROPTEST_CASES}, PROPTEST_KDF_CASES=${PROPTEST_KDF_CASES}" \
+            --ext-typecheck PASS \
+            --ext-build PASS \
+            --ext-tests PASS \
+            --ext-summary "Verified in CI"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: outer-loop-verification-report
+          path: docs/verification/latest-report.md

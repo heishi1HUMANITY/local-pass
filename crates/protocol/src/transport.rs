@@ -67,7 +67,10 @@ pub fn decode_frame_header(header: [u8; 4]) -> Result<usize, ProtocolError> {
 
 /// Asynchronous length-prefixed frame transport (`[u32 BE len][payload]`).
 pub trait ReliableFrameTransport: Send {
-    fn send_frame(&mut self, payload: &[u8]) -> impl Future<Output = Result<(), ProtocolError>> + Send;
+    fn send_frame(
+        &mut self,
+        payload: &[u8],
+    ) -> impl Future<Output = Result<(), ProtocolError>> + Send;
     fn recv_frame(&mut self) -> impl Future<Output = Result<Vec<u8>, ProtocolError>> + Send;
 }
 

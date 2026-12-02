@@ -6,6 +6,7 @@ import type {
   BackgroundResponse,
   InjectCredentialsMessage,
 } from "./shared/protocol.js";
+import { clearTimer, scheduleUiTimeout, type TimerHandle } from "./shared/timers.js";
 
 const OVERLAY_HOST_ID = "localpass-overlay-host";
 
@@ -14,7 +15,7 @@ let overlayHost: HTMLDivElement | null = null;
 let shadowRoot: ShadowRoot | null = null;
 const triggers = new Map<HTMLInputElement, HTMLButtonElement>();
 let statusToast: HTMLDivElement | null = null;
-let toastTimer: number | null = null;
+let toastTimer: TimerHandle | null = null;
 let syncScheduled = false;
 
 function ensureOverlay(): ShadowRoot | null {
@@ -122,10 +123,8 @@ function showToast(text: string, kind: "info" | "success" | "error"): void {
   statusToast.dataset.kind = kind;
   statusToast.dataset.visible = "true";
 
-  if (toastTimer !== null) {
-    window.clearTimeout(toastTimer);
-  }
-  toastTimer = window.setTimeout(() => {
+  toastTimer = clearTimer(toastTimer);
+  toastTimer = scheduleUiTimeout(() => {
     if (statusToast) {
       statusToast.dataset.visible = "false";
     }

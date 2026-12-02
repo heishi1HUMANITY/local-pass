@@ -1,0 +1,56 @@
+# LocalPass Development Flow & Quality Assurance
+
+This repository follows the **Inverted Pyramid** engineering model: invest primarily in deterministic code/type/lint/verification guardrails, and keep natural-language rules minimal.
+
+---
+
+## 1. The Inverted Pyramid
+
+1. **Layer 1 — Deterministic Codebase & Types (Highest Priority)**:
+   - Strict Rust workspace (`unsafe_code = "deny"`, `clippy` correctness/suspicious/todo/dbg denied).
+   - Strict TypeScript (`strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitReturns`).
+   - Hard crate/context boundaries: `pc-helper` cannot depend on `localpass-vault`; extension `content` / `background` / `popup` cannot cross-import.
+2. **Layer 2 — Custom Guardrails & Automated Linters (`scripts/guardrails.mjs`)**:
+   - `LP-ARCH-001` / `LP-ARCH-002`: Crate & extension context boundary enforcement.
+   - `LP-SEC-001` / `LP-SEC-002`: Zero clipboard/storage/innerHTML in extension; `allowBackup="false"` & `AUTH_BIOMETRIC_STRONG` (`timeout=0`) & `BiometricPrompt.CryptoObject` on Android.
+   - `LP-SLOP-001`: Bans raw `setTimeout`/`setInterval` outside `shared/timers.ts`, `println!`/`print!` in non-CLI Rust modules, `std::thread::sleep`, `todo!()`, `dbg!()`, and excuse comments (`HACK:`, `FIXME:`, `workaround`).
+   - `LP-SPEC-001`: Verifies protocol constants remain identical across `spec/protocol.md`, Rust, and Android.
+3. **Layer 3 — Multi-Tier Verification**:
+   - **Unit & Binary E2E** (`crates/e2e-tests/tests/e2e_security.rs`, extension tests, Android JUnit tests).
+   - **Property-Based Testing** (`crates/e2e-tests/tests/property_invariants.rs` via `proptest`, `extension/tests/property.test.ts`).
+   - **Formal & Exhaustive State-Machine Verification** (`formal/LocalPassProtocol.tla` for TLC + executable BFS model in `crates/e2e-tests/tests/state_machine_model.rs`).
+4. **Layer 4 — Minimal Natural Language (`AGENTS.md`)**:
+   - Kept concise (under 75 lines), pointing only to the Feature Map, Spec, and unified verification gate.
+
+---
+
+## 2. Inner Loop (Local Development & Gardening)
+
+1. Identify target `FEAT-xx` in `docs/FEATURE_MAP.md`.
+2. Make minimal, boundary-respecting changes (never duplicate crypto/origin logic; never add workaround comments or raw timers).
+3. Run the single unified gate:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1
+   ```
+4. **Promote Downward Rule (Codebase Gardening)**:
+   Whenever a bug or agent mistake occurs, resolve it at the lowest feasible pyramid layer:
+   - Can an API or type make the mistake unrepresentable? -> **Refactor API / Type**
+   - Can a static rule catch the whole bug class? -> **Add rule to `scripts/guardrails.mjs`**
+   - Is it a protocol/security invariant? -> **Add property test or TLA+/state-machine check**
+   - Only if none of the above apply -> Add a brief note to `AGENTS.md`.
+
+---
+
+## 3. Artifact-First Code Review
+
+Reviewers inspect verification artifacts before reading line-by-line diffs:
+- [docs/verification/latest-report.md](verification/latest-report.md): Auto-generated pass/fail report across guardrails, Clippy, Rust unit/property/state-machine/E2E tests, and extension build/tests.
+- [docs/verification/state-chart.md](verification/state-chart.md): Verified protocol & approval gate state transitions.
+- GitHub Actions CI checks (`guardrails`, `rust-qa` on Ubuntu + Windows, `extension-qa`, `android-unit-tests`, `formal-tla`).
+
+---
+
+## 4. Outer Loop (Automated Fuzzing & Regression)
+
+- `.github/workflows/outer-loop-fuzz.yml` runs nightly (and on manual dispatch) with `PROPTEST_CASES=2000` and `PROPTEST_KDF_CASES=32`, validating invariants under extended randomized stress.
+- Any failure found by Outer Loop MUST be promoted into a deterministic regression test and/or guardrail rule.

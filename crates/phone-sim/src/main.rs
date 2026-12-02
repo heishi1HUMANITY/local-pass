@@ -10,7 +10,10 @@ use std::path::PathBuf;
 use zeroize::Zeroize;
 
 #[derive(Debug, Parser)]
-#[command(name = "localpass-phone-sim", about = "LocalPass Phone Simulator CLI & Approval Gate")]
+#[command(
+    name = "localpass-phone-sim",
+    about = "LocalPass Phone Simulator CLI & Approval Gate"
+)]
 struct Cli {
     /// Directory for phone identity, paired PCs, and encrypted vault.
     #[arg(long)]
@@ -166,7 +169,10 @@ fn main() -> Result<()> {
             let state = PhoneState::load_or_init(&data_dir, None)?;
             let mut vault = state.open_unlocked_vault()?;
             match action {
-                BackupCommands::Export { out, mut passphrase } => {
+                BackupCommands::Export {
+                    out,
+                    mut passphrase,
+                } => {
                     let snapshot = vault.export_snapshot()?;
                     let rk = RecoveryKey::generate();
                     let lpbk = OfflineBackup::export(&snapshot, &rk, passphrase.as_deref())?;
@@ -193,7 +199,11 @@ fn main() -> Result<()> {
                     }
                     let count = snapshot.entries.len();
                     vault.restore_snapshot(snapshot)?;
-                    println!("Restored {} vault entry(ies) from {}", count, input.display());
+                    println!(
+                        "Restored {} vault entry(ies) from {}",
+                        count,
+                        input.display()
+                    );
                 }
             }
             Ok(())
@@ -204,7 +214,11 @@ fn main() -> Result<()> {
         } => {
             let mut state = PhoneState::load_or_init(&data_dir, None)?;
             let rt = tokio::runtime::Runtime::new()?;
-            let res = rt.block_on(pair_with_pc(&mut state, &qr_json_or_file, endpoint.as_deref()))?;
+            let res = rt.block_on(pair_with_pc(
+                &mut state,
+                &qr_json_or_file,
+                endpoint.as_deref(),
+            ))?;
             println!("Paired with PC '{}' ({})", res.pc_name, res.pc_id);
             println!("Endpoint: {}", res.endpoint);
             println!("6-digit SAS: {}", res.sas);
@@ -234,7 +248,10 @@ fn main() -> Result<()> {
                     },
                 )
                 .await?;
-                println!("phone-sim serving Noise_KK on {} (phone_id={})", server.listen_addr, phone_id);
+                println!(
+                    "phone-sim serving Noise_KK on {} (phone_id={})",
+                    server.listen_addr, phone_id
+                );
                 if let Some(ui) = server.ui_addr {
                     println!("Approval Gate UI listening at http://{}/", ui);
                 } else if auto_approve {

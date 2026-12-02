@@ -80,7 +80,11 @@ pub struct PcKeyStore {
 
 impl PcKeyStore {
     /// Loads existing keystore from `data_dir` or creates a new one using `keygen`.
-    pub fn load_or_create<F>(data_dir: &Path, default_pc_name: Option<String>, keygen: F) -> Result<Self>
+    pub fn load_or_create<F>(
+        data_dir: &Path,
+        default_pc_name: Option<String>,
+        keygen: F,
+    ) -> Result<Self>
     where
         F: FnOnce() -> Result<(Zeroizing<[u8; 32]>, [u8; 32])>,
     {
@@ -191,7 +195,11 @@ impl PcKeyStore {
     }
 
     pub fn upsert_device(&mut self, phone: PairedPhone) -> Result<()> {
-        if let Some(existing) = self.devices.iter_mut().find(|d| d.phone_id == phone.phone_id) {
+        if let Some(existing) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.phone_id == phone.phone_id)
+        {
             *existing = phone;
         } else {
             self.devices.push(phone);
@@ -246,11 +254,17 @@ pub fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local_app_data).join("LocalPass").join("pc-helper");
+            return PathBuf::from(local_app_data)
+                .join("LocalPass")
+                .join("pc-helper");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local").join("share").join("localpass").join("pc-helper");
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("localpass")
+            .join("pc-helper");
     }
     PathBuf::from(".localpass-pc-helper")
 }
@@ -272,10 +286,14 @@ fn now_unix_secs() -> u64 {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| anyhow!("invalid keystore path"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("invalid keystore path"))?;
     let tmp_path = parent.join(format!(
         ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("keystore"),
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("keystore"),
         Uuid::new_v4()
     ));
     fs::write(&tmp_path, bytes)?;
@@ -289,6 +307,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
@@ -338,6 +357,7 @@ fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
@@ -423,7 +443,8 @@ mod tests {
     #[test]
     fn dpapi_keystore_roundtrip_and_no_passwords() {
         let dir = TempDir::new().unwrap();
-        let mut ks = PcKeyStore::load_or_create(dir.path(), Some("Test-PC".into()), dummy_keygen).unwrap();
+        let mut ks =
+            PcKeyStore::load_or_create(dir.path(), Some("Test-PC".into()), dummy_keygen).unwrap();
         let orig_pub = *ks.pc_pub();
         let orig_id = ks.pc_id().to_string();
 
@@ -457,8 +478,13 @@ mod tests {
     fn remove_device_updates_disk() {
         let dir = TempDir::new().unwrap();
         let mut ks = PcKeyStore::load_or_create(dir.path(), None, dummy_keygen).unwrap();
-        ks.upsert_device(PairedPhone::new("p1".into(), "Phone1".into(), &[1u8; 32], None))
-            .unwrap();
+        ks.upsert_device(PairedPhone::new(
+            "p1".into(),
+            "Phone1".into(),
+            &[1u8; 32],
+            None,
+        ))
+        .unwrap();
         assert!(ks.remove_device("p1").unwrap());
         assert!(!ks.remove_device("p1").unwrap());
 

@@ -223,15 +223,27 @@ cd android
 
 ---
 
+## Development Flow & Quality Assurance
+
+LocalPass uses an **Inverted Pyramid** quality architecture prioritizing deterministic constraints, automated guardrails, property-based testing, and formal state-machine verification:
+
+- **Agent & Developer Contract**: [AGENTS.md](AGENTS.md) and [docs/DEVELOPMENT_FLOW.md](docs/DEVELOPMENT_FLOW.md)
+- **Feature Map**: [docs/FEATURE_MAP.md](docs/FEATURE_MAP.md) (`FEAT-01` .. `FEAT-06`)
+- **Custom Guardrails**: [scripts/guardrails.mjs](scripts/guardrails.mjs) (`LP-ARCH-001/002`, `LP-SEC-001/002`, `LP-SLOP-001`, `LP-SPEC-001`)
+- **Formal & Model Verification**: [formal/LocalPassProtocol.tla](formal/LocalPassProtocol.tla), [crates/e2e-tests/tests/state_machine_model.rs](crates/e2e-tests/tests/state_machine_model.rs), and [docs/verification/state-chart.md](docs/verification/state-chart.md)
+- **Latest Verification Report**: [docs/verification/latest-report.md](docs/verification/latest-report.md)
+
+---
+
 ## Verification & Test Commands
 
-Run the full automated verification script (Rust workspace + extension build & unit tests):
+Run the full Inverted-Pyramid quality gate (guardrails + `cargo fmt` + `cargo clippy -D warnings` + all Rust unit/property/state-machine/E2E tests + extension typecheck/build/tests + QA report generation):
 
 ```powershell
-.\scripts\verify-e2e.ps1
+.\scripts\verify-all.ps1
 ```
 
-Or run each suite individually:
+Or run the E2E test suite alone (`.\scripts\verify-e2e.ps1`) or each suite individually:
 
 ```powershell
 # All Rust unit, integration, test-vector, and E2E security tests

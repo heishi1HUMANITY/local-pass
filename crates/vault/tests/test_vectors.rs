@@ -174,26 +174,36 @@ fn build_vectors() -> TestVectors {
 
     // 3. AES-GCM entry payload + AAD
     let canonical_origin = "https://accounts.example.com";
-    let entry_nonce = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44];
+    let entry_nonce = [
+        0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44,
+    ];
     let entry_plaintext = b"correct-horse-battery-staple";
     let aad = entry_aad(entry_id, canonical_origin);
-    let entry_ct =
-        encrypt_entry_payload(&dek, entry_id, canonical_origin, &entry_nonce, entry_plaintext)
-            .unwrap();
+    let entry_ct = encrypt_entry_payload(
+        &dek,
+        entry_id,
+        canonical_origin,
+        &entry_nonce,
+        entry_plaintext,
+    )
+    .unwrap();
 
     // 4. CBOR messages
-    let token = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10];
-    let pair_req = PairingRequest::new(
-        token,
-        "11111111-2222-4333-8444-555555555555",
-        "Pixel-9-Pro",
-    );
+    let token = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10,
+    ];
+    let pair_req =
+        PairingRequest::new(token, "11111111-2222-4333-8444-555555555555", "Pixel-9-Pro");
     let pair_req_cbor = pair_req.to_cbor().unwrap();
 
     let pair_res = PairingResponse::accept();
     let pair_res_cbor = pair_res.to_cbor().unwrap();
 
-    let req_id = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+    let req_id = [
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99,
+    ];
     let fill_req = FillRequest::new(
         req_id,
         1_796_194_800_123,
@@ -489,7 +499,9 @@ fn build_vectors() -> TestVectors {
 
 fn verify_vectors(v: &TestVectors) {
     // Verify SAS
-    let h = HEXLOWER.decode(v.sas.handshake_hash_hex.as_bytes()).unwrap();
+    let h = HEXLOWER
+        .decode(v.sas.handshake_hash_hex.as_bytes())
+        .unwrap();
     assert_eq!(derive_sas(&h), v.sas.expected_sas);
     assert_eq!(v.sas.expected_sas.len(), 6);
 
@@ -500,7 +512,10 @@ fn verify_vectors(v: &TestVectors) {
         .try_into()
         .unwrap();
     let ek = derive_entry_key(&dek, &v.hkdf_entry_key.entry_id);
-    assert_eq!(HEXLOWER.encode(&*ek), v.hkdf_entry_key.expected_entry_key_hex);
+    assert_eq!(
+        HEXLOWER.encode(&*ek),
+        v.hkdf_entry_key.expected_entry_key_hex
+    );
 
     // Verify AES-GCM decrypt
     let nonce: [u8; 12] = HEXLOWER
@@ -522,14 +537,22 @@ fn verify_vectors(v: &TestVectors) {
     assert_eq!(pt.as_slice(), v.aes_gcm_entry.plaintext_utf8.as_bytes());
 
     // Verify CBOR decode roundtrips
-    let pair_req =
-        PairingRequest::from_cbor(&HEXLOWER.decode(v.cbor_messages.pairing_request.cbor_hex.as_bytes()).unwrap())
-            .unwrap();
+    let pair_req = PairingRequest::from_cbor(
+        &HEXLOWER
+            .decode(v.cbor_messages.pairing_request.cbor_hex.as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(pair_req.phone_id, v.cbor_messages.pairing_request.phone_id);
 
     let pair_res = PairingResponse::from_cbor(
         &HEXLOWER
-            .decode(v.cbor_messages.pairing_response_accepted.cbor_hex.as_bytes())
+            .decode(
+                v.cbor_messages
+                    .pairing_response_accepted
+                    .cbor_hex
+                    .as_bytes(),
+            )
             .unwrap(),
     )
     .unwrap();
@@ -571,11 +594,13 @@ fn verify_vectors(v: &TestVectors) {
     assert!(RecoveryKey::from_formatted_str(&v.recovery_key.invalid_checksum_example).is_err());
 
     // Verify LPBK backups
-    for case in [&v.lpbk_backup.without_passphrase, &v.lpbk_backup.with_passphrase] {
+    for case in [
+        &v.lpbk_backup.without_passphrase,
+        &v.lpbk_backup.with_passphrase,
+    ] {
         let rk_case = RecoveryKey::from_formatted_str(&case.recovery_key_encoded).unwrap();
         let blob = HEXLOWER.decode(case.lpbk_hex.as_bytes()).unwrap();
-        let restored =
-            OfflineBackup::restore(&blob, &rk_case, case.passphrase.as_deref()).unwrap();
+        let restored = OfflineBackup::restore(&blob, &rk_case, case.passphrase.as_deref()).unwrap();
         assert_eq!(restored, case.snapshot);
     }
 
@@ -585,7 +610,12 @@ fn verify_vectors(v: &TestVectors) {
         let res = validator.validate_frame_origins(&c.origin, &c.top_level_origin);
         if c.expected_valid {
             let canon = res.expect(&c.name);
-            assert_eq!(Some(canon.canonical.clone()), c.expected_canonical, "{}", c.name);
+            assert_eq!(
+                Some(canon.canonical.clone()),
+                c.expected_canonical,
+                "{}",
+                c.name
+            );
             assert_eq!(canon.idn_warning, c.expected_idn_warning, "{}", c.name);
             if let Some(entry_orig) = &c.entry_origin {
                 let matched = validator

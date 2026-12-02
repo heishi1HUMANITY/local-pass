@@ -250,14 +250,12 @@ mod tests {
         )
         .unwrap();
 
-        let pt = decrypt_entry_payload(&dek, "entry-1", "https://example.com", &nonce, &ct)
-            .unwrap();
+        let pt =
+            decrypt_entry_payload(&dek, "entry-1", "https://example.com", &nonce, &ct).unwrap();
         assert_eq!(pt.as_slice(), b"super-secret");
 
         // Swapped origin or entry_id must fail AEAD verification
-        assert!(
-            decrypt_entry_payload(&dek, "entry-1", "https://evil.com", &nonce, &ct).is_err()
-        );
+        assert!(decrypt_entry_payload(&dek, "entry-1", "https://evil.com", &nonce, &ct).is_err());
         assert!(
             decrypt_entry_payload(&dek, "entry-2", "https://example.com", &nonce, &ct).is_err()
         );

@@ -82,7 +82,9 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
     assert!(start.ok);
     let qr_payload = start.data["qr_payload"].as_str().unwrap();
 
-    let pair_res = pair_with_pc(&mut phone_state, qr_payload, None).await.unwrap();
+    let pair_res = pair_with_pc(&mut phone_state, qr_payload, None)
+        .await
+        .unwrap();
     let wait_res = pc_svc
         .handle_request(NativeRequest::WaitPair {
             timeout_ms: Some(3000),
@@ -185,12 +187,7 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
     server.abort();
 }
 
-async fn http_request(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    body: &str,
-) -> String {
+async fn http_request(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

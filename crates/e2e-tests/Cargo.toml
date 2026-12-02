@@ -16,4 +16,8 @@ localpass-pc-helper = { path = "../pc-helper" }
 localpass-phone-sim = { path = "../phone-sim" }
 ciborium.workspace = true
 rand.workspace = true
+proptest.workspace = true
 tempfile = "3"
+
+[lints]
+workspace = true

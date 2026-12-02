@@ -42,30 +42,32 @@ pub fn parse_fill_action(action: &str) -> Result<FillAction> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct FillParams<'a> {
+    pub origin: &'a str,
+    pub top_level_origin: &'a str,
+    pub action: &'a str,
+    pub phone_id: Option<&'a str>,
+    pub explicit_endpoint: Option<&'a str>,
+    pub timeout_ms: Option<u32>,
+    pub allow_dev_localhost: bool,
+}
+
 /// Resolves endpoint and executes a `Noise_KK` authenticated fill request.
-pub async fn execute_fill(
-    store: &mut PcKeyStore,
-    origin: &str,
-    top_level_origin: &str,
-    action_str: &str,
-    phone_id: Option<&str>,
-    explicit_endpoint: Option<&str>,
-    timeout_ms: Option<u32>,
-    allow_dev_localhost: bool,
-) -> Result<FillOutcome> {
-    let action = parse_fill_action(action_str)?;
-    let validator = OriginValidator::new(allow_dev_localhost);
+pub async fn execute_fill(store: &mut PcKeyStore, params: FillParams<'_>) -> Result<FillOutcome> {
+    let action = parse_fill_action(params.action)?;
+    let validator = OriginValidator::new(params.allow_dev_localhost);
     let canon = validator
-        .validate_frame_origins(origin, top_level_origin)
+        .validate_frame_origins(params.origin, params.top_level_origin)
         .map_err(|e| anyhow!("origin validation failed: {}", e))?;
 
-    let device = store.resolve_device(phone_id)?.clone();
+    let device = store.resolve_device(params.phone_id)?.clone();
     let phone_pub = device.phone_pub_bytes()?;
     let pc_kp = StaticKeypair::from_bytes(*store.pc_priv(), *store.pc_pub());
 
     let endpoint = resolve_phone_endpoint(
         &device.phone_id,
-        explicit_endpoint,
+        params.explicit_endpoint,
         device.last_endpoint.as_deref(),
     )
     .await?;
@@ -76,7 +78,7 @@ pub async fn execute_fill(
     let req = FillRequest::new(
         request_id,
         ReplayGuard::now_ms(),
-        timeout_ms.unwrap_or(DEFAULT_FILL_TIMEOUT_MS),
+        params.timeout_ms.unwrap_or(DEFAULT_FILL_TIMEOUT_MS),
         canon.canonical.clone(),
         canon.canonical.clone(),
         action,
