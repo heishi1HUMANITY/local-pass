@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Client {
     PairedPc,
+    NewPc,
     UnpairedAttacker,
 }
 
@@ -35,12 +36,22 @@ enum PcSessionState {
     Zeroized,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Pairing {
+    client: Client,
+    pc_confirmed: bool,
+    phone_confirmed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ModelState {
     pc_state: PcSessionState,
     phone_vault_locked: bool,
     seen_req_ids: BTreeSet<u8>,
     pending_at_phone: Option<RequestMsg>,
+    pending_approval_id: Option<u8>,
+    pairing: Option<Pairing>,
+    newly_paired: Option<(Client, bool, bool)>,
     last_observed_msg: Option<RequestMsg>,
     delivered_once: bool,
     last_delivery_biometric_approved: bool,
@@ -56,6 +67,9 @@ impl ModelState {
             phone_vault_locked: true,
             seen_req_ids: BTreeSet::new(),
             pending_at_phone: None,
+            pending_approval_id: None,
+            pairing: None,
+            newly_paired: None,
             last_observed_msg: None,
             delivered_once: false,
             last_delivery_biometric_approved: false,
@@ -65,7 +79,29 @@ impl ModelState {
         }
     }
 
+    fn can_request(&self, client: Client) -> bool {
+        client == Client::PairedPc
+            || self
+                .newly_paired
+                .is_some_and(|(paired, _, _)| client == paired)
+    }
+
     fn assert_invariants(&self) {
+        if let Some((client, pc, phone)) = self.newly_paired {
+            assert_eq!(
+                client,
+                Client::NewPc,
+                "Only the client with matching displayed SAS can pair"
+            );
+            assert!(
+                pc && phone,
+                "Both sides must confirm SAS before trust is saved"
+            );
+        }
+        assert_eq!(
+            self.pending_approval_id,
+            self.pending_at_phone.map(|pending| pending.req_id)
+        );
         assert_eq!(
             self.pc_disk_secret_count, 0,
             "PC disk must never persist secrets"
@@ -76,9 +112,8 @@ impl ModelState {
         );
 
         if let Some(req) = self.pending_at_phone {
-            assert_eq!(
-                req.client,
-                Client::PairedPc,
+            assert!(
+                self.can_request(req.client),
                 "Unpaired client bypassed Noise_KK"
             );
             assert_eq!(
@@ -128,7 +163,9 @@ fn exhaustive_state_machine_safety_and_liveness() {
     let mut reached_zeroized = false;
     let mut rejected_replay_or_phish = false;
 
-    let all_clients = [Client::PairedPc, Client::UnpairedAttacker];
+    let mut reached_confirmed_pair = false;
+    let mut rejected_concurrent_fill = false;
+    let all_clients = [Client::PairedPc, Client::NewPc, Client::UnpairedAttacker];
     let all_origins = [Origin::BankHttps, Origin::PhishHttps, Origin::HttpInsecure];
     let req_ids = [1u8, 2u8];
 
@@ -149,8 +186,55 @@ fn exhaustive_state_machine_safety_and_liveness() {
             }
         };
 
+        if state.newly_paired.is_some() {
+            reached_confirmed_pair = true;
+        }
+        if let Some(pairing) = state.pairing {
+            let mut rejected = state.clone();
+            rejected.pairing = None;
+            push(rejected);
+            if !pairing.phone_confirmed {
+                let mut next = state.clone();
+                next.pairing = Some(Pairing {
+                    phone_confirmed: true,
+                    ..pairing
+                });
+                push(next);
+            }
+            if !pairing.pc_confirmed && pairing.client == Client::NewPc {
+                let mut next = state.clone();
+                next.pairing = Some(Pairing {
+                    pc_confirmed: true,
+                    ..pairing
+                });
+                push(next);
+            }
+            if pairing.pc_confirmed && pairing.phone_confirmed {
+                let mut next = state.clone();
+                next.pairing = None;
+                next.newly_paired = Some((
+                    pairing.client,
+                    pairing.pc_confirmed,
+                    pairing.phone_confirmed,
+                ));
+                push(next);
+            }
+        } else {
+            for client in [Client::NewPc, Client::UnpairedAttacker] {
+                if !state.can_request(client) {
+                    let mut next = state.clone();
+                    next.pairing = Some(Pairing {
+                        client,
+                        pc_confirmed: false,
+                        phone_confirmed: false,
+                    });
+                    push(next);
+                }
+            }
+        }
+
         // Transition 1: PC / Adversary sends a FillRequest
-        if state.pc_state == PcSessionState::Idle && state.pending_at_phone.is_none() {
+        if state.pc_state == PcSessionState::Idle || state.pending_at_phone.is_some() {
             for &client in &all_clients {
                 for &req_id in &req_ids {
                     for &origin in &all_origins {
@@ -164,14 +248,18 @@ fn exhaustive_state_machine_safety_and_liveness() {
                             let mut next = state.clone();
                             next.last_observed_msg = Some(msg);
 
-                            let accepted_by_gate = client == Client::PairedPc
+                            let accepted_by_gate = state.can_request(client)
                                 && is_valid_client_origin(origin)
                                 && origin == top_origin
                                 && !state.seen_req_ids.contains(&req_id);
 
-                            if accepted_by_gate {
+                            if state.pending_at_phone.is_some() {
+                                rejected_concurrent_fill = true;
+                                assert_eq!(next.pending_at_phone, state.pending_at_phone);
+                            } else if accepted_by_gate {
                                 next.seen_req_ids.insert(req_id);
                                 next.pending_at_phone = Some(msg);
+                                next.pending_approval_id = Some(msg.req_id);
                                 next.pc_state = PcSessionState::AwaitingPhone;
                             } else {
                                 rejected_replay_or_phish = true;
@@ -186,7 +274,7 @@ fn exhaustive_state_machine_safety_and_liveness() {
         // Transition 2: Dolev-Yao network replays the last observed message
         if state.pending_at_phone.is_none() {
             if let Some(msg) = state.last_observed_msg {
-                let accepted = msg.client == Client::PairedPc
+                let accepted = state.can_request(msg.client)
                     && is_valid_client_origin(msg.origin)
                     && msg.origin == msg.top_origin
                     && !state.seen_req_ids.contains(&msg.req_id);
@@ -196,6 +284,7 @@ fn exhaustive_state_machine_safety_and_liveness() {
                     let mut next = state.clone();
                     next.seen_req_ids.insert(msg.req_id);
                     next.pending_at_phone = Some(msg);
+                    next.pending_approval_id = Some(msg.req_id);
                     push(next);
                 }
             }
@@ -205,6 +294,7 @@ fn exhaustive_state_machine_safety_and_liveness() {
         if state.pending_at_phone.is_some() {
             let mut next = state.clone();
             next.pending_at_phone = None;
+            next.pending_approval_id = None;
             if next.pc_state == PcSessionState::AwaitingPhone {
                 next.pc_state = PcSessionState::Idle;
             }
@@ -215,6 +305,7 @@ fn exhaustive_state_machine_safety_and_liveness() {
         if let Some(req) = state.pending_at_phone {
             let mut next = state.clone();
             next.pending_at_phone = None;
+            next.pending_approval_id = None;
             if in_phone_vault(req.origin) {
                 next.delivered_once = true;
                 next.last_delivery_biometric_approved = true;
@@ -249,6 +340,8 @@ fn exhaustive_state_machine_safety_and_liveness() {
 
     assert!(visited.len() > 20, "explored {} states", visited.len());
     assert!(reached_delivered, "must reach FillingDom state");
+    assert!(reached_confirmed_pair);
+    assert!(rejected_concurrent_fill);
     assert!(reached_zeroized, "must reach Zeroized state");
     assert!(
         rejected_replay_or_phish,
