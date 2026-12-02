@@ -116,6 +116,7 @@ export interface BackgroundResponse<T = unknown> {
 /** Message delivered strictly to the validated target tabId/frameId for DOM injection. */
 export interface InjectCredentialsMessage {
   type: "LOCALPASS_INJECT_CREDENTIALS";
+  action: FillAction;
   username: string;
   secret: string;
   maxUseTtlMs: number;

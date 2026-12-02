@@ -103,6 +103,7 @@ test("injectCredentialsIntoDom uses native setter, dispatches input+change, and 
   const doc = createMockDoc([userInput, passInput]);
   const msg: InjectCredentialsMessage = {
     type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
     username: "alice@example.com",
     secret: "hunter2-secret",
     maxUseTtlMs: 5000,
@@ -161,6 +162,7 @@ test("injectCredentialsIntoDom rejects expired TTL and origin mismatch and clear
 
   const expiredMsg: InjectCredentialsMessage = {
     type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
     username: "alice",
     secret: "secret-1",
     maxUseTtlMs: 5000,
@@ -180,6 +182,7 @@ test("injectCredentialsIntoDom rejects expired TTL and origin mismatch and clear
 
   const mismatchMsg: InjectCredentialsMessage = {
     type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
     username: "alice",
     secret: "secret-2",
     maxUseTtlMs: 3000,
@@ -230,4 +233,23 @@ test("for a formless password, username lookup stays within the local container"
   };
   password.parentElement = section as unknown as HTMLElement;
   assert.equal(findAssociatedUsernameInput(password as unknown as HTMLInputElement), null);
+});
+
+test("TOTP fills a single visible one-time-code input on a passwordless page", () => {
+  const hidden = createMockInput({ type: "text", autocomplete: "one-time-code", opacity: "0" });
+  const otp = createMockInput({ type: "number", autocomplete: "one-time-code" });
+  const username = createMockInput({ type: "text", autocomplete: "username" });
+  const doc = createMockDoc([hidden, username, otp]);
+  const message: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS", action: "totp", username: "unused", secret: "012345",
+    expectedOrigin: "https://example.com", maxUseTtlMs: 1000, issuedAtMs: 1000,
+  };
+  const result = injectCredentialsIntoDom({
+    doc, currentOrigin: message.expectedOrigin, message, now: () => 1000,
+    ctx: { EventCtor: MockEvent as unknown as typeof Event },
+  });
+  assert.deepEqual(result, { ok: true, filledFields: 1 });
+  assert.equal(otp.value, "012345");
+  assert.equal(hidden.value, "");
+  assert.equal(username.value, "");
 });

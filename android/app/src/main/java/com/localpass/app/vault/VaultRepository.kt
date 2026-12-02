@@ -152,7 +152,7 @@ class VaultRepository(private val vaultDir: File) {
 
         val existingIdx = unlockedIndex.indexOfFirst { it.entryId == entryId }
         val createdAt = if (existingIdx >= 0) unlockedIndex[existingIdx].createdAt else nowEpochSec
-        val normalizedTotp = totpSecret?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedTotp = totpSecret?.also { decodeBase32(it).zeroize() }
 
         val meta = VaultEntryMetadata(
             entryId = entryId,
@@ -298,6 +298,7 @@ class VaultRepository(private val vaultDir: File) {
     fun importSnapshot(snapshot: BackupVaultSnapshot, allowDevLocalhost: Boolean = false): Int {
         val dek = unlockedDek ?: error("Vault must be unlocked to import backup")
         var imported = 0
+        snapshot.entries.forEach { entry -> entry.totpSecret?.let { decodeBase32(it).zeroize() } }
         for (entry in snapshot.entries) {
             val canonical = when (
                 val res = OriginMatcher.canonicalize(entry.origin, allowDevLocalhost)
@@ -438,8 +439,7 @@ class VaultRepository(private val vaultDir: File) {
             nowEpochSec: Long = System.currentTimeMillis() / 1000L,
             periodSec: Long = 30L
         ): String {
-            val clean = base32Secret.uppercase(Locale.US).filter { it in 'A'..'Z' || it in '2'..'7' }
-            val keyBytes = decodeBase32(clean)
+            val keyBytes = decodeBase32(base32Secret)
             try {
                 val counter = nowEpochSec / periodSec
                 val counterBytes = ByteBuffer.allocate(8).putLong(counter).array()
@@ -451,6 +451,7 @@ class VaultRepository(private val vaultDir: File) {
                     ((hash[offset + 1].toInt() and 0xFF) shl 16) or
                     ((hash[offset + 2].toInt() and 0xFF) shl 8) or
                     (hash[offset + 3].toInt() and 0xFF)
+                hash.zeroize()
                 val otp = binary % 1_000_000
                 return String.format(Locale.US, "%06d", otp)
             } finally {
@@ -458,23 +459,31 @@ class VaultRepository(private val vaultDir: File) {
             }
         }
 
-        private fun decodeBase32(s: String): ByteArray {
+        private fun decodeBase32(secret: String): ByteArray {
+            val normalized = secret.filterNot { it == '-' || it in " \t\n\u000b\u000c\r" }
+                .map { if (it in 'a'..'z') it.uppercaseChar() else it }.joinToString("")
+            val data = normalized.trimEnd('=')
+            val padding = normalized.length - data.length
             val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-            val out = ByteArray((s.length * 5) / 8)
+            val error = "TOTP secret must be valid Base32 and decode to at least 10 bytes"
+            require(data.length >= 16 && data.length % 8 in setOf(0, 2, 4, 5, 7) &&
+                (padding == 0 || (padding == (8 - data.length % 8) && padding < 8)) &&
+                data.all { it in alphabet }) { error }
+            val out = ByteArray(data.length / 8 * 5 + (data.length % 8) * 5 / 8)
             var buffer = 0
             var bitsLeft = 0
-            var idx = 0
-            for (ch in s) {
-                val v = alphabet.indexOf(ch)
-                if (v < 0) continue
-                buffer = (buffer shl 5) or v
+            var index = 0
+            for (character in data) {
+                buffer = (buffer shl 5) or alphabet.indexOf(character)
                 bitsLeft += 5
                 if (bitsLeft >= 8) {
-                    if (idx < out.size) {
-                        out[idx++] = ((buffer ushr (bitsLeft - 8)) and 0xFF).toByte()
-                    }
                     bitsLeft -= 8
+                    out[index++] = (buffer ushr bitsLeft).toByte()
                 }
+            }
+            if ((buffer and ((1 shl bitsLeft) - 1)) != 0) {
+                out.zeroize()
+                throw IllegalArgumentException(error)
             }
             return out
         }

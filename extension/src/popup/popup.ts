@@ -4,6 +4,7 @@ import type {
   BackgroundResponse,
   DeviceInfo,
   ExtensionPreferences,
+  FillAction,
   ListDevicesData,
   RemoveDeviceData,
   StartPairData,
@@ -54,6 +55,7 @@ const pcMeta = document.getElementById("pc-meta") as HTMLParagraphElement;
 const tabOriginEl = document.getElementById("tab-origin") as HTMLDivElement;
 const idnBadge = document.getElementById("idn-badge") as HTMLSpanElement;
 const fillBtn = document.getElementById("fill-btn") as HTMLButtonElement;
+const totpBtn = document.getElementById("totp-btn") as HTMLButtonElement;
 const fillStatusEl = document.getElementById("fill-status") as HTMLParagraphElement;
 const devLocalhostToggle = document.getElementById(
   "dev-localhost-toggle"
@@ -167,6 +169,7 @@ async function refreshActiveTab(): Promise<void> {
     tabOriginEl.classList.add("invalid");
     idnBadge.classList.add("hidden");
     fillBtn.disabled = true;
+    totpBtn.disabled = true;
     return;
   }
 
@@ -176,6 +179,7 @@ async function refreshActiveTab(): Promise<void> {
     tabOriginEl.classList.add("invalid");
     idnBadge.classList.add("hidden");
     fillBtn.disabled = true;
+    totpBtn.disabled = true;
     return;
   }
 
@@ -183,6 +187,7 @@ async function refreshActiveTab(): Promise<void> {
   tabOriginEl.classList.remove("invalid");
   idnBadge.classList.toggle("hidden", !info.idnWarning);
   fillBtn.disabled = !hostConnected;
+  totpBtn.disabled = !hostConnected;
 }
 
 async function refreshHostStatus(): Promise<void> {
@@ -194,6 +199,7 @@ async function refreshHostStatus(): Promise<void> {
     pcMeta.textContent = res.error ?? "Native host com.localpass.helper unreachable";
     pairBtn.disabled = true;
     fillBtn.disabled = true;
+    totpBtn.disabled = true;
     renderDevices([]);
     return;
   }
@@ -276,13 +282,14 @@ async function startPairingFlow(): Promise<void> {
   }, 1500);
 }
 
-fillBtn.addEventListener("click", async () => {
+async function requestFill(action: FillAction): Promise<void> {
   fillBtn.disabled = true;
+  totpBtn.disabled = true;
   setFeedback("Requesting approval on phone...", "ok");
 
   const res = await sendBg<{ filledFields: number; origin: string }>({
     type: "LOCALPASS_FILL_ACTIVE_TAB",
-    action: "login",
+    action,
   });
 
   if (!res.ok) {
@@ -294,7 +301,10 @@ fillBtn.addEventListener("click", async () => {
     );
   }
   await refreshActiveTab();
-});
+}
+
+fillBtn.addEventListener("click", () => void requestFill("login"));
+totpBtn.addEventListener("click", () => void requestFill("totp"));
 
 devLocalhostToggle.addEventListener("change", async () => {
   await sendBg<ExtensionPreferences>({

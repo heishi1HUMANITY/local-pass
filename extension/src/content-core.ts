@@ -123,6 +123,23 @@ function findUsernameInScope(
   return null;
 }
 
+function findOtpInput(doc: Document): HTMLInputElement | null {
+  const inputs = Array.from(doc.querySelectorAll("input")).filter((input) =>
+    isFillableInput(input) && ["text", "tel", "number", "password"].includes(input.type)
+  );
+  const autocomplete = inputs.filter((input) =>
+    input.getAttribute("autocomplete")?.toLowerCase().split(/\s+/).includes("one-time-code")
+  );
+  if (autocomplete.length === 1) return autocomplete[0] ?? null;
+  const focused = inputs.find((input) => input === doc.activeElement);
+  if (focused && focused.type !== "password") return focused;
+  if (autocomplete.length > 1) return null;
+  const candidates = inputs.filter((input) =>
+    ["name", "id", "placeholder"].some((attr) => /otp|code|2fa|token/i.test(input.getAttribute(attr) ?? ""))
+  );
+  return candidates.length === 1 ? candidates[0] ?? null : null;
+}
+
 /**
  * Sets an input value using HTMLInputElement.prototype.value native setter and
  * fires `input` + `change` events so React, Vue, and vanilla listeners sync properly.
@@ -199,6 +216,15 @@ export function injectCredentialsIntoDom(
         filledFields: 0,
         error: "Credential TTL expired before DOM injection.",
       };
+    }
+
+    if (message.action === "totp") {
+      const input = findOtpInput(params.doc);
+      if (!input || !/^\d{6}$/.test(message.secret)) {
+        return { ok: false, filledFields: 0, error: "No unambiguous OTP input or valid code." };
+      }
+      setNativeInputValue(input, message.secret, params.ctx);
+      return { ok: true, filledFields: 1 };
     }
 
     const passwordInputs = findPasswordInputs(params.doc);
