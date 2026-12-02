@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
@@ -33,6 +35,7 @@ import com.localpass.app.crypto.NoiseRole
 import com.localpass.app.crypto.NoiseSession
 import com.localpass.app.crypto.VaultCrypto
 import com.localpass.app.crypto.zeroize
+import com.localpass.app.protocol.CanonicalOrigin
 import com.localpass.app.protocol.CborCodec
 import com.localpass.app.protocol.CredentialPayload
 import com.localpass.app.protocol.FillAction
@@ -60,10 +63,20 @@ import com.localpass.app.vault.VaultEntryMetadata
 import com.localpass.app.vault.VaultRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
 import java.io.File
 import javax.crypto.Cipher
+
+private data class PendingApprovalSession(
+    val request: FillRequest,
+    val canonicalOrigin: CanonicalOrigin,
+    val ui: PendingApprovalUiModel,
+    val deferred: CompletableDeferred<FillResponse> = CompletableDeferred()
+)
 
 class MainActivity : FragmentActivity() {
     private lateinit var keystoreManager: KeystoreManager
@@ -85,9 +98,9 @@ class MainActivity : FragmentActivity() {
     private var statusMessage by mutableStateOf<String?>(null)
     private var pairingStatus by mutableStateOf<String?>(null)
 
-    private var pendingApproval by mutableStateOf<PendingApprovalUiModel?>(null)
-    private var pendingApprovalDeferred: CompletableDeferred<FillResponse>? = null
-    private var pendingFillRequest: FillRequest? = null
+    private val approvalMutex = Mutex()
+    private var pendingApproval by mutableStateOf<PendingApprovalSession?>(null)
+    private var biometricsInProgress: PendingApprovalSession? = null
 
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -99,6 +112,9 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) window.setHideOverlayWindows(true)
+        window.decorView.filterTouchesWhenObscured = true
 
         keystoreManager = KeystoreManager(applicationContext)
         vaultRepository = VaultRepository(File(filesDir, "vault"))
@@ -115,9 +131,11 @@ class MainActivity : FragmentActivity() {
                 val approval = pendingApproval
                 if (approval != null) {
                     ApprovalGateScreen(
-                        request = approval,
+                        request = approval.ui,
                         onApproveWithBiometric = { handleApproveFill(approval) },
-                        onDeny = { handleDenyFill() }
+                        onDeny = { approval.deferred.complete(FillResponse(
+                            requestId = approval.request.requestId, status = FillStatus.DENIED, error = "Denied by user"
+                        )) }
                     )
                 } else {
                     Scaffold(
@@ -350,44 +368,40 @@ class MainActivity : FragmentActivity() {
             }
         }
 
-        // 3. Prompt user on the Approval Gate UI with BiometricPrompt CryptoObject
-        val deferred = CompletableDeferred<FillResponse>()
-        lifecycleScope.launch(Dispatchers.Main) {
-            pendingApprovalDeferred?.cancel()
-            pendingApprovalDeferred = deferred
-            pendingFillRequest = req
-            pendingApproval = PendingApprovalUiModel(
-                requestIdHex = req.requestId.joinToString("") { "%02x".format(it) },
-                pcName = pc.pcName,
-                rawOrigin = req.origin,
-                rawTopLevelOrigin = req.topLevelOrigin,
-                canonicalOrigin = canonicalOrigin,
-                isCrossOrigin = false,
-                action = req.action
-            )
+        if (!approvalMutex.tryLock()) {
+            return FillResponse(req.requestId, FillStatus.DENIED,
+                error = "Another approval request is already pending")
         }
-
-        val timeoutMs = req.timeoutMs.coerceIn(5_000L, 60_000L)
-        val response = withTimeoutOrNull(timeoutMs) {
-            deferred.await()
-        } ?: FillResponse(
-            requestId = req.requestId,
-            status = FillStatus.EXPIRED,
-            error = "Approval timed out"
-        )
-
-        lifecycleScope.launch(Dispatchers.Main) {
-            clearPendingApproval()
+        val session = PendingApprovalSession(req, canonicalOrigin, PendingApprovalUiModel(
+            requestIdHex = req.requestId.joinToString("") { "%02x".format(it) },
+            pcName = pc.pcName,
+            rawOrigin = req.origin,
+            rawTopLevelOrigin = req.topLevelOrigin,
+            canonicalOrigin = canonicalOrigin,
+            isCrossOrigin = false,
+            action = req.action
+        ))
+        try {
+            withContext(Dispatchers.Main.immediate) { pendingApproval = session }
+            return withTimeoutOrNull(req.timeoutMs.coerceIn(1_000L, 60_000L)) { session.deferred.await() }
+                ?: FillResponse(req.requestId, FillStatus.EXPIRED, error = "Approval timed out")
+        } finally {
+            session.deferred.cancel()
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                if (pendingApproval === session) pendingApproval = null
+                if (biometricsInProgress === session) biometricsInProgress = null
+            }
+            approvalMutex.unlock()
         }
-        return response
     }
 
-    private fun handleApproveFill(uiModel: PendingApprovalUiModel) {
-        val req = pendingFillRequest ?: return
-        val canonical = uiModel.canonicalOrigin ?: return
+    private fun handleApproveFill(session: PendingApprovalSession) {
+        if (pendingApproval !== session || !session.deferred.isActive || biometricsInProgress === session) return
+        val req = session.request
+        val canonical = session.canonicalOrigin
         val wrappedDek = vaultRepository.readWrappedDek()
         if (wrappedDek == null) {
-            pendingApprovalDeferred?.complete(
+            session.deferred.complete(
                 FillResponse(
                     requestId = req.requestId,
                     status = FillStatus.NOT_FOUND,
@@ -400,7 +414,7 @@ class MainActivity : FragmentActivity() {
         val cipher = try {
             keystoreManager.createUnwrapCipher(wrappedDek)
         } catch (e: Exception) {
-            pendingApprovalDeferred?.complete(
+            session.deferred.complete(
                 FillResponse(
                     requestId = req.requestId,
                     status = FillStatus.DENIED,
@@ -410,16 +424,23 @@ class MainActivity : FragmentActivity() {
             return
         }
 
+        biometricsInProgress = session
         authenticateBiometric(
             title = "Approve Autofill",
-            subtitle = "${uiModel.pcName} → ${canonical.canonicalString}",
+            subtitle = "${session.ui.pcName} → ${canonical.canonicalString}",
             cipher = cipher,
             onAuthenticated = { authCipher ->
-                val dek = keystoreManager.unwrapDek(authCipher, wrappedDek)
+                if (pendingApproval !== session || !session.deferred.isActive) return@authenticateBiometric
+                val dek = try {
+                    keystoreManager.unwrapDek(authCipher, wrappedDek)
+                } catch (_: Exception) {
+                    session.deferred.complete(FillResponse(req.requestId, FillStatus.DENIED, error = "Vault key unavailable"))
+                    return@authenticateBiometric
+                }
                 try {
                     val match = vaultRepository.releaseSingleCredential(dek, canonical)
                     if (match == null) {
-                        pendingApprovalDeferred?.complete(
+                        session.deferred.complete(
                             FillResponse(
                                 requestId = req.requestId,
                                 status = FillStatus.NOT_FOUND,
@@ -439,7 +460,7 @@ class MainActivity : FragmentActivity() {
                                     }
                                 }
                                 if (code == null) {
-                                    pendingApprovalDeferred?.complete(
+                                    session.deferred.complete(
                                         FillResponse(
                                             requestId = req.requestId,
                                             status = FillStatus.NOT_FOUND,
@@ -451,7 +472,7 @@ class MainActivity : FragmentActivity() {
                                 code
                             }
                         }
-                        pendingApprovalDeferred?.complete(
+                        session.deferred.complete(
                             FillResponse(
                                 requestId = req.requestId,
                                 status = FillStatus.APPROVED,
@@ -468,7 +489,7 @@ class MainActivity : FragmentActivity() {
                 }
             },
             onError = { err ->
-                pendingApprovalDeferred?.complete(
+                session.deferred.complete(
                     FillResponse(
                         requestId = req.requestId,
                         status = FillStatus.DENIED,
@@ -479,24 +500,10 @@ class MainActivity : FragmentActivity() {
         )
     }
 
-    private fun handleDenyFill() {
-        val req = pendingFillRequest
-        if (req != null) {
-            pendingApprovalDeferred?.complete(
-                FillResponse(
-                    requestId = req.requestId,
-                    status = FillStatus.DENIED,
-                    error = "Denied by user"
-                )
-            )
-        }
-        clearPendingApproval()
-    }
-
-    private fun clearPendingApproval() {
-        pendingApproval = null
-        pendingFillRequest = null
-        pendingApprovalDeferred = null
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+        if (pendingApproval != null && event.flags and obscured != 0) return false
+        return super.dispatchTouchEvent(event)
     }
 
     private fun triggerVaultUnlockOrInit() {
