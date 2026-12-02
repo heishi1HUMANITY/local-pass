@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use data_encoding::HEXLOWER;
 use localpass_protocol::{
     derive_sas, Credential, FillAction, FillRequest, FillResponse, FillStatus, OriginValidator,
-    PairingRequest, PairingResponse, ProtocolError,
+    PairingConfirmation, PairingReady, PairingRequest, PairingResponse, ProtocolError,
 };
 use localpass_vault::{
-    decrypt_entry_payload, derive_entry_key, encrypt_entry_payload, entry_aad, OfflineBackup,
-    RecoveryKey, VaultEntry, VaultSnapshot,
+    decrypt_entry_payload, derive_entry_key, encrypt_entry_payload, entry_aad, generate_totp_code,
+    OfflineBackup, RecoveryKey, VaultEntry, VaultSnapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,7 @@ struct TestVectors {
     hkdf_entry_key: HkdfVector,
     aes_gcm_entry: AesGcmEntryVector,
     cbor_messages: CborVectors,
+    totp: TotpVectors,
     recovery_key: RecoveryKeyVector,
     lpbk_backup: LpbkVectors,
     origin_validation: Vec<OriginValidationCase>,
@@ -54,10 +55,25 @@ struct AesGcmEntryVector {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct CborVectors {
     pairing_request: PairingRequestVector,
+    pairing_ready_hex: String,
+    pairing_confirm_true_hex: String,
+    pairing_confirm_false_hex: String,
     pairing_response_accepted: PairingResponseVector,
     fill_request: FillRequestVector,
     fill_response_approved: FillResponseApprovedVector,
     fill_response_denied: FillResponseDeniedVector,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct TotpVectors {
+    base32_secret: String,
+    cases: Vec<TotpCase>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct TotpCase {
+    unix_secs: u64,
+    code: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -574,6 +590,17 @@ fn build_vectors() -> TestVectors {
                 phone_name: pair_req.phone_name,
                 cbor_hex: HEXLOWER.encode(&pair_req_cbor),
             },
+            pairing_ready_hex: HEXLOWER.encode(&PairingReady::PairReady.to_cbor().unwrap()),
+            pairing_confirm_true_hex: HEXLOWER.encode(
+                &PairingConfirmation::PairConfirm { confirmed: true }
+                    .to_cbor()
+                    .unwrap(),
+            ),
+            pairing_confirm_false_hex: HEXLOWER.encode(
+                &PairingConfirmation::PairConfirm { confirmed: false }
+                    .to_cbor()
+                    .unwrap(),
+            ),
             pairing_response_accepted: PairingResponseVector {
                 accepted: true,
                 error: None,
@@ -602,6 +629,23 @@ fn build_vectors() -> TestVectors {
                 error: Some("User denied autofill".to_string()),
                 cbor_hex: HEXLOWER.encode(&fill_res_denied_cbor),
             },
+        },
+        totp: TotpVectors {
+            base32_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into(),
+            cases: [
+                (59, "287082"),
+                (1111111109, "081804"),
+                (1111111111, "050471"),
+                (1234567890, "005924"),
+                (2000000000, "279037"),
+                (20000000000, "353130"),
+            ]
+            .into_iter()
+            .map(|(unix_secs, code)| TotpCase {
+                unix_secs,
+                code: code.into(),
+            })
+            .collect(),
         },
         recovery_key: RecoveryKeyVector {
             raw_key_hex: HEXLOWER.encode(&raw_rk),
@@ -738,6 +782,31 @@ fn verify_vectors(v: &TestVectors) {
         let blob = HEXLOWER.decode(case.lpbk_hex.as_bytes()).unwrap();
         let restored = OfflineBackup::restore(&blob, &rk_case, case.passphrase.as_deref()).unwrap();
         assert_eq!(restored, case.snapshot);
+    }
+
+    assert_eq!(
+        PairingReady::from_cbor(
+            &HEXLOWER
+                .decode(v.cbor_messages.pairing_ready_hex.as_bytes())
+                .unwrap()
+        )
+        .unwrap(),
+        PairingReady::PairReady
+    );
+    for (hex, confirmed) in [
+        (&v.cbor_messages.pairing_confirm_true_hex, true),
+        (&v.cbor_messages.pairing_confirm_false_hex, false),
+    ] {
+        assert_eq!(
+            PairingConfirmation::from_cbor(&HEXLOWER.decode(hex.as_bytes()).unwrap()).unwrap(),
+            PairingConfirmation::PairConfirm { confirmed }
+        );
+    }
+    for case in &v.totp.cases {
+        assert_eq!(
+            generate_totp_code(&v.totp.base32_secret, case.unix_secs).unwrap(),
+            case.code
+        );
     }
 
     // Verify Origin validation cases

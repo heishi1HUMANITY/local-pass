@@ -29,6 +29,9 @@
       "phone_name": "Pixel-9-Pro",
       "cbor_hex": "a4647479706568706169725f72657165746f6b656e500102030405060708090a0b0c0d0e0f106870686f6e655f6964782431313131313131312d323232322d343333332d383434342d3535353535353535353535356a70686f6e655f6e616d656b506978656c2d392d50726f"
     },
+    "pairing_ready_hex": "a164747970656a706169725f7265616479",
+    "pairing_confirm_true_hex": "a264747970656c706169725f636f6e6669726d69636f6e6669726d6564f5",
+    "pairing_confirm_false_hex": "a264747970656c706169725f636f6e6669726d69636f6e6669726d6564f4",
     "pairing_response_accepted": {
       "accepted": true,
       "error": null,
@@ -57,6 +60,35 @@
       "error": "User denied autofill",
       "cbor_hex": "a464747970656866696c6c5f7265736a726571756573745f696450aabbccddeeff00112233445566778899667374617475736644454e494544656572726f7274557365722064656e696564206175746f66696c6c"
     }
+  },
+  "totp": {
+    "base32_secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+    "cases": [
+      {
+        "unix_secs": 59,
+        "code": "287082"
+      },
+      {
+        "unix_secs": 1111111109,
+        "code": "081804"
+      },
+      {
+        "unix_secs": 1111111111,
+        "code": "050471"
+      },
+      {
+        "unix_secs": 1234567890,
+        "code": "005924"
+      },
+      {
+        "unix_secs": 2000000000,
+        "code": "279037"
+      },
+      {
+        "unix_secs": 20000000000,
+        "code": "353130"
+      }
+    ]
   },
   "recovery_key": {
     "raw_key_hex": "7f2a914ce30855d16b19a43e82f70c539e2147b8d0663a8f14c27905e84b6d33",

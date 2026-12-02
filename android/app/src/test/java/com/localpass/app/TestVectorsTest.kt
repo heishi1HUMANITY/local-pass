@@ -1,5 +1,6 @@
 package com.localpass.app
 
+import com.localpass.app.vault.VaultRepository
 import com.localpass.app.crypto.BackupCrypto
 import com.localpass.app.crypto.BackupVaultEntry
 import com.localpass.app.crypto.BackupVaultSnapshot
@@ -100,6 +101,10 @@ class TestVectorsTest {
         )
         assertArrayEquals(prExpected, CborCodec.encodePairingRequest(pr))
         assertEquals(pr, CborCodec.decodePairingRequest(prExpected))
+
+        CborCodec.requirePairingReady(hexToBytes(cbor.getString("pairing_ready_hex")))
+        assertArrayEquals(hexToBytes(cbor.getString("pairing_confirm_true_hex")), CborCodec.encodePairingConfirmation(true))
+        assertArrayEquals(hexToBytes(cbor.getString("pairing_confirm_false_hex")), CborCodec.encodePairingConfirmation(false))
 
         // PairingResponse (accepted)
         val presVec = cbor.getJSONObject("pairing_response_accepted")
@@ -214,6 +219,22 @@ class TestVectorsTest {
             nonce = nonce
         )
         assertArrayEquals(expectedBytes, reExported)
+    }
+
+    @Test
+    fun totpVectorsMatchSpec() {
+        val totp = loadVectors().getJSONObject("totp")
+        val key = totp.getString("base32_secret")
+        val cases = totp.getJSONArray("cases")
+        for (index in 0 until cases.length()) {
+            val entry = cases.getJSONObject(index)
+            assertEquals(entry.getString("code"), VaultRepository.generateTotpCode(key, entry.getLong("unix_secs")))
+        }
+        for (invalid in listOf("", "A", "JBSWY3DPEHPK3PXP====", "JBSWY3DPEHPK3PX0")) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                VaultRepository.generateTotpCode(invalid, 59)
+            }
+        }
     }
 
     @Test
