@@ -115,6 +115,7 @@ test("derives trusted origin from sender.tab.url & sender.origin, ignoring forge
   } as unknown as Parameters<BackgroundController["handleMessage"]>[0];
 
   const res = await controller.handleMessage(forgedRequest, {
+    isPopupContext: false,
     tab: { id: 10, url: "https://example.com:443/signin?ref=1" },
     frameId: 0,
     origin: "https://example.com",
@@ -141,7 +142,8 @@ test("rejects cross-origin and sandboxed opaque iframes before calling native ho
   const crossRes = await controller.handleMessage(
     { type: "LOCALPASS_REQUEST_FILL", action: "login" },
     {
-      tab: { id: 10, url: "https://example.com/page" },
+      isPopupContext: false,
+    tab: { id: 10, url: "https://example.com/page" },
       frameId: 3,
       origin: "https://thirdparty.example",
     }
@@ -152,7 +154,8 @@ test("rejects cross-origin and sandboxed opaque iframes before calling native ho
   const opaqueRes = await controller.handleMessage(
     { type: "LOCALPASS_REQUEST_FILL", action: "login" },
     {
-      tab: { id: 10, url: "https://example.com/page" },
+      isPopupContext: false,
+    tab: { id: 10, url: "https://example.com/page" },
       frameId: 4,
       origin: "null",
     }
@@ -181,7 +184,7 @@ test("enforces max_use_ttl_ms <= 5000 and aborts if invalid", async () => {
 
   const res = await controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
-    {}
+    { isPopupContext: true }
   );
   assert.equal(res.ok, false);
   assert.equal(res.errorCode, "INVALID_TTL");
@@ -200,7 +203,7 @@ test("re-checks tab URL before delivery and aborts if tab navigated away", async
 
   const res = await controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
-    {}
+    { isPopupContext: true }
   );
 
   assert.equal(getTabCalls, 1);
@@ -220,21 +223,48 @@ test("dev-localhost toggle is in-memory and enables http://localhost active tab 
 
   const blocked = await controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB" },
-    {}
+    { isPopupContext: true }
   );
   assert.equal(blocked.ok, false);
   assert.equal(blocked.errorCode, "INSECURE_SCHEME");
 
   await controller.handleMessage(
     { type: "LOCALPASS_SET_PREFERENCES", allowDevLocalhost: true },
-    {}
+    { isPopupContext: true }
   );
 
   const allowed = await controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB" },
-    {}
+    { isPopupContext: true }
   );
   assert.equal(allowed.ok, true);
   assert.equal(deliveredMessages.length, 1);
   assert.equal(deliveredMessages[0]?.frameId, 0);
+});
+
+test("privileged commands require the popup and return only display fields for pairing", async () => {
+  const { controller, nativeCalls } = createHarness({
+    sendNativeMessage: async () => ({
+      ok: true,
+      cmd: "start_pair",
+      data: {
+        qr_payload: "raw payload",
+        qr_svg: "<svg/>",
+        session_id: "session",
+        expires_at: 1,
+        listen_addr: "127.0.0.1:1",
+      },
+      error: null,
+    }),
+  });
+
+  const command = { type: "LOCALPASS_START_PAIR" } as const;
+  const denied = await controller.handleMessage(command, { isPopupContext: false });
+  assert.equal(denied.errorCode, "FORBIDDEN_SENDER");
+  assert.deepEqual(nativeCalls, []);
+
+  const result = await controller.handleMessage(command, { isPopupContext: true });
+  assert.deepEqual(result.data, {
+    qr_svg: "<svg/>", session_id: "session", expires_at: 1, listen_addr: "127.0.0.1:1",
+  });
 });

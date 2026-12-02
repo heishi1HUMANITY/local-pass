@@ -27,6 +27,8 @@ export interface TabInfo {
 }
 
 export interface MessageSenderInfo {
+  id?: string;
+  isPopupContext: boolean;
   tab?: TabInfo;
   frameId?: number;
   origin?: string;
@@ -71,6 +73,16 @@ export class BackgroundController {
     message: BackgroundRequest,
     sender: MessageSenderInfo
   ): Promise<BackgroundResponse> {
+    if (message.type === "LOCALPASS_REQUEST_FILL" ? sender.tab?.id == null : sender.isPopupContext !== true) {
+      return {
+        ok: false,
+        errorCode: "FORBIDDEN_SENDER",
+        error: message.type === "LOCALPASS_REQUEST_FILL"
+          ? "Fill request restricted to a content script."
+          : "Command restricted to extension popup.",
+      };
+    }
+
     switch (message.type) {
       case "LOCALPASS_GET_PREFERENCES":
         return {
@@ -91,11 +103,15 @@ export class BackgroundController {
       case "LOCALPASS_GET_STATUS":
         return this.forwardNativeCommand<StatusData>({ cmd: "status" });
 
-      case "LOCALPASS_START_PAIR":
-        return this.forwardNativeCommand<StartPairData>({
+      case "LOCALPASS_START_PAIR": {
+        const result = await this.forwardNativeCommand<StartPairData>({
           cmd: "start_pair",
           ...(message.pcName ? { pc_name: message.pcName } : {}),
         });
+        if (!result.ok || !result.data) return result;
+        const { qr_svg, expires_at, listen_addr, session_id } = result.data;
+        return { ok: true, data: { qr_svg, expires_at, listen_addr, session_id } };
+      }
 
       case "LOCALPASS_WAIT_PAIR":
         return this.forwardNativeCommand<WaitPairData>({ cmd: "wait_pair" });
