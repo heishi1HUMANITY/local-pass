@@ -33,7 +33,8 @@ class VaultRecoveryTest {
 
     @Test
     fun onlyPermanentKeyLossOffersRecovery() {
-        assertTrue(KeyPermanentlyInvalidatedException::class.java.isUnavailableVaultKeyType())
+        assertTrue(InvalidKeyException("Unable to initialize cipher", KeyPermanentlyInvalidatedException())
+            .isUnavailableVaultKey())
         assertTrue(InvalidKeyException("Unable to initialize cipher", MissingDeviceKekException())
             .isUnavailableVaultKey())
         assertFalse(InvalidKeyException("User authentication required").isUnavailableVaultKey())

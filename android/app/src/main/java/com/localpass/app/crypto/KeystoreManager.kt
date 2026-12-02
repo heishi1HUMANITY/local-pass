@@ -34,12 +34,10 @@ interface PairingKeyWrapper {
 
 class MissingDeviceKekException : InvalidKeyException("Device vault key is missing")
 
-internal fun Class<out Throwable>.isUnavailableVaultKeyType(): Boolean =
-    KeyPermanentlyInvalidatedException::class.java.isAssignableFrom(this) ||
-        MissingDeviceKekException::class.java == this
-
 internal fun Throwable.isUnavailableVaultKey(): Boolean =
-    generateSequence(this) { it.cause }.take(8).any { it.javaClass.isUnavailableVaultKeyType() }
+    generateSequence(this) { it.cause }.take(8).any {
+        it is KeyPermanentlyInvalidatedException || it is MissingDeviceKekException
+    }
 
 class KeystoreManager(
     private val context: Context,
