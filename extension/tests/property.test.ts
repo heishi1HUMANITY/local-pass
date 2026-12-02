@@ -117,7 +117,7 @@ test("property: BackgroundController strictly enforces max_use_ttl_ms <= 5000 ac
 
     const res = await controller.handleMessage(
       { type: "LOCALPASS_REQUEST_FILL", action: "login" },
-      { tab: { id: 1, url: "https://example.com/login" }, frameId: 0, origin: "https://example.com" }
+      { isPopupContext: false, tab: { id: 1, url: "https://example.com/login" }, frameId: 0, origin: "https://example.com" }
     );
 
     const expectedValid = ttl > 0 && ttl <= MAX_USE_TTL_MS;

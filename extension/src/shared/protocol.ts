@@ -27,9 +27,8 @@ export interface StatusData {
 }
 
 export interface StartPairData {
-  qr_payload: string;
   qr_svg: string;
-  sas: string | null;
+  session_id: string;
   expires_at: number;
   listen_addr: string;
 }

@@ -365,6 +365,22 @@ function checkSpecSync() {
 
 checkRustCrateBoundaries();
 checkExtensionGuardrails();
+const backgroundAdapterPath = path.join(ROOT, "extension", "src", "background.ts");
+const backgroundControllerPath = path.join(ROOT, "extension", "src", "background-core.ts");
+const backgroundAdapter = fs.readFileSync(backgroundAdapterPath, "utf8");
+const backgroundController = fs.readFileSync(backgroundControllerPath, "utf8");
+if (!/sender\.id === chrome\.runtime\.id/.test(backgroundAdapter) ||
+    !/sender\.tab === undefined/.test(backgroundAdapter) ||
+    !/sender\.url === chrome\.runtime\.getURL\("popup\.html"\)/.test(backgroundAdapter)) {
+  addViolation("LP-SEC-003", backgroundAdapterPath, 1, "Missing verified popup context.",
+    "Verify the extension ID, absence of a tab, and exact popup URL.");
+}
+if (!/sender\.isPopupContext !== true/.test(backgroundController) ||
+    !/sender\.tab\?\.id == null/.test(backgroundController) ||
+    !/FORBIDDEN_SENDER/.test(backgroundController)) {
+  addViolation("LP-SEC-003", backgroundControllerPath, 1, "Missing sender authorization.",
+    "Authorize the sender before dispatching extension commands.");
+}
 checkAndroidInvariants();
 checkAntiSlopRules();
 checkSpecSync();

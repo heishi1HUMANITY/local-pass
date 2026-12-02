@@ -65,6 +65,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   void controller
     .handleMessage(req, {
+      id: sender.id,
+      isPopupContext:
+        sender.id === chrome.runtime.id &&
+        sender.tab === undefined &&
+        sender.url === chrome.runtime.getURL("popup.html"),
       tab: sender.tab ? { id: sender.tab.id, url: sender.tab.url } : undefined,
       frameId: sender.frameId,
       origin: sender.origin,

@@ -225,7 +225,7 @@ async function startPairingFlow(): Promise<void> {
   activeQrBlobUrl = URL.createObjectURL(svgBlob);
   pairQrImg.src = activeQrBlobUrl;
 
-  pairSasEl.textContent = data.sas ?? "Waiting...";
+  pairSasEl.textContent = "Waiting...";
   pairAddrEl.textContent = data.listen_addr ? `Listening: ${data.listen_addr}` : "";
   pairPanel.classList.remove("hidden");
 
