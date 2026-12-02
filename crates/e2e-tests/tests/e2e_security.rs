@@ -470,7 +470,7 @@ async fn test_2_negative_security_cases() {
             send_raw_fill_request(&harness.endpoint, &harness.pc_kp, &harness.phone_pub, &req)
                 .await
                 .unwrap();
-        assert_eq!(first.status, FillStatus::NotFound);
+        assert_eq!(first.status, FillStatus::Denied);
 
         let replay = FillRequest::new(
             req_id,
@@ -534,7 +534,7 @@ async fn test_2_negative_security_cases() {
         assert!(res_future.credential.is_none());
     }
 
-    // 2d. Phishing origin mismatch (`https://examp1e.com` vs `https://example.com`) -> NOT_FOUND & no match
+    // 2d. Phishing origin mismatch (`https://examp1e.com` vs `https://example.com`) -> DENIED before vault lookup
     {
         let validator = OriginValidator::new(false);
         let phish = validator.canonicalize("https://examp1e.com").unwrap();
@@ -558,7 +558,7 @@ async fn test_2_negative_security_cases() {
         )
         .await
         .unwrap();
-        assert_eq!(res.status, FillStatus::NotFound);
+        assert_eq!(res.status, FillStatus::Denied);
         assert!(res.credential.is_none());
     }
 

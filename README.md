@@ -4,6 +4,8 @@ LocalPass is a **zero-cloud, phone-backed credential vault and browser autofill 
 
 ---
 
+TCP with mDNS is the supported PC-to-phone transport. BLE GATT is experimental and currently implements the Android peripheral.
+
 ## Architecture
 
 ```mermaid

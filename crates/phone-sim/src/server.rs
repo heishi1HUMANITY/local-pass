@@ -8,7 +8,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::approval_ui::{
@@ -77,14 +78,19 @@ pub async fn start_phone_server(
     let replay_guard = Arc::new(Mutex::new(ReplayGuard::default()));
     let allow_dev_localhost = config.allow_dev_localhost;
 
+    let permits = Arc::new(Semaphore::new(8));
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _peer)) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
                     let st = Arc::clone(&shared_state);
                     let rg = Arc::clone(&replay_guard);
                     let mode = approval_mode.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(err) =
                             handle_fill_connection(stream, st, rg, mode, allow_dev_localhost).await
                         {
@@ -116,45 +122,50 @@ async fn handle_fill_connection(
     allow_dev_localhost: bool,
 ) -> Result<()> {
     let mut transport = TcpFrameTransport::from_stream(stream);
-    let kind = transport.recv_demux().await?;
-    if kind != SessionKind::Session {
-        let _ = transport.close().await;
-        return Err(anyhow!("unexpected session kind: {:?}", kind));
-    }
-
-    let (phone_kp, known_pcs) = {
-        let guard = state.lock().await;
-        let mut pubs = Vec::with_capacity(guard.paired_pcs.len());
-        for pc in &guard.paired_pcs {
-            if let Ok(pk) = pc.pc_pub_bytes() {
-                pubs.push((pk, pc.pc_name.clone()));
-            }
+    let (mut noise, req, pc_name) = timeout(Duration::from_secs(10), async {
+        let kind = transport.recv_demux().await?;
+        if kind != SessionKind::Session {
+            let _ = transport.close().await;
+            return Err(anyhow!("unexpected session kind: {:?}", kind));
         }
-        (guard.keypair(), pubs)
-    };
 
-    if known_pcs.is_empty() {
-        let _ = transport.close().await;
-        return Err(anyhow!("no paired PCs registered"));
-    }
+        let (phone_kp, known_pcs) = {
+            let guard = state.lock().await;
+            let mut pubs = Vec::with_capacity(guard.paired_pcs.len());
+            for pc in &guard.paired_pcs {
+                if let Ok(pk) = pc.pc_pub_bytes() {
+                    pubs.push((pk, pc.pc_name.clone()));
+                }
+            }
+            (guard.keypair(), pubs)
+        };
 
-    let known_pub_list: Vec<[u8; 32]> = known_pcs.iter().map(|(pk, _)| *pk).collect();
-    let msg1 = transport.recv_frame().await?;
-    let (matched_pc_pub, mut hs, _) =
-        NoiseHandshake::accept_session_from_known(&phone_kp, &known_pub_list, &msg1)?;
-    let pc_name = known_pcs
-        .iter()
-        .find(|(pk, _)| *pk == matched_pc_pub)
-        .map(|(_, name)| name.clone())
-        .unwrap_or_else(|| "Paired-PC".to_string());
+        if known_pcs.is_empty() {
+            let _ = transport.close().await;
+            return Err(anyhow!("no paired PCs registered"));
+        }
 
-    let msg2 = hs.write_message(b"")?;
-    transport.send_frame(&msg2).await?;
+        let known_pub_list: Vec<[u8; 32]> = known_pcs.iter().map(|(pk, _)| *pk).collect();
+        let msg1 = transport.recv_frame().await?;
+        let (matched_pc_pub, mut hs, _) =
+            NoiseHandshake::accept_session_from_known(&phone_kp, &known_pub_list, &msg1)?;
+        let pc_name = known_pcs
+            .iter()
+            .find(|(pk, _)| *pk == matched_pc_pub)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "Paired-PC".to_string());
 
-    let mut noise = hs.into_transport()?;
-    let req_ct = transport.recv_frame().await?;
-    let req_cbor = noise.decrypt(&req_ct)?;
-    let req = FillRequest::from_cbor(&req_cbor)?;
+        let msg2 = hs.write_message(b"")?;
+        transport.send_frame(&msg2).await?;
+
+        let mut noise = hs.into_transport()?;
+        let req_ct = transport.recv_frame().await?;
+        let req_cbor = noise.decrypt(&req_ct)?;
+        let req = FillRequest::from_cbor(&req_cbor)?;
+
+        Ok::<_, anyhow::Error>((noise, req, pc_name))
+    })
+    .await??;
 
     let mut resp = process_fill_request(
         &req,
@@ -171,7 +182,7 @@ async fn handle_fill_connection(
     resp.zeroize();
     res_cbor.zeroize();
 
-    transport.send_frame(&res_ct).await?;
+    timeout(Duration::from_secs(5), transport.send_frame(&res_ct)).await??;
     let _ = transport.close().await;
     Ok(())
 }

@@ -158,7 +158,7 @@ impl PairingQrPayload {
             ));
         }
         for ep in &self.endpoints {
-            if ep.parse::<std::net::SocketAddr>().is_err() {
+            if crate::transport::parse_local_endpoint(ep).is_none() {
                 return Err(ProtocolError::InvalidQrPayload(format!(
                     "invalid endpoint socket address: {ep}"
                 )));
