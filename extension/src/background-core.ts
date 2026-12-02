@@ -427,6 +427,7 @@ export class BackgroundController {
 
       const injectMsg: InjectCredentialsMessage = {
         type: "LOCALPASS_INJECT_CREDENTIALS",
+        action: params.action,
         username,
         secret,
         maxUseTtlMs: fillData.max_use_ttl_ms,

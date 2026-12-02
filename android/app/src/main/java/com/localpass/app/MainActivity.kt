@@ -447,8 +447,14 @@ class MainActivity : FragmentActivity() {
                         val releasedSecret = when (req.action) {
                             FillAction.LOGIN -> secret.secret
                             FillAction.TOTP -> {
-                                val totpKey = secret.totpSecret
-                                if (totpKey == null) {
+                                val code = secret.totpSecret?.let {
+                                    try {
+                                        VaultRepository.generateTotpCode(it)
+                                    } catch (_: IllegalArgumentException) {
+                                        null
+                                    }
+                                }
+                                if (code == null) {
                                     pendingApprovalDeferred?.complete(
                                         FillResponse(
                                             requestId = req.requestId,
@@ -458,7 +464,7 @@ class MainActivity : FragmentActivity() {
                                     )
                                     return@authenticateBiometric
                                 }
-                                VaultRepository.generateTotpCode(totpKey)
+                                code
                             }
                         }
                         pendingApprovalDeferred?.complete(
@@ -466,7 +472,7 @@ class MainActivity : FragmentActivity() {
                                 requestId = req.requestId,
                                 status = FillStatus.APPROVED,
                                 credential = CredentialPayload(
-                                    username = secret.username,
+                                    username = if (req.action == FillAction.TOTP) "" else secret.username,
                                     secret = releasedSecret,
                                     maxUseTtlMs = CredentialPayload.DEFAULT_MAX_USE_TTL_MS
                                 )
