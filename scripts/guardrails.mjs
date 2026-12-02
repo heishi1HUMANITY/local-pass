@@ -29,8 +29,24 @@ function walkFiles(dir, exts, excludeDirs = new Set(["target", "node_modules", "
 }
 
 function stripRustTestSection(content) {
-  const idx = content.indexOf("#[cfg(test)]");
-  return idx === -1 ? content : content.slice(0, idx);
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length - 1; i++) {
+    const attribute = /^(\s*)#\[cfg\(test\)\]\s*$/.exec(lines[i]);
+    if (!attribute) continue;
+    const indent = attribute[1];
+    let opening = i + 1;
+    while (/^\s*#\[/.test(lines[opening] ?? "")) opening++;
+    if (!/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{\s*$/.test(lines[opening] ?? "")) {
+      continue;
+    }
+    // rustfmt places a module's closing brace at the indentation of its declaration.
+    const closing = lines.findIndex((line, index) =>
+      index > opening && line.trimEnd() === indent + "}");
+    if (closing < 0) continue;
+    lines.fill("", i, closing + 1);
+    i = closing;
+  }
+  return lines.join("\n");
 }
 
 function scanLines(filePath, content, patterns, ruleId, remediation) {

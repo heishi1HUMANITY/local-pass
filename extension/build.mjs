@@ -21,7 +21,7 @@ async function buildExtension() {
       format: "esm",
       platform: "browser",
       target: "chrome120",
-      sourcemap: true,
+      sourcemap: process.argv.includes("--dev") || process.argv.includes("--test"),
     }),
     esbuild.build({
       entryPoints: [path.join(rootDir, "src", "content.ts")],
@@ -30,7 +30,7 @@ async function buildExtension() {
       format: "iife",
       platform: "browser",
       target: "chrome120",
-      sourcemap: true,
+      sourcemap: process.argv.includes("--dev") || process.argv.includes("--test"),
     }),
     esbuild.build({
       entryPoints: [path.join(rootDir, "src", "popup", "popup.ts")],
@@ -39,7 +39,7 @@ async function buildExtension() {
       format: "esm",
       platform: "browser",
       target: "chrome120",
-      sourcemap: true,
+      sourcemap: process.argv.includes("--dev") || process.argv.includes("--test"),
     }),
   ]);
 

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   guardrails:
     name: Layer 2 Guardrails (Arch / Security / Anti-Slop)
@@ -81,6 +84,8 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Download TLA+ Tools (TLC)
-        run: curl -sSL -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+        run: |
+          curl --fail --silent --show-error --location --output tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          printf '%s  %s\n' '71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7' tla2tools.jar | sha256sum --check
       - name: Run TLC model checker
         run: java -cp tla2tools.jar tlc2.TLC -deadlock -config formal/LocalPassProtocol.cfg formal/LocalPassProtocol.tla
