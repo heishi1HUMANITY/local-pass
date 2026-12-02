@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::fill::{execute_fill, FillParams};
-use crate::keystore::PcKeyStore;
+use crate::keystore::{protect_local, unprotect_local, write_atomic, PcKeyStore};
 use crate::native_messaging::{
     read_native_frame, write_native_frame, NativeRequest, NativeResponse,
 };
@@ -20,6 +20,21 @@ use crate::pairing::{
     make_pair_qr, read_pair_status, run_pairing_listener, DeviceInfoView, PairWorkerInput,
     StartPairOutcome,
 };
+
+const PREFERENCES_FILE: &str = "preferences.dat";
+const PREFERENCES_AAD: &[u8] = b"localpass-pc-preferences-v1";
+const DEV_LOCALHOST_TIMEOUT_SECS: u64 = 60 * 60;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RuntimePreferences {
+    dev_localhost_expires_at: u64,
+}
+
+impl RuntimePreferences {
+    fn permits_localhost(&self, now: u64) -> bool {
+        self.dev_localhost_expires_at > now
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingMode {
@@ -65,6 +80,9 @@ impl PcHelperService {
     pub async fn handle_request(&self, req: NativeRequest) -> NativeResponse {
         match req {
             NativeRequest::Status => self.handle_status().await,
+            NativeRequest::SetPreferences {
+                allow_dev_localhost,
+            } => self.handle_set_preferences(allow_dev_localhost),
             NativeRequest::StartPair { pc_name, bind_addr } => {
                 self.handle_start_pair(pc_name, bind_addr).await
             }
@@ -102,6 +120,48 @@ impl PcHelperService {
         }
     }
 
+    fn dev_localhost_enabled(&self) -> bool {
+        if self.allow_dev_localhost {
+            return true;
+        }
+        let result = (|| -> Result<bool> {
+            let ciphertext = std::fs::read(self.data_dir.join(PREFERENCES_FILE))?;
+            let plaintext = Zeroizing::new(unprotect_local(
+                &self.data_dir,
+                PREFERENCES_AAD,
+                &ciphertext,
+            )?);
+            let preferences: RuntimePreferences = serde_json::from_slice(&plaintext)?;
+            Ok(preferences.permits_localhost(crate::pairing::now_unix_secs()))
+        })();
+        result.unwrap_or(false)
+    }
+
+    fn handle_set_preferences(&self, enabled: bool) -> NativeResponse {
+        let expires = if enabled {
+            crate::pairing::now_unix_secs().saturating_add(DEV_LOCALHOST_TIMEOUT_SECS)
+        } else {
+            0
+        };
+        let preferences = RuntimePreferences {
+            dev_localhost_expires_at: expires,
+        };
+        let result = (|| -> Result<()> {
+            let plaintext = Zeroizing::new(serde_json::to_vec(&preferences)?);
+            let bytes = protect_local(&self.data_dir, PREFERENCES_AAD, &plaintext)?;
+            write_atomic(&self.data_dir.join(PREFERENCES_FILE), &bytes)
+        })();
+        match result {
+            Ok(()) => NativeResponse::success(
+                "set_preferences",
+                json!({ "allow_dev_localhost": self.dev_localhost_enabled() }),
+            ),
+            Err(error) => {
+                NativeResponse::failure("set_preferences", error.to_string(), json!(null))
+            }
+        }
+    }
+
     async fn handle_status(&self) -> NativeResponse {
         let guard = self.store.lock().await;
         let devices: Vec<DeviceInfoView> =
@@ -112,6 +172,7 @@ impl PcHelperService {
                 "pc_id": guard.pc_id(),
                 "pc_name": guard.pc_name(),
                 "paired_count": devices.len(),
+                "allow_dev_localhost": self.dev_localhost_enabled(),
                 "devices": devices,
             }),
         )
@@ -288,7 +349,7 @@ impl PcHelperService {
                 phone_id: phone_id.as_deref(),
                 explicit_endpoint: endpoint.as_deref(),
                 timeout_ms,
-                allow_dev_localhost: self.allow_dev_localhost,
+                allow_dev_localhost: self.dev_localhost_enabled(),
             },
         )
         .await

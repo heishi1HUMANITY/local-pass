@@ -6,6 +6,7 @@ import {
   type ActiveTabOriginInfo,
   type BackgroundRequest,
   type BackgroundResponse,
+  type ExtensionPreferences,
   type FillAction,
   type FillData,
   type InjectCredentialsAck,
@@ -51,8 +52,6 @@ export interface BackgroundDeps {
 }
 
 export class BackgroundController {
-  /** In-memory non-secret preference only; never persisted to storage. */
-  private allowDevLocalhost = false;
   private readonly deps: BackgroundDeps;
   private readonly now: () => number;
 
@@ -61,12 +60,10 @@ export class BackgroundController {
     this.now = deps.now ?? (() => Date.now());
   }
 
-  public getAllowDevLocalhost(): boolean {
-    return this.allowDevLocalhost;
-  }
-
-  public setAllowDevLocalhost(value: boolean): void {
-    this.allowDevLocalhost = Boolean(value);
+  private async localhostEnabled(url: string | undefined): Promise<boolean> {
+    if (!url || !/^http:/i.test(url.trim())) return false;
+    const native = await this.forwardNativeCommand<StatusData>({ cmd: "status" });
+    return native.data?.allow_dev_localhost === true;
   }
 
   public async handleMessage(
@@ -85,17 +82,15 @@ export class BackgroundController {
 
     switch (message.type) {
       case "LOCALPASS_GET_PREFERENCES":
-        return {
-          ok: true,
-          data: { allowDevLocalhost: this.allowDevLocalhost },
-        };
-
-      case "LOCALPASS_SET_PREFERENCES":
-        this.setAllowDevLocalhost(message.allowDevLocalhost);
-        return {
-          ok: true,
-          data: { allowDevLocalhost: this.allowDevLocalhost },
-        };
+      case "LOCALPASS_SET_PREFERENCES": {
+        const command: NativeCommand = message.type === "LOCALPASS_GET_PREFERENCES"
+          ? { cmd: "status" }
+          : { cmd: "set_preferences", allow_dev_localhost: message.allowDevLocalhost === true };
+        const response = await this.forwardNativeCommand<Pick<StatusData, "allow_dev_localhost">>(command);
+        if (!response.ok) return response;
+        const data: ExtensionPreferences = { allowDevLocalhost: response.data?.allow_dev_localhost === true };
+        return { ok: true, data };
+      }
 
       case "LOCALPASS_GET_ACTIVE_TAB_INFO":
         return this.getActiveTabInfo();
@@ -168,7 +163,7 @@ export class BackgroundController {
     }
 
     const parsed = extractCanonicalOrigin(tab.url, {
-      allowDevLocalhost: this.allowDevLocalhost,
+      allowDevLocalhost: await this.localhostEnabled(tab.url),
     });
 
     if (!parsed.ok) {
@@ -259,7 +254,7 @@ export class BackgroundController {
     const frameCheck = validateFrameOrigin({
       frameUrlOrOrigin: trustedFrameUrlOrOrigin,
       topLevelUrlOrOrigin: topLevelUrl,
-      allowDevLocalhost: this.allowDevLocalhost,
+      allowDevLocalhost: await this.localhostEnabled(topLevelUrl),
     });
 
     if (!frameCheck.ok) {
@@ -296,7 +291,7 @@ export class BackgroundController {
     }
 
     const originCheck = extractCanonicalOrigin(tab.url, {
-      allowDevLocalhost: this.allowDevLocalhost,
+      allowDevLocalhost: await this.localhostEnabled(tab.url),
     });
     if (!originCheck.ok) {
       return {
@@ -415,7 +410,7 @@ export class BackgroundController {
       }
 
       const currentOriginCheck = extractCanonicalOrigin(currentTab.url, {
-        allowDevLocalhost: this.allowDevLocalhost,
+        allowDevLocalhost: await this.localhostEnabled(currentTab.url),
       });
       if (!currentOriginCheck.ok || currentOriginCheck.origin !== params.origin) {
         return {

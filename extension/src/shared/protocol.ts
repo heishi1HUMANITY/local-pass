@@ -23,6 +23,7 @@ export interface StatusData {
   pc_id: string;
   pc_name: string;
   paired_count: number;
+  allow_dev_localhost: boolean;
   devices: DeviceInfo[];
 }
 
@@ -65,6 +66,7 @@ export interface FillData {
 
 export type NativeCommand =
   | { cmd: "status" }
+  | { cmd: "set_preferences"; allow_dev_localhost: boolean }
   | { cmd: "start_pair"; pc_name?: string }
   | { cmd: "wait_pair" }
   | { cmd: "get_pair_status" }

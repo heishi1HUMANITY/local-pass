@@ -143,6 +143,7 @@ Uses standard Chrome/Edge Native Messaging framing on `stdin` / `stdout`:
 
 ### Requests
 - `{"cmd":"status"}`
+- `{"cmd":"set_preferences","allow_dev_localhost":bool}`
 - `{"cmd":"start_pair","pc_name"?:string}`
 - `{"cmd":"get_pair_status"}`
 - `{"cmd":"wait_pair","timeout_ms"?:number}`
@@ -161,7 +162,7 @@ Always:
   "error": null
 }
 ```
-- `status` data: `{ "pc_id": string, "pc_name": string, "paired_count": number, "devices": [...] }`
+- `status` data: `{ "pc_id": string, "pc_name": string, "paired_count": number, "allow_dev_localhost": bool, "devices": [...] }`
 - `start_pair` data: `{ "qr_svg": string, "session_id": string, "expires_at": number, "listen_addr": string }`.
 - `list_devices` data: `{ "devices": [{ "phone_id": string, "phone_name": string, "last_endpoint": string | null, "paired_at": number }] }`
 - `remove_device` data: `{ "removed": boolean, "phone_id": string }`
@@ -176,6 +177,7 @@ Always:
    - Lowercase scheme & ASCII Punycode host (`url` / IDNA), strip trailing slash, reject userinfo (`user:pass@`), reject paths/queries/fragments in origin string, reject a trailing dot in the host, omit default ports (`443` for `https`, `80` for `http`).
 2. **Scheme Policy**:
    - `https` is required by default.
+   - PC localhost permission expires after one hour. The phone applies its own session setting. FillRequest carries no policy override.
    - `http` is rejected UNLESS `allow_dev_localhost == true` AND host is strictly `localhost` or `127.0.0.1` (and never `0.0.0.0` or LAN IPs).
 3. **Cross-Origin Iframe Protection**:
    - `origin` MUST equal `top_level_origin`. Any mismatch MUST fail with `ORIGIN_MISMATCH`.
