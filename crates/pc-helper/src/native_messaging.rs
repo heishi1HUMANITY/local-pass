@@ -40,15 +40,15 @@ pub enum NativeRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NativeResponse {
+pub struct NativeResponse<T = Value> {
     pub ok: bool,
     pub cmd: String,
-    pub data: Value,
+    pub data: T,
     pub error: Option<String>,
 }
 
-impl NativeResponse {
-    pub fn success(cmd: impl Into<String>, data: Value) -> Self {
+impl<T> NativeResponse<T> {
+    pub fn success(cmd: impl Into<String>, data: T) -> Self {
         Self {
             ok: true,
             cmd: cmd.into(),
@@ -57,7 +57,7 @@ impl NativeResponse {
         }
     }
 
-    pub fn failure(cmd: impl Into<String>, error: impl Into<String>, data: Value) -> Self {
+    pub fn failure(cmd: impl Into<String>, error: impl Into<String>, data: T) -> Self {
         Self {
             ok: false,
             cmd: cmd.into(),

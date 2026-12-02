@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use crate::fill::{execute_fill, FillParams};
+use crate::fill::{execute_fill, FillOutcome, FillParams};
 use crate::keystore::{protect_local, unprotect_local, write_atomic, PcKeyStore};
 use crate::native_messaging::{
     read_native_frame, write_native_frame, NativeRequest, NativeResponse,
@@ -52,6 +52,13 @@ pub struct PcHelperService {
     store: Arc<Mutex<PcKeyStore>>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Ordinary(NativeResponse),
+    Fill(NativeResponse<FillOutcome>),
+}
+
 impl PcHelperService {
     pub fn open(
         data_dir: PathBuf,
@@ -78,7 +85,19 @@ impl PcHelperService {
     }
 
     pub async fn handle_request(&self, req: NativeRequest) -> NativeResponse {
-        match req {
+        match self.dispatch(req).await {
+            Reply::Ordinary(response) => response,
+            Reply::Fill(response) => NativeResponse {
+                ok: response.ok,
+                cmd: response.cmd,
+                data: serde_json::to_value(&response.data).expect("serializable fill outcome"),
+                error: response.error,
+            },
+        }
+    }
+
+    async fn dispatch(&self, req: NativeRequest) -> Reply {
+        let ordinary = match req {
             NativeRequest::Status => self.handle_status().await,
             NativeRequest::SetPreferences {
                 allow_dev_localhost,
@@ -107,17 +126,20 @@ impl PcHelperService {
                 endpoint,
                 timeout_ms,
             } => {
-                self.handle_fill(
-                    origin,
-                    top_level_origin,
-                    action,
-                    phone_id,
-                    endpoint,
-                    timeout_ms,
-                )
-                .await
+                let response = self
+                    .handle_fill(
+                        origin,
+                        top_level_origin,
+                        action,
+                        phone_id,
+                        endpoint,
+                        timeout_ms,
+                    )
+                    .await;
+                return Reply::Fill(response);
             }
-        }
+        };
+        Reply::Ordinary(ordinary)
     }
 
     fn dev_localhost_enabled(&self) -> bool {
@@ -339,7 +361,7 @@ impl PcHelperService {
         phone_id: Option<String>,
         endpoint: Option<String>,
         timeout_ms: Option<u32>,
-    ) -> NativeResponse {
+    ) -> NativeResponse<FillOutcome> {
         match execute_fill(
             &self.store,
             FillParams {
@@ -354,26 +376,23 @@ impl PcHelperService {
         )
         .await
         {
-            Ok(mut outcome) => {
-                let val = serde_json::to_value(&outcome).unwrap_or(json!(null));
-                let status = outcome.status;
-                let diag = outcome.diagnostic.take();
-                outcome.zeroize();
-                if status == FillStatus::Approved {
-                    NativeResponse::success("fill", val)
-                } else {
-                    NativeResponse {
-                        ok: true,
-                        cmd: "fill".to_string(),
-                        data: val,
-                        error: diag,
-                    }
-                }
-            }
-            Err(e) => NativeResponse::failure(
+            Ok(mut outcome) => NativeResponse {
+                ok: true,
+                cmd: "fill".into(),
+                error: outcome.diagnostic.take(),
+                data: outcome,
+            },
+            Err(error) => NativeResponse::failure(
                 "fill",
-                e.to_string(),
-                json!({ "status": "DENIED", "origin": origin }),
+                error.to_string(),
+                FillOutcome {
+                    status: FillStatus::Denied,
+                    username: None,
+                    secret: None,
+                    max_use_ttl_ms: None,
+                    origin,
+                    diagnostic: None,
+                },
             ),
         }
     }
@@ -386,18 +405,16 @@ pub async fn run_stdio_loop_with_io<R: Read, W: Write>(
     mut writer: W,
 ) -> Result<()> {
     while let Some(frame) = read_native_frame(&mut reader)? {
-        let resp = match serde_json::from_slice::<NativeRequest>(&frame) {
-            Ok(req) => service.handle_request(req).await,
-            Err(err) => NativeResponse::failure(
+        let response = match serde_json::from_slice::<NativeRequest>(&frame) {
+            Ok(request) => service.dispatch(request).await,
+            Err(error) => Reply::Ordinary(NativeResponse::failure(
                 "unknown",
-                format!("invalid native messaging JSON: {}", err),
-                json!(null),
-            ),
+                format!("invalid native messaging JSON: {error}"),
+                serde_json::Value::Null,
+            )),
         };
-        let mut encoded = serde_json::to_vec(&resp)?;
-        let write_res = write_native_frame(&mut writer, &encoded);
-        encoded.zeroize();
-        write_res?;
+        let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
+        write_native_frame(&mut writer, &encoded)?;
     }
     Ok(())
 }
