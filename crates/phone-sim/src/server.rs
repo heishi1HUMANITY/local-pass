@@ -13,7 +13,8 @@ use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::approval_ui::{
-    start_approval_ui_server, ApprovalDecision, ApprovalQueue, PendingApprovalInput,
+    start_approval_ui_server, AccountChoice, ApprovalDecision, ApprovalQueue, ApprovalSelection,
+    PendingApprovalInput,
 };
 use crate::state::PhoneState;
 
@@ -226,51 +227,77 @@ async fn process_fill_request(
         }
     };
 
-    // Prompt before opening the vault or looking up any account.
-    let decision = match approval_mode {
-        ApprovalMode::AutoApprove => ApprovalDecision::Approve,
-        ApprovalMode::AutoDeny => ApprovalDecision::Deny,
-        ApprovalMode::Interactive(queue) => {
-            let action_label = match req.action {
-                FillAction::Login => "login",
-                FillAction::Totp => "totp",
-            };
-            let (id, rx) = queue
-                .enqueue(PendingApprovalInput {
-                    pc_name: pc_name.to_string(),
-                    origin: canon.canonical.clone(),
-                    top_level_origin: req.top_level_origin.clone(),
-                    action: action_label.to_string(),
-                    idn_warning: canon.idn_warning,
-                    raw_host: canon.ascii_host.clone(),
-                })
-                .await;
-            let wait_ms = (req.timeout_ms as u64).clamp(1_000, 60_000);
-            match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
-                Ok(Ok(d)) => d,
-                _ => {
-                    queue.cancel(&id).await;
-                    ApprovalDecision::Deny
-                }
-            }
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(u64::from(req.timeout_ms).clamp(1_000, 60_000));
+    let approval = PendingApprovalInput {
+        pc_name: pc_name.to_string(),
+        origin: canon.canonical,
+        top_level_origin: req.top_level_origin.clone(),
+        action: match req.action {
+            FillAction::Login => "login",
+            FillAction::Totp => "totp",
         }
+        .into(),
+        idn_warning: canon.idn_warning,
+        raw_host: canon.ascii_host,
+        accounts: Vec::new(),
     };
 
-    if decision != ApprovalDecision::Approve {
+    // Gate the lookup before account metadata is exposed.
+    let approved = match approval_mode {
+        ApprovalMode::AutoApprove => true,
+        ApprovalMode::AutoDeny => false,
+        ApprovalMode::Interactive(queue) => ask_for_approval(queue, approval.clone(), deadline)
+            .await
+            .is_some_and(|choice| choice.decision == ApprovalDecision::Approve),
+    };
+    if !approved {
         return Ok(FillResponse::rejected(
             req.request_id,
             FillStatus::Denied,
-            Some("fill request denied on phone".to_string()),
+            Some("fill request denied on phone".into()),
         )?);
     }
 
-    let entry = {
+    let lookup = || async {
         let guard = state.lock().await;
         let vault = guard.open_unlocked_vault()?;
-        vault
+        let entries: Vec<_> = vault
             .lookup_origin(&req.origin, &req.top_level_origin, allow_dev_localhost)?
             .into_iter()
-            .find(|entry| req.action == FillAction::Login || entry.totp_secret.is_some())
+            .filter(|entry| req.action == FillAction::Login || entry.totp_secret.is_some())
+            .collect();
+        Ok::<_, anyhow::Error>(entries)
+    };
+    let entries = lookup().await?;
+    let entry = match approval_mode {
+        ApprovalMode::Interactive(queue) if entries.len() > 1 => {
+            let mut approval = approval;
+            approval.accounts = entries
+                .iter()
+                .map(|entry| AccountChoice {
+                    id: entry.entry_id.clone(),
+                    username: entry.username.clone(),
+                })
+                .collect();
+            drop(entries);
+            let Some(choice) = ask_for_approval(queue, approval, deadline)
+                .await
+                .filter(|choice| choice.decision == ApprovalDecision::Approve)
+                .and_then(|choice| choice.account_id)
+            else {
+                return Ok(FillResponse::rejected(
+                    req.request_id,
+                    FillStatus::Denied,
+                    Some("account selection denied".into()),
+                )?);
+            };
+            lookup()
+                .await?
+                .into_iter()
+                .find(|entry| entry.entry_id == choice)
+        }
+        _ => entries.into_iter().next(),
     };
     let Some(mut entry) = entry else {
         return Ok(FillResponse::rejected(
@@ -309,4 +336,19 @@ async fn process_fill_request(
         max_use_ttl_ms: MAX_CREDENTIAL_TTL_MS,
     };
     Ok(FillResponse::approved(req.request_id, cred)?)
+}
+
+async fn ask_for_approval(
+    queue: &ApprovalQueue,
+    input: PendingApprovalInput,
+    deadline: tokio::time::Instant,
+) -> Option<ApprovalSelection> {
+    let (id, receiver) = queue.enqueue(input).await;
+    match tokio::time::timeout_at(deadline, receiver).await {
+        Ok(Ok(selection)) => Some(selection),
+        _ => {
+            queue.cancel(&id).await;
+            None
+        }
+    }
 }

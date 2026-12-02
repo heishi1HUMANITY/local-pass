@@ -53,6 +53,8 @@ const hostBadge = document.getElementById("host-badge") as HTMLSpanElement;
 const pcMeta = document.getElementById("pc-meta") as HTMLParagraphElement;
 const tabOriginEl = document.getElementById("tab-origin") as HTMLDivElement;
 const idnBadge = document.getElementById("idn-badge") as HTMLSpanElement;
+const fillPhonePicker = document.getElementById("fill-phone-picker") as HTMLLabelElement;
+const fillPhoneId = document.getElementById("fill-phone-id") as HTMLSelectElement;
 const fillBtn = document.getElementById("fill-btn") as HTMLButtonElement;
 const totpBtn = document.getElementById("totp-btn") as HTMLButtonElement;
 const fillStatusEl = document.getElementById("fill-status") as HTMLParagraphElement;
@@ -111,6 +113,13 @@ function stopPairingUi(): void {
 }
 
 function renderDevices(devices: DeviceInfo[]): void {
+  const selected = fillPhoneId.value;
+  fillPhoneId.replaceChildren(new Option("Most recent phone", ""));
+  for (const device of devices) {
+    fillPhoneId.add(new Option(device.phone_name, device.phone_id));
+  }
+  fillPhoneId.value = devices.some((device) => device.phone_id === selected) ? selected : "";
+  fillPhonePicker.classList.toggle("hidden", devices.length < 2);
   devicesListEl.textContent = "";
 
   if (devices.length === 0) {
@@ -320,6 +329,7 @@ async function requestFill(action: FillAction): Promise<void> {
   const res = await sendBg<{ filledFields: number; origin: string }>({
     type: "LOCALPASS_FILL_ACTIVE_TAB",
     action,
+    ...(fillPhoneId.value ? { phoneId: fillPhoneId.value } : {}),
   });
 
   if (!res.ok) {
