@@ -2,6 +2,7 @@ package com.localpass.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
@@ -42,6 +43,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.localpass.app.crypto.BackupCrypto
 import com.localpass.app.crypto.VaultCrypto
+import com.localpass.app.crypto.isUnavailableVaultKey
 import com.localpass.app.crypto.zeroize
 import com.localpass.app.protocol.CborCodec
 import com.localpass.app.protocol.CredentialPayload
@@ -51,6 +53,7 @@ import com.localpass.app.protocol.FillStatus
 import com.localpass.app.ui.ApprovalGateScreen
 import com.localpass.app.ui.BackupRestoreScreen
 import com.localpass.app.ui.QrPairingScreen
+import com.localpass.app.ui.VaultRecoveryDialog
 import com.localpass.app.ui.VaultScreen
 import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PendingPairingHandshake
@@ -59,10 +62,15 @@ import com.localpass.app.vault.VaultEntryMetadata
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import javax.crypto.Cipher
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class MainActivity : FragmentActivity() {
     private val model by lazy { ViewModelProvider(this)[MainViewModel::class.java] }
@@ -79,6 +87,10 @@ class MainActivity : FragmentActivity() {
     )
     private var accountSelection by mutableStateOf<AccountSelection?>(null)
     private var pickingBackupFile = false
+    private var vaultOperation by mutableStateOf<Job?>(null)
+    private val vaultOperationInProgress get() = vaultOperation?.isActive == true
+    private var recoverableWrap by mutableStateOf<VaultRepository.DeviceWrap?>(null)
+    private var recoveryFileUri by mutableStateOf<Uri?>(null)
 
     private var activeTab by mutableIntStateOf(0)
     private var pairedPcs by mutableStateOf<List<PairedPcRecord>>(emptyList())
@@ -98,6 +110,10 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) LocalPassListenerService.setEnabled(this, true)
+    }
+
+    private val recoveryFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (recoverableWrap != null) recoveryFileUri = uri
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -175,6 +191,10 @@ class MainActivity : FragmentActivity() {
                                 entries = vault.entries,
                                 statusMessage = statusMessage,
                                 onUnlockVault = { triggerVaultUnlockOrInit() },
+                                vaultOperationInProgress = vaultOperationInProgress,
+                                onRecoverVault = recoverableWrap?.let {
+                                    { recoveryFilePicker.launch(arrayOf("*/*")) }
+                                },
                                 onLockVault = {
                                     runtime.lockVault()
                                     statusMessage = "Vault locked."
@@ -245,6 +265,12 @@ class MainActivity : FragmentActivity() {
                             )
                         }
                     }
+                    recoveryFileUri?.let { uri ->
+                        VaultRecoveryDialog(
+                            onDismiss = { recoveryFileUri = null },
+                            onRestore = { keyText, passphrase -> recoverVault(uri, keyText, passphrase) }
+                        )
+                    }
                 }
             }
         }
@@ -276,6 +302,8 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        recoveryFileUri = null
+        vaultOperation?.cancel()
         runtime.hideUi(isChangingConfigurations, pickingBackupFile)
         super.onStop()
     }
@@ -293,13 +321,18 @@ class MainActivity : FragmentActivity() {
     private fun handleApproveFill(session: PendingApprovalSession) {
         if (pendingApproval !== session || !session.deferred.isActive || biometricsInProgress === session) return
         val requestId = session.request.requestId
-        val wrappedDek = vaultRepository.readWrappedDek()
-        if (wrappedDek == null) {
-            session.deferred.complete(FillResponse(requestId, FillStatus.NOT_FOUND, error = "Vault not initialized"))
+        if (vaultOperationInProgress) {
+            session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = "Vault operation in progress"))
             return
         }
-        val cipher = try {
-            keystoreManager.createUnwrapCipher(wrappedDek)
+        val (deviceWrap, key, cipher) = try {
+            val wrap = vaultRepository.readDeviceWrap()
+            if (wrap == null) {
+                session.deferred.complete(FillResponse(requestId, FillStatus.NOT_FOUND, error = "Vault not initialized"))
+                return
+            }
+            val vaultKey = keystoreManager.forVaultKey(wrap.keyId)
+            Triple(wrap, vaultKey, vaultKey.createUnwrapCipher(wrap.bytes))
         } catch (_: Exception) {
             session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = "Vault key unavailable"))
             return
@@ -314,7 +347,7 @@ class MainActivity : FragmentActivity() {
                 lifecycleScope.launch {
                     try {
                         if (pendingApproval !== session || !session.deferred.isActive) return@launch
-                        val dek = keystoreManager.unwrapDek(activated, wrappedDek)
+                        val dek = key.unwrapDek(activated, deviceWrap.bytes)
                         try {
                             session.deferred.complete(selectAndRelease(session, dek))
                         } finally {
@@ -391,49 +424,117 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun triggerVaultUnlockOrInit() {
-        if (!vaultRepository.isInitialized()) {
-            keystoreManager.ensureDeviceKek(invalidatedByBiometricEnrollment = true)
-            val cipher = keystoreManager.createWrapCipher()
-            authenticateBiometric(
-                title = "Initialize LocalPass Vault",
-                subtitle = "Protect your vault DEK with Strong Biometrics",
-                cipher = cipher,
-                onAuthenticated = { authCipher ->
-                    if (!runtime.visible) return@authenticateBiometric
+        runVaultOperation {
+            val wrap = vaultRepository.readDeviceWrap()
+            try {
+                if (wrap == null) {
+                    keystoreManager.ensureDeviceKek()
+                    val cipher = authenticateVault(
+                        "Initialize LocalPass Vault",
+                        "Protect your vault with strong biometrics",
+                        keystoreManager.createWrapCipher()
+                    )
+                    if (!runtime.visible) return@runVaultOperation
                     val dek = VaultCrypto.generateDek()
                     try {
-                        val wrapped = keystoreManager.wrapDek(authCipher, dek)
-                        vaultRepository.initializeNewVault(dek, wrapped)
-                        runtime.refreshVault()
-                        statusMessage = "Vault initialized."
+                        vaultRepository.initializeNewVault(dek, keystoreManager.wrapDek(cipher, dek))
                     } finally {
                         dek.zeroize()
                     }
-                },
-                onError = { statusMessage = it }
-            )
-        } else {
-            val wrappedDek = vaultRepository.readWrappedDek() ?: return
-            val cipher = keystoreManager.createUnwrapCipher(wrappedDek)
-            authenticateBiometric(
-                title = "Unlock LocalPass Vault",
-                subtitle = "Decrypt zero-knowledge vault index",
-                cipher = cipher,
-                onAuthenticated = { authCipher ->
-                    if (!runtime.visible) return@authenticateBiometric
-                    val dek = keystoreManager.unwrapDek(authCipher, wrappedDek)
+                } else {
+                    val key = keystoreManager.forVaultKey(wrap.keyId)
+                    val cipher = authenticateVault("Unlock LocalPass Vault", "Unlock with strong biometrics",
+                        key.createUnwrapCipher(wrap.bytes))
+                    if (!runtime.visible) return@runVaultOperation
+                    val dek = key.unwrapDek(cipher, wrap.bytes)
                     try {
                         vaultRepository.unlockWithDek(dek)
-                        runtime.refreshVault()
-                        statusMessage = "Vault unlocked."
                     } finally {
                         dek.zeroize()
                     }
-                },
-                onError = { statusMessage = it }
-            )
+                }
+                recoverableWrap = null
+                runtime.refreshVault()
+                statusMessage = if (wrap == null) "Vault initialized." else "Vault unlocked."
+            } catch (error: Exception) {
+                if (wrap == null || !error.isUnavailableVaultKey()) throw error
+                runtime.lockVault()
+                recoverableWrap = wrap
+                statusMessage = "The vault key is unavailable. Restore an encrypted backup to recover your vault."
+            }
         }
     }
+
+    private fun recoverVault(uri: Uri, keyText: String, passphrase: String?) {
+        val previous = recoverableWrap ?: return
+        recoveryFileUri = null
+        runVaultOperation {
+            val snapshot = withContext(Dispatchers.IO) {
+                val recoveryKey = BackupCrypto.decodeRecoveryKey(keyText)
+                try {
+                    val backup = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("Unable to read backup file")
+                    BackupCrypto.restoreBackup(backup, recoveryKey, passphrase)
+                } finally {
+                    recoveryKey.zeroize()
+                }
+            }
+            if (!runtime.visible) return@runVaultOperation
+            val keyId = UUID.randomUUID()
+            val key = keystoreManager.forVaultKey(keyId)
+            var installed = false
+            try {
+                key.ensureDeviceKek()
+                val cipher = authenticateVault("Recover LocalPass Vault", "Authorize a new vault key",
+                    key.createWrapCipher())
+                if (!runtime.visible) return@runVaultOperation
+                val count = withContext(Dispatchers.IO) {
+                    val dek = VaultCrypto.generateDek()
+                    try {
+                        vaultRepository.recoverFromSnapshot(previous, snapshot, dek) {
+                            VaultRepository.DeviceWrap(key.wrapDek(cipher, it), keyId)
+                        }.also {
+                            installed = true
+                            // The stored envelope now points only to the new alias.
+                            runCatching { keystoreManager.forVaultKey(previous.keyId).deleteDeviceKek() }
+                        }
+                    } finally {
+                        dek.zeroize()
+                    }
+                }
+                recoverableWrap = null
+                runtime.refreshVault()
+                statusMessage = "Restored $count entries. Unlock your recovered vault to continue."
+            } finally {
+                if (!installed) runCatching { key.deleteDeviceKek() }
+            }
+        }
+    }
+
+    private fun runVaultOperation(operation: suspend () -> Unit) {
+        if (vaultOperationInProgress || biometricsInProgress != null) return
+        vaultOperation = lifecycleScope.launch {
+            try {
+                operation()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                statusMessage = "Vault operation failed: ${error.message ?: "Vault unavailable"}"
+            } finally {
+                vaultOperation = null
+            }
+        }
+    }
+
+    private suspend fun authenticateVault(title: String, subtitle: String, cipher: Cipher): Cipher =
+        suspendCancellableCoroutine { continuation ->
+            val prompt = authenticateBiometric(title, subtitle, cipher,
+                onAuthenticated = { if (continuation.isActive) continuation.resume(it) },
+                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) })
+            continuation.invokeOnCancellation {
+                ContextCompat.getMainExecutor(this).execute { prompt.cancelAuthentication() }
+            }
+        }
 
     private fun authenticateBiometric(
         title: String,
@@ -441,7 +542,7 @@ class MainActivity : FragmentActivity() {
         cipher: Cipher,
         onAuthenticated: (Cipher) -> Unit,
         onError: (String) -> Unit
-    ) {
+    ): BiometricPrompt {
         val executor = ContextCompat.getMainExecutor(this)
         val prompt = BiometricPrompt(
             this,
@@ -470,6 +571,7 @@ class MainActivity : FragmentActivity() {
             .build()
 
         prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        return prompt
     }
 
     private fun startQrPairing(qrJson: String) {

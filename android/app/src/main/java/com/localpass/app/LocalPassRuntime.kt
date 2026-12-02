@@ -152,7 +152,9 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     private fun readVaultState(): VaultSessionState = VaultSessionState(
         initialized = vaultRepository.isInitialized(),
         unlocked = vaultRepository.isUnlocked(),
-        strongBox = keystore.isStrongBoxBacked(),
+        strongBox = runCatching {
+            keystore.forVaultKey(vaultRepository.readDeviceWrap()?.keyId).isStrongBoxBacked()
+        }.getOrDefault(false),
         entries = if (vaultRepository.isUnlocked()) vaultRepository.listEntries() else emptyList()
     )
 

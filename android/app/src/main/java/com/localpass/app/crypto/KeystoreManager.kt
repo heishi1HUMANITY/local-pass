@@ -8,8 +8,10 @@ import android.security.keystore.KeyInfo
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.ProviderException
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -30,6 +32,15 @@ interface PairingKeyWrapper {
     fun unprotect(ciphertext: ByteArray): ByteArray
 }
 
+class MissingDeviceKekException : InvalidKeyException("Device vault key is missing")
+
+internal fun Class<out Throwable>.isUnavailableVaultKeyType(): Boolean =
+    KeyPermanentlyInvalidatedException::class.java.isAssignableFrom(this) ||
+        MissingDeviceKekException::class.java == this
+
+internal fun Throwable.isUnavailableVaultKey(): Boolean =
+    generateSequence(this) { it.cause }.take(8).any { it.javaClass.isUnavailableVaultKeyType() }
+
 class KeystoreManager(
     private val context: Context,
     private val keyAlias: String = DEFAULT_KEY_ALIAS
@@ -37,6 +48,9 @@ class KeystoreManager(
     private val keyStore: KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply {
         load(null)
     }
+
+    fun forVaultKey(keyId: UUID?): KeystoreManager =
+        if (keyId == null) this else KeystoreManager(context, "$DEFAULT_KEY_ALIAS-$keyId")
 
     fun pairingKeyWrapper(): PairingKeyWrapper = object : PairingKeyWrapper {
         override fun protect(plaintext: ByteArray): ByteArray {
@@ -258,7 +272,7 @@ class KeystoreManager(
     }
 
     private fun requireSecretKey(): SecretKey =
-        getSecretKeyOrNull() ?: error("Device KEK '$keyAlias' is not initialized")
+        getSecretKeyOrNull() ?: throw MissingDeviceKekException()
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"

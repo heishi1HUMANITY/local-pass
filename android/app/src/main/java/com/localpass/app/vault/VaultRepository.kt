@@ -18,6 +18,7 @@ import com.localpass.app.protocol.CanonicalOrigin
 import com.localpass.app.protocol.OriginMatcher
 import com.localpass.app.protocol.OriginValidationResult
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -48,13 +49,13 @@ data class VaultEntrySecret(
  * The index contains independently encrypted per-entry payloads.
  */
 class VaultRepository(private val vaultDir: File) {
+    data class DeviceWrap(val bytes: ByteArray, val keyId: UUID? = null)
     private val vaultFile = File(vaultDir, "vault.enc")
     private val legacyEntriesDir = File(vaultDir, "entries")
     private val legacyWrappedDek = File(vaultDir, "wrapped_dek.bin")
     private val legacyIndex = File(vaultDir, "vault_index.enc")
 
     private data class StoredEntry(val metadata: VaultEntryMetadata, val ciphertext: ByteArray)
-    private data class Envelope(val wrappedDek: ByteArray, val encryptedIndex: ByteArray)
     private var unlockedDek: ByteArray? = null
     private var unlockedEntries = emptyList<StoredEntry>()
 
@@ -69,13 +70,17 @@ class VaultRepository(private val vaultDir: File) {
     fun isUnlocked(): Boolean = unlockedDek != null
 
     @Synchronized
-    fun readWrappedDek(): ByteArray? =
-        if (vaultFile.exists()) readEnvelope().wrappedDek else legacyWrappedDek.takeIf(File::isFile)?.readBytes()
+    fun readDeviceWrap(): DeviceWrap? = if (vaultFile.exists()) {
+        DataInputStream(vaultFile.inputStream().buffered()).use(::readWrapHeader)
+    } else {
+        legacyWrappedDek.takeIf(File::isFile)?.readBytes()?.let { DeviceWrap(it) }
+    }
 
     @Synchronized
     fun initializeNewVault(dek: ByteArray, wrappedDek: ByteArray) {
         require(dek.size == VaultCrypto.KEY_SIZE_BYTES) { "Invalid DEK size" }
-        writeVault(dek, wrappedDek, emptyList())
+        check(!isInitialized()) { "Vault already initialized" }
+        writeVault(dek, DeviceWrap(wrappedDek), emptyList())
         lock()
         unlockedDek = dek.copyOf()
     }
@@ -214,6 +219,42 @@ class VaultRepository(private val vaultDir: File) {
     @Synchronized
     fun importSnapshot(snapshot: BackupVaultSnapshot, merge: Boolean = false): Int {
         val dek = unlockedDek ?: error("Vault must be unlocked to import backup")
+        val imported = encryptSnapshot(dek, snapshot)
+        val updated = if (merge) {
+            val entries = unlockedEntries.associateByTo(linkedMapOf()) { it.metadata.entryId }
+            entries.putAll(imported)
+            entries.values.toList()
+        } else imported.values.toList()
+        persistEntries(dek, updated)
+        return imported.size
+    }
+
+    /**
+     * Installs a complete replacement using one atomic envelope write. Preparing the
+     * import and authorizing its new key happen before changing the active vault.
+     */
+    @Synchronized
+    fun recoverFromSnapshot(
+        expectedWrap: DeviceWrap,
+        snapshot: BackupVaultSnapshot,
+        dek: ByteArray,
+        wrapDek: (ByteArray) -> DeviceWrap
+    ): Int {
+        require(dek.size == VaultCrypto.KEY_SIZE_BYTES) { "Invalid DEK size" }
+        val current = checkNotNull(readDeviceWrap())
+        check(current.keyId == expectedWrap.keyId && current.bytes.contentEquals(expectedWrap.bytes)) {
+            "Vault changed during recovery"
+        }
+        val imported = encryptSnapshot(dek, snapshot)
+        val replacement = wrapDek(dek)
+        require(replacement.keyId != null && replacement.keyId != current.keyId) { "Recovery requires a fresh key" }
+        writeVault(dek, replacement, imported.values.toList())
+        lock()
+        return imported.size
+    }
+
+    private fun encryptSnapshot(dek: ByteArray, snapshot: BackupVaultSnapshot): Map<String, StoredEntry> {
+        require(snapshot.version == 1) { "Unsupported backup snapshot" }
         val imported = linkedMapOf<String, StoredEntry>()
         for (entry in snapshot.entries) {
             validateEntryId(entry.entryId)
@@ -224,13 +265,7 @@ class VaultRepository(private val vaultDir: File) {
             imported[entry.entryId] = encryptEntry(dek, meta,
                 VaultEntrySecret(entry.username, entry.secret, entry.totpSecret))
         }
-        val updated = if (merge) {
-            val entries = unlockedEntries.associateByTo(linkedMapOf()) { it.metadata.entryId }
-            entries.putAll(imported)
-            entries.values.toList()
-        } else imported.values.toList()
-        persistEntries(dek, updated)
-        return imported.size
+        return imported
     }
 
     private fun validateEntryId(id: String) {
@@ -247,13 +282,13 @@ class VaultRepository(private val vaultDir: File) {
 
     private fun loadEntries(dek: ByteArray): List<StoredEntry> {
         if (vaultFile.exists()) {
-            val entries = decryptIndex(dek, readEnvelope().encryptedIndex, legacy = false)
+            val entries = decryptIndex(dek, readEncryptedIndex(), legacy = false)
             removeLegacyFiles()
             return entries
         }
         val wrapped = legacyWrappedDek.takeIf(File::isFile)?.readBytes() ?: return emptyList()
         val entries = if (legacyIndex.exists()) decryptIndex(dek, legacyIndex.readBytes(), legacy = true) else emptyList()
-        writeVault(dek, wrapped, entries)
+        writeVault(dek, DeviceWrap(wrapped), entries)
         removeLegacyFiles()
         return entries
     }
@@ -275,21 +310,34 @@ class VaultRepository(private val vaultDir: File) {
         }
     }
 
-    private fun readEnvelope(): Envelope {
-        val bytes = vaultFile.readBytes()
-        val indexStart = VAULT_MAGIC.size + WRAPPED_KEY_BYTES
-        require(bytes.size >= indexStart + VaultCrypto.NONCE_SIZE_BYTES + VaultCrypto.TAG_SIZE_BYTES &&
-            bytes.copyOfRange(0, VAULT_MAGIC.size).contentEquals(VAULT_MAGIC)) { "Invalid vault file" }
-        return Envelope(bytes.copyOfRange(VAULT_MAGIC.size, indexStart), bytes.copyOfRange(indexStart, bytes.size))
+    private fun readWrapHeader(input: DataInputStream): DeviceWrap {
+        val magic = ByteArray(VAULT_MAGIC.size)
+        input.readFully(magic)
+        val keyId = when {
+            magic.contentEquals(VAULT_MAGIC) -> null
+            magic.contentEquals(RECOVERED_VAULT_MAGIC) -> UUID(input.readLong(), input.readLong())
+            else -> error("Invalid vault file")
+        }
+        val wrapped = ByteArray(WRAPPED_KEY_BYTES)
+        input.readFully(wrapped)
+        return DeviceWrap(wrapped, keyId)
     }
 
+    private fun readEncryptedIndex(): ByteArray =
+        DataInputStream(vaultFile.inputStream().buffered()).use { input ->
+            readWrapHeader(input)
+            input.readBytes().also {
+                require(it.size >= VaultCrypto.NONCE_SIZE_BYTES + VaultCrypto.TAG_SIZE_BYTES) { "Invalid vault file" }
+            }
+        }
+
     private fun persistEntries(dek: ByteArray, entries: List<StoredEntry>) {
-        writeVault(dek, checkNotNull(readWrappedDek()), entries)
+        writeVault(dek, checkNotNull(readDeviceWrap()), entries)
         unlockedEntries = entries
     }
 
-    private fun writeVault(dek: ByteArray, wrapped: ByteArray, entries: List<StoredEntry>) {
-        require(wrapped.size == WRAPPED_KEY_BYTES) { "Invalid wrapped vault key" }
+    private fun writeVault(dek: ByteArray, wrap: DeviceWrap, entries: List<StoredEntry>) {
+        require(wrap.bytes.size == WRAPPED_KEY_BYTES) { "Invalid wrapped vault key" }
         val plain = encodeIndexCbor(entries)
         val encrypted = try {
             VaultCrypto.encryptIndex(dek, plain)
@@ -299,8 +347,15 @@ class VaultRepository(private val vaultDir: File) {
         val temp = File.createTempFile(".vault-", ".tmp", vaultDir)
         try {
             temp.outputStream().use {
-                it.write(VAULT_MAGIC)
-                it.write(wrapped)
+                val keyId = wrap.keyId
+                if (keyId == null) {
+                    it.write(VAULT_MAGIC)
+                } else {
+                    it.write(RECOVERED_VAULT_MAGIC)
+                    it.write(ByteBuffer.allocate(16).putLong(keyId.mostSignificantBits)
+                        .putLong(keyId.leastSignificantBits).array())
+                }
+                it.write(wrap.bytes)
                 it.write(encrypted)
                 it.fd.sync()
             }
@@ -397,6 +452,7 @@ class VaultRepository(private val vaultDir: File) {
 
     companion object {
         private val VAULT_MAGIC = byteArrayOf(0x4c, 0x50, 0x56, 0x41, 1, 0)
+        private val RECOVERED_VAULT_MAGIC = byteArrayOf(0x4c, 0x50, 0x56, 0x41, 2, 0)
         private const val WRAPPED_KEY_BYTES = 60
         /**
          * Generates an RFC 6238 6-digit TOTP code from a Base32-encoded TOTP secret.
