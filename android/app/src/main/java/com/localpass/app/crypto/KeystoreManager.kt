@@ -25,12 +25,73 @@ import javax.crypto.spec.GCMParameterSpec
  *   via [androidx.biometric.BiometricPrompt.CryptoObject].
  * - Supports optional invalidation on new biometric enrollment.
  */
+interface PairingKeyWrapper {
+    fun protect(plaintext: ByteArray): ByteArray
+    fun unprotect(ciphertext: ByteArray): ByteArray
+}
+
 class KeystoreManager(
     private val context: Context,
     private val keyAlias: String = DEFAULT_KEY_ALIAS
 ) {
     private val keyStore: KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply {
         load(null)
+    }
+
+    fun pairingKeyWrapper(): PairingKeyWrapper = object : PairingKeyWrapper {
+        override fun protect(plaintext: ByteArray): ByteArray {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, pairingKey(create = true))
+            cipher.updateAAD(PAIRING_AAD)
+            return cipher.iv + cipher.doFinal(plaintext)
+        }
+
+        override fun unprotect(ciphertext: ByteArray): ByteArray {
+            require(ciphertext.size >= GCM_IV_BYTES + GCM_TAG_BYTES) { "Invalid pairing store" }
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, pairingKey(create = false),
+                GCMParameterSpec(GCM_TAG_BITS, ciphertext, 0, GCM_IV_BYTES))
+            cipher.updateAAD(PAIRING_AAD)
+            return cipher.doFinal(ciphertext, GCM_IV_BYTES, ciphertext.size - GCM_IV_BYTES)
+        }
+    }
+
+    @Synchronized
+    private fun pairingKey(create: Boolean): SecretKey {
+        val existing = keyStore.getEntry(PAIRING_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        val key = existing?.secretKey ?: run {
+            check(create) { "Android Keystore pairing key is missing" }
+            val strongBox = context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+            if (strongBox) {
+                try {
+                    generatePairingKey(true)
+                } catch (_: ProviderException) {
+                    generatePairingKey(false)
+                }
+            } else {
+                generatePairingKey(false)
+            }
+        }
+        val factory = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+        val info = factory.getKeySpec(key, KeyInfo::class.java) as KeyInfo
+        @Suppress("DEPRECATION")
+        check(info.isInsideSecureHardware) { "Pairing key requires hardware-backed Android Keystore" }
+        return key
+    }
+
+    private fun generatePairingKey(strongBox: Boolean): SecretKey {
+        val spec = KeyGenParameterSpec.Builder(
+            PAIRING_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUserAuthenticationRequired(false)
+            .setIsStrongBoxBacked(strongBox)
+            .build()
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).run {
+            init(spec)
+            generateKey()
+        }
     }
 
     fun hasDeviceKek(): Boolean = keyStore.containsAlias(keyAlias)
@@ -201,6 +262,8 @@ class KeystoreManager(
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val PAIRING_KEY_ALIAS = "localpass_pairing_kek_v1"
+        private val PAIRING_AAD = "localpass-pairing-store-v1".toByteArray(Charsets.UTF_8)
         private const val DEFAULT_KEY_ALIAS = "localpass_device_kek_v1"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         const val GCM_IV_BYTES = 12
