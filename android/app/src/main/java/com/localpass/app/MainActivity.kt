@@ -61,6 +61,7 @@ import com.localpass.app.vault.VaultRepository
 import com.localpass.app.vault.VaultEntryMetadata
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -88,7 +89,7 @@ class MainActivity : FragmentActivity() {
     private var accountSelection by mutableStateOf<AccountSelection?>(null)
     private var pickingBackupFile = false
     private var vaultOperation by mutableStateOf<Job?>(null)
-    private val vaultOperationInProgress get() = vaultOperation?.isActive == true
+    private val vaultOperationInProgress get() = vaultOperation != null
     private var recoverableWrap by mutableStateOf<VaultRepository.DeviceWrap?>(null)
     private var recoveryFileUri by mutableStateOf<Uri?>(null)
 
@@ -502,18 +503,21 @@ class MainActivity : FragmentActivity() {
                         dek.zeroize()
                     }
                 }
-                recoverableWrap = null
-                runtime.refreshVault()
                 statusMessage = "Restored $count entries. Unlock your recovered vault to continue."
             } finally {
-                if (!installed) runCatching { key.deleteDeviceKek() }
+                if (installed) {
+                    recoverableWrap = null
+                    runtime.refreshVault()
+                } else {
+                    runCatching { key.deleteDeviceKek() }
+                }
             }
         }
     }
 
     private fun runVaultOperation(operation: suspend () -> Unit) {
         if (vaultOperationInProgress || biometricsInProgress != null) return
-        vaultOperation = lifecycleScope.launch {
+        vaultOperation = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
                 operation()
             } catch (error: CancellationException) {
@@ -524,6 +528,7 @@ class MainActivity : FragmentActivity() {
                 vaultOperation = null
             }
         }
+        vaultOperation?.start()
     }
 
     private suspend fun authenticateVault(title: String, subtitle: String, cipher: Cipher): Cipher =
