@@ -841,23 +841,25 @@ fn verify_vectors(v: &TestVectors) {
 }
 
 #[test]
-fn generate_and_verify_spec_test_vectors() {
+fn verify_spec_test_vectors() {
+    let path = spec_test_vectors_path();
+    let json = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("Could not read {}: {err}", path.display()));
+    let expected: TestVectors = serde_json::from_str(&json).unwrap();
+    let generated = build_vectors();
+    assert_eq!(
+        expected, generated,
+        "Golden vectors changed. For an intentional update, run \
+         cargo test -p localpass-vault --test test_vectors regenerate_spec_test_vectors -- --ignored --exact"
+    );
+    verify_vectors(&expected);
+}
+
+#[test]
+#[ignore = "writes spec/test-vectors.json when explicitly requested"]
+fn regenerate_spec_test_vectors() {
     let generated = build_vectors();
     verify_vectors(&generated);
-
     let json = serde_json::to_string_pretty(&generated).unwrap() + "\n";
-    let path = spec_test_vectors_path();
-
-    let needs_write = match std::fs::read_to_string(&path) {
-        Ok(existing) => existing != json,
-        Err(_) => true,
-    };
-    if needs_write {
-        std::fs::write(&path, &json).unwrap();
-    }
-
-    let disk_json = std::fs::read_to_string(&path).unwrap();
-    let parsed: TestVectors = serde_json::from_str(&disk_json).unwrap();
-    assert_eq!(parsed, generated);
-    verify_vectors(&parsed);
+    std::fs::write(spec_test_vectors_path(), json).unwrap();
 }

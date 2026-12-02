@@ -123,7 +123,6 @@ class MainActivity : FragmentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) window.setHideOverlayWindows(true)
         window.decorView.filterTouchesWhenObscured = true
 
-        pickingBackupFile = savedInstanceState?.getBoolean("pickingBackupFile") ?: false
         pairedPcs = pairingStore.listPairedPcs()
 
         setContent {
@@ -245,7 +244,7 @@ class MainActivity : FragmentActivity() {
                             )
 
                             2 -> BackupRestoreScreen(
-                                isVaultUnlocked = vault.unlocked,
+                                vault = model.vault,
                                 statusMessage = statusMessage,
                                 onFilePickerActive = { active ->
                                     pickingBackupFile = active
@@ -299,6 +298,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        pickingBackupFile = false
         runtime.showUi()
     }
 
@@ -312,11 +312,6 @@ class MainActivity : FragmentActivity() {
     override fun onUserInteraction() {
         super.onUserInteraction()
         runtime.recordInteraction()
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean("pickingBackupFile", pickingBackupFile)
-        super.onSaveInstanceState(outState)
     }
 
     private fun handleApproveFill(session: PendingApprovalSession) {
