@@ -24,6 +24,9 @@ function createMockInput(opts: {
   disabled?: boolean;
   readOnly?: boolean;
   form?: object | null;
+  role?: string;
+  width?: number;
+  opacity?: string;
 }) {
   let rawValue = "";
   let nativeSetterCalls = 0;
@@ -35,8 +38,13 @@ function createMockInput(opts: {
     disabled: Boolean(opts.disabled),
     readOnly: Boolean(opts.readOnly),
     form: opts.form ?? null,
-    ownerDocument: null as unknown as Document,
+    parentElement: null as HTMLElement | null,
+    ownerDocument: {
+      defaultView: { getComputedStyle: () => ({ opacity: opts.opacity ?? "1" }) },
+    } as unknown as Document,
+    getBoundingClientRect: () => ({ width: opts.width ?? 120, height: 30 }),
     getAttribute(name: string) {
+      if (name === "role") return opts.role ?? null;
       if (name === "type") return opts.type;
       if (name === "autocomplete") return opts.autocomplete ?? null;
       return null;
@@ -194,15 +202,32 @@ test("findPasswordInputs skips disabled/readonly and finds preceding username wi
   const hiddenInput = createMockInput({ type: "hidden" });
   const textUser = createMockInput({ type: "text" });
   const activePass = createMockInput({ type: "password" });
-  const doc = createMockDoc([disabledPass, hiddenInput, textUser, activePass]);
+  const hiddenPass = createMockInput({ type: "password", opacity: "0" });
+  const search = createMockInput({ type: "text", role: "searchbox" });
+  const doc = createMockDoc([disabledPass, hiddenInput, search, hiddenPass, textUser, activePass]);
+  activePass.parentElement = {
+    tagName: "DIV",
+    matches: () => false,
+    querySelectorAll: () => [textUser, activePass],
+  } as unknown as HTMLElement;
 
   const found = findPasswordInputs(doc);
   assert.equal(found.length, 1);
   assert.equal(found[0], activePass as unknown as HTMLInputElement);
 
-  const matchedUser = findAssociatedUsernameInput(
-    doc,
-    activePass as unknown as HTMLInputElement
-  );
+  const matchedUser = findAssociatedUsernameInput(activePass as unknown as HTMLInputElement);
   assert.equal(matchedUser, textUser as unknown as HTMLInputElement);
+});
+
+test("for a formless password, username lookup stays within the local container", () => {
+  const password = createMockInput({ type: "password" });
+  const localSearch = createMockInput({ type: "text", role: "searchbox" });
+  const hiddenUsername = createMockInput({ type: "text", width: 0 });
+  const section = {
+    tagName: "SECTION",
+    matches: () => true,
+    querySelectorAll: () => [localSearch, hiddenUsername, password],
+  };
+  password.parentElement = section as unknown as HTMLElement;
+  assert.equal(findAssociatedUsernameInput(password as unknown as HTMLInputElement), null);
 });

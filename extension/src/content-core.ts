@@ -9,8 +9,25 @@ export interface InputSetterContext {
   valueSetter?: (this: HTMLInputElement, v: string) => void;
 }
 
+export function isInputVisible(input: HTMLInputElement): boolean {
+  const view = input.ownerDocument?.defaultView;
+  for (let node: HTMLElement | null = input; node; node = node.parentElement) {
+    if (node.hidden) return false;
+    const style = view?.getComputedStyle(node);
+    if (style && (style.display === "none" || style.visibility === "hidden" ||
+        style.visibility === "collapse" || Number(style.opacity || "1") === 0)) {
+      return false;
+    }
+  }
+  if (typeof input.getBoundingClientRect === "function") {
+    const { width, height } = input.getBoundingClientRect();
+    return width >= 20 && height >= 10;
+  }
+  return true;
+}
+
 function isFillableInput(el: HTMLInputElement): boolean {
-  if (el.disabled || el.readOnly) return false;
+  if (el.disabled || el.readOnly || !isInputVisible(el)) return false;
   const type = (el.getAttribute("type") ?? el.type ?? "text").toLowerCase();
   if (
     type === "hidden" ||
@@ -30,7 +47,9 @@ function isFillableInput(el: HTMLInputElement): boolean {
 function isUsernameCandidate(el: HTMLInputElement): boolean {
   if (!isFillableInput(el)) return false;
   const type = (el.getAttribute("type") ?? el.type ?? "text").toLowerCase();
-  if (type === "password") return false;
+  if (type === "password" || type === "search" ||
+      el.getAttribute("role")?.toLowerCase() === "searchbox" ||
+      el.closest?.('header, [role="search"]')) return false;
   const autocomplete = (el.getAttribute("autocomplete") ?? "").toLowerCase();
   if (
     autocomplete === "username" ||
@@ -59,15 +78,32 @@ export function findPasswordInputs(doc: Document): HTMLInputElement[] {
  * Finds the best username/email input associated with a given password input.
  */
 export function findAssociatedUsernameInput(
-  doc: Document,
   passwordInput: HTMLInputElement
 ): HTMLInputElement | null {
-  const scope: ParentNode = passwordInput.form ?? doc;
-  const allInputs = Array.from(scope.querySelectorAll("input"));
+  if (passwordInput.form) {
+    return findUsernameInScope(Array.from(passwordInput.form.elements ?? passwordInput.form.querySelectorAll("input"))
+      .filter((element): element is HTMLInputElement => element.tagName?.toLowerCase() === "input" || !element.tagName), passwordInput);
+  }
+  let node = passwordInput.parentElement;
+  for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
+    const semantic = node.matches('[role="dialog"], [role="form"], main, section, article');
+    if (!semantic && node.tagName !== "DIV") continue;
+    const inputs = Array.from(node.querySelectorAll("input")).filter((input) => input.form === null);
+    const candidate = findUsernameInScope(inputs, passwordInput);
+    if (candidate || semantic) return candidate;
+  }
+  return null;
+}
+
+function findUsernameInScope(
+  allInputs: HTMLInputElement[],
+  passwordInput: HTMLInputElement
+): HTMLInputElement | null {
   const pwIdx = allInputs.indexOf(passwordInput);
+  if (pwIdx < 0) return null;
 
   // Prefer inputs appearing before the password field inside the same scope.
-  const preceding = pwIdx >= 0 ? allInputs.slice(0, pwIdx) : allInputs;
+  const preceding = allInputs.slice(0, pwIdx);
   for (let i = preceding.length - 1; i >= 0; i--) {
     const candidate = preceding[i];
     if (!candidate) continue;
@@ -183,10 +219,7 @@ export function injectCredentialsIntoDom(
     let filledFields = 0;
 
     if (message.username) {
-      const usernameInput = findAssociatedUsernameInput(
-        params.doc,
-        targetPassword
-      );
+      const usernameInput = findAssociatedUsernameInput(targetPassword);
       if (usernameInput) {
         setNativeInputValue(usernameInput, message.username, params.ctx);
         filledFields += 1;
