@@ -1,14 +1,14 @@
 package com.localpass.app.protocol
 
-import co.nstant.in.cbor.CborDecoder
-import co.nstant.in.cbor.CborEncoder
-import co.nstant.in.cbor.model.ByteString
-import co.nstant.in.cbor.model.DataItem
-import co.nstant.in.cbor.model.Map as CborMap
-import co.nstant.in.cbor.model.SimpleValue
-import co.nstant.in.cbor.model.SimpleValueType
-import co.nstant.in.cbor.model.UnicodeString
-import co.nstant.in.cbor.model.UnsignedInteger
+import co.nstant.`in`.cbor.CborDecoder
+import co.nstant.`in`.cbor.CborEncoder
+import co.nstant.`in`.cbor.model.ByteString
+import co.nstant.`in`.cbor.model.DataItem
+import co.nstant.`in`.cbor.model.Map as CborMap
+import co.nstant.`in`.cbor.model.SimpleValue
+import co.nstant.`in`.cbor.model.SimpleValueType
+import co.nstant.`in`.cbor.model.UnicodeString
+import co.nstant.`in`.cbor.model.UnsignedInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -366,7 +366,7 @@ object CborCodec {
 
     private fun encodeMap(map: CborMap): ByteArray {
         val baos = ByteArrayOutputStream()
-        CborEncoder(baos).encode(listOf<DataItem>(map))
+        CborEncoder(baos).nonCanonical().encode(listOf<DataItem>(map))
         return baos.toByteArray()
     }
 

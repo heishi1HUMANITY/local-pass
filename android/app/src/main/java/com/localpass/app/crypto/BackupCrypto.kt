@@ -1,16 +1,16 @@
 package com.localpass.app.crypto
 
-import co.nstant.in.cbor.CborBuilder
-import co.nstant.in.cbor.CborDecoder
-import co.nstant.in.cbor.CborEncoder
-import co.nstant.in.cbor.model.Array as CborArray
-import co.nstant.in.cbor.model.ByteString
-import co.nstant.in.cbor.model.DataItem
-import co.nstant.in.cbor.model.Map as CborMap
-import co.nstant.in.cbor.model.SimpleValue
-import co.nstant.in.cbor.model.SimpleValueType
-import co.nstant.in.cbor.model.UnicodeString
-import co.nstant.in.cbor.model.UnsignedInteger
+import co.nstant.`in`.cbor.CborBuilder
+import co.nstant.`in`.cbor.CborDecoder
+import co.nstant.`in`.cbor.CborEncoder
+import co.nstant.`in`.cbor.model.Array as CborArray
+import co.nstant.`in`.cbor.model.ByteString
+import co.nstant.`in`.cbor.model.DataItem
+import co.nstant.`in`.cbor.model.Map as CborMap
+import co.nstant.`in`.cbor.model.SimpleValue
+import co.nstant.`in`.cbor.model.SimpleValueType
+import co.nstant.`in`.cbor.model.UnicodeString
+import co.nstant.`in`.cbor.model.UnsignedInteger
 import org.bouncycastle.crypto.digests.Blake2sDigest
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
@@ -442,7 +442,7 @@ object BackupCrypto {
 
     private fun encodeCbor(items: List<DataItem>): ByteArray {
         val baos = ByteArrayOutputStream()
-        CborEncoder(baos).encode(items)
+        CborEncoder(baos).nonCanonical().encode(items)
         return baos.toByteArray()
     }
 
