@@ -52,26 +52,6 @@ import com.localpass.app.crypto.BackupCrypto
 import com.localpass.app.crypto.zeroize
 import kotlinx.coroutines.flow.StateFlow
 
-private class BackupDraft {
-    var generatedRecoveryKeyDisplay by mutableStateOf<String?>(null)
-    var exportPassphrase by mutableStateOf("")
-    var importRecoveryKeyInput by mutableStateOf("")
-    var importPassphrase by mutableStateOf("")
-    var mergeEntries by mutableStateOf(false)
-
-    fun clear() {
-        generatedRecoveryKeyDisplay = null
-        exportPassphrase = ""
-        importRecoveryKeyInput = ""
-        importPassphrase = ""
-        mergeEntries = false
-    }
-}
-
-private enum class BackupPicker { Export, Import }
-
-private data class PendingBackupPicker(val kind: BackupPicker, val session: VaultUnlockSession)
-
 /**
  * Offline Encrypted Backup (`LPBK\x01\x00`) & Recovery Key management screen
  * using Android Storage Access Framework (SAF) for user-controlled export/import.
@@ -91,26 +71,26 @@ internal fun BackupRestoreScreen(
 
     val vaultState by vault.collectAsState()
     val session = vaultState.unlockSession
-    val draft = remember(session) { BackupDraft() }
+    val draft = remember(session) { BackupDraft(session) }
     var pendingPicker by remember { mutableStateOf<PendingBackupPicker?>(null) }
 
     // The idle timer can lock the vault while the document picker covers this activity.
     LaunchedEffect(vault, draft) {
         vault.collect { state ->
-            if (state.unlockSession !== session) draft.clear()
+            draft.clearIfSessionEnded(state.unlockSession)
         }
     }
     DisposableEffect(draft) {
         onDispose { draft.clear() }
     }
 
-    fun sessionIsCurrent() = session != null && session === vault.value.unlockSession
+    fun sessionIsCurrent() = draft.belongsTo(vault.value.unlockSession)
 
     fun takePickerResult(kind: BackupPicker): Boolean {
         val picker = pendingPicker ?: return false
         if (picker.kind != kind) return false
         pendingPicker = null
-        return sessionIsCurrent() && picker.session === session
+        return picker.canComplete(draft, vault.value.unlockSession)
     }
 
     fun launchPicker(kind: BackupPicker, currentSession: VaultUnlockSession, launch: () -> Unit) {
