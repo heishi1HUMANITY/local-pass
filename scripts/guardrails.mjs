@@ -250,6 +250,10 @@ function checkAndroidInvariants() {
   const mainActivityPath = path.join(ROOT, "android", "app", "src", "main", "java", "com", "localpass", "app", "MainActivity.kt");
   if (fs.existsSync(mainActivityPath)) {
     const kt = fs.readFileSync(mainActivityPath, "utf8");
+    if (!/FLAG_SECURE/.test(kt)) {
+      addViolation("LP-SEC-002", mainActivityPath, 1, "FLAG_SECURE is required.",
+        "Protect the approval and vault UI with WindowManager.LayoutParams.FLAG_SECURE.");
+    }
     if (!/BiometricPrompt\.CryptoObject/.test(kt)) {
       addViolation(
         "LP-SEC-002",
@@ -259,6 +263,13 @@ function checkAndroidInvariants() {
         "Pass CryptoObject(cipher) into BiometricPrompt.authenticate(...) so DEK unwrap requires TEE/StrongBox proof."
       );
     }
+  }
+  const pairingPath = path.join(ROOT, "android", "app", "src", "main", "java", "com", "localpass", "app", "vault", "PairingStore.kt");
+  const pairing = fs.readFileSync(pairingPath, "utf8");
+  if (!pairing.includes('"pairing_store.enc"') || !/wrapper\.protect\(plaintext\)/.test(pairing) ||
+      /\blegacyFile\.write(?:Text|Bytes)\(/.test(pairing)) {
+    addViolation("LP-SEC-002", pairingPath, 1, "Pairing store must be encrypted before writing.",
+      "Write only the protected pairing data and read the plaintext format solely for migration.");
   }
 }
 
