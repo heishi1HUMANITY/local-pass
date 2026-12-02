@@ -448,7 +448,8 @@ object NoiseCrypto {
     }
 }
 
-class NoiseCipherState(private var key: ByteArray? = null) {
+class NoiseCipherState(initialKey: ByteArray? = null) {
+    private var key: ByteArray? = initialKey?.copyOf()
     private var nonce: Long = 0L
 
     val hasKey: Boolean get() = key != null
@@ -524,11 +525,12 @@ private class NoiseSymmetricState(protocolName: String) {
 
     fun split(): Pair<NoiseCipherState, NoiseCipherState> {
         val (k1, k2) = NoiseCrypto.hkdf2(ck, ByteArray(0))
-        val c1 = NoiseCipherState(k1)
-        val c2 = NoiseCipherState(k2)
-        k1.zeroize()
-        k2.zeroize()
-        return c1 to c2
+        return try {
+            NoiseCipherState(k1) to NoiseCipherState(k2)
+        } finally {
+            k1.zeroize()
+            k2.zeroize()
+        }
     }
 
     fun zeroize() {
