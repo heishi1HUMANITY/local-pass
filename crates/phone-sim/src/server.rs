@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::approval_ui::{
     start_approval_ui_server, ApprovalDecision, ApprovalQueue, PendingApprovalInput,
@@ -215,41 +215,7 @@ async fn process_fill_request(
         }
     };
 
-    // 3. Lookup credential in unlocked vault
-    let mut matched_entry = {
-        let guard = state.lock().await;
-        let vault = guard.open_unlocked_vault()?;
-        let entries =
-            vault.lookup_origin(&req.origin, &req.top_level_origin, allow_dev_localhost)?;
-        entries.into_iter().next()
-    };
-
-    let Some(mut entry) = matched_entry.take() else {
-        return Ok(FillResponse::rejected(
-            req.request_id,
-            FillStatus::NotFound,
-            Some(format!("no credential stored for {}", canon.canonical)),
-        )?);
-    };
-
-    let secret_opt = match req.action {
-        FillAction::Login => Some(std::mem::take(&mut entry.secret)),
-        FillAction::Totp => entry.totp_secret.take(),
-    };
-
-    let Some(mut secret_val) = secret_opt else {
-        entry.zeroize();
-        return Ok(FillResponse::rejected(
-            req.request_id,
-            FillStatus::NotFound,
-            Some(format!("no TOTP secret stored for {}", canon.canonical)),
-        )?);
-    };
-
-    let username = std::mem::take(&mut entry.username);
-    entry.zeroize();
-
-    // 4. Approval Gate
+    // Prompt before opening the vault or looking up any account.
     let decision = match approval_mode {
         ApprovalMode::AutoApprove => ApprovalDecision::Approve,
         ApprovalMode::AutoDeny => ApprovalDecision::Deny,
@@ -264,7 +230,6 @@ async fn process_fill_request(
                     origin: canon.canonical.clone(),
                     top_level_origin: req.top_level_origin.clone(),
                     action: action_label.to_string(),
-                    username: username.clone(),
                     idn_warning: canon.idn_warning,
                     raw_host: canon.ascii_host.clone(),
                 })
@@ -281,7 +246,6 @@ async fn process_fill_request(
     };
 
     if decision != ApprovalDecision::Approve {
-        secret_val.zeroize();
         return Ok(FillResponse::rejected(
             req.request_id,
             FillStatus::Denied,
@@ -289,9 +253,48 @@ async fn process_fill_request(
         )?);
     }
 
+    let entry = {
+        let guard = state.lock().await;
+        let vault = guard.open_unlocked_vault()?;
+        vault
+            .lookup_origin(&req.origin, &req.top_level_origin, allow_dev_localhost)?
+            .into_iter()
+            .find(|entry| req.action == FillAction::Login || entry.totp_secret.is_some())
+    };
+    let Some(mut entry) = entry else {
+        return Ok(FillResponse::rejected(
+            req.request_id,
+            FillStatus::NotFound,
+            None,
+        )?);
+    };
+
+    let (username, secret) = match req.action {
+        FillAction::Login => (
+            std::mem::take(&mut entry.username),
+            std::mem::take(&mut entry.secret),
+        ),
+        FillAction::Totp => {
+            let seed = Zeroizing::new(entry.totp_secret.take().expect("matched TOTP entry"));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let code = match localpass_vault::generate_totp_code(&seed, now) {
+                Ok(code) => code,
+                Err(_) => {
+                    return Ok(FillResponse::rejected(
+                        req.request_id,
+                        FillStatus::NotFound,
+                        None,
+                    )?)
+                }
+            };
+            (String::new(), code)
+        }
+    };
     let cred = Credential {
         username,
-        secret: secret_val,
+        secret,
         max_use_ttl_ms: MAX_CREDENTIAL_TTL_MS,
     };
     Ok(FillResponse::approved(req.request_id, cred)?)

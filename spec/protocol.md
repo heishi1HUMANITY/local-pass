@@ -126,6 +126,8 @@ All CBOR maps MUST use **text string keys** (`tstr`) for unambiguous cross-langu
 }
 ```
 
+For a TOTP request, the approved credential contains only a six-digit RFC 6238 code (HMAC-SHA1, 30-second step) as its secret and an empty username. The Base32 seed stays on the phone.
+
 ---
 
 ## 4. Native Messaging JSON Protocol (Extension <-> PC Native Helper)

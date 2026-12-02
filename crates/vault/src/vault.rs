@@ -367,6 +367,9 @@ impl Vault {
         if !self.is_unlocked() {
             return Err(VaultError::Locked);
         }
+        if let Some(secret) = &new_entry.totp_secret {
+            crate::totp::decode_totp_secret(secret)?;
+        }
         let canon = OriginValidator::new(true).canonicalize(&new_entry.origin)?;
         let now = now_unix_secs();
         let entry = VaultEntry {
@@ -390,6 +393,9 @@ impl Vault {
     pub fn upsert_entry(&mut self, mut entry: VaultEntry) -> Result<(), VaultError> {
         if !self.is_unlocked() {
             return Err(VaultError::Locked);
+        }
+        if let Some(secret) = &entry.totp_secret {
+            crate::totp::decode_totp_secret(secret)?;
         }
         let canon = OriginValidator::new(true).canonicalize(&entry.origin)?;
         entry.origin = canon.canonical;

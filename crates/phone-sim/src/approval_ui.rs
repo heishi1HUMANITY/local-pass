@@ -1,9 +1,12 @@
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
+use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
@@ -21,7 +24,6 @@ pub struct PendingApprovalInput {
     pub origin: String,
     pub top_level_origin: String,
     pub action: String,
-    pub username: String,
     pub idn_warning: bool,
     pub raw_host: String,
 }
@@ -33,7 +35,6 @@ pub struct PendingApprovalView {
     pub origin: String,
     pub top_level_origin: String,
     pub action: String,
-    pub username: String,
     pub idn_warning: bool,
     pub raw_host: String,
 }
@@ -72,7 +73,6 @@ impl ApprovalQueue {
                 origin: input.origin,
                 top_level_origin: input.top_level_origin,
                 action: input.action,
-                username: input.username,
                 idn_warning: input.idn_warning,
                 raw_host: input.raw_host,
             },
@@ -114,16 +114,30 @@ pub async fn start_approval_ui_server(
     bind_addr: SocketAddr,
     queue: ApprovalQueue,
 ) -> Result<SocketAddr> {
+    ensure!(
+        bind_addr.ip().is_loopback(),
+        "Approval UI must bind to a loopback address"
+    );
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let host = Arc::<str>::from(local_addr.to_string());
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let csrf = Arc::<str>::from(format!("{:032x}", u128::from_be_bytes(nonce)));
 
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let q = queue.clone();
+                    let host = Arc::clone(&host);
+                    let csrf = Arc::clone(&csrf);
                     tokio::spawn(async move {
-                        let _ = handle_http_conn(stream, q).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            handle_http_conn(stream, q, &host, &csrf),
+                        )
+                        .await;
                     });
                 }
                 Err(err) => {
@@ -137,25 +151,81 @@ pub async fn start_approval_ui_server(
     Ok(local_addr)
 }
 
-async fn handle_http_conn(mut stream: TcpStream, queue: ApprovalQueue) -> Result<()> {
-    let mut buf = vec![0u8; 16384];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req_str.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("/");
+const MAX_HTTP_SECTION: usize = 16 * 1024;
 
-    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+async fn handle_http_conn(
+    mut stream: TcpStream,
+    queue: ApprovalQueue,
+    expected_host: &str,
+    csrf: &str,
+) -> Result<()> {
+    let mut reader = BufReader::new(&mut stream);
+    let mut headers = Vec::new();
+    {
+        let mut limited = (&mut reader).take(MAX_HTTP_SECTION as u64);
+        loop {
+            let start = headers.len();
+            ensure!(
+                limited.read_until(b'\n', &mut headers).await? != 0,
+                "Incomplete HTTP headers"
+            );
+            ensure!(headers.ends_with(b"\r\n"), "Invalid HTTP header line");
+            if headers.len() - start == 2 {
+                break;
+            }
+        }
+    }
+    let mut lines = std::str::from_utf8(&headers)?.split("\r\n");
+    let mut request = lines.next().unwrap_or_default().split_whitespace();
+    let method = request.next().context("Missing HTTP method")?;
+    let path = request.next().context("Missing HTTP path")?;
+    ensure!(
+        request.next() == Some("HTTP/1.1") && request.next().is_none(),
+        "Invalid HTTP request line"
+    );
+    let mut fields = HashMap::new();
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':').context("Invalid HTTP header")?;
+        ensure!(
+            fields
+                .insert(name.to_ascii_lowercase(), value.trim())
+                .is_none(),
+            "Duplicate HTTP header"
+        );
+    }
+    let same_site = fields
+        .get("sec-fetch-site")
+        .is_none_or(|site| *site == "same-origin");
+    if fields.get("host").copied() != Some(expected_host) || (method == "POST" && !same_site) {
+        return write_http(&mut stream, "403 Forbidden", "text/plain", b"Forbidden").await;
+    }
+    ensure!(
+        !fields.contains_key("transfer-encoding"),
+        "Transfer-Encoding is unsupported"
+    );
+    let body_len = fields
+        .get("content-length")
+        .map_or(Ok(0), |len| len.parse::<usize>())?;
+    if body_len > MAX_HTTP_SECTION {
+        return write_http(
+            &mut stream,
+            "413 Payload Too Large",
+            "text/plain",
+            b"Payload too large",
+        )
+        .await;
+    }
+    let mut body = vec![0; body_len];
+    reader.read_exact(&mut body).await?;
+    let body = std::str::from_utf8(&body)?;
+    let matches_csrf = |value: Option<&str>| {
+        value.is_some_and(|value| bool::from(value.as_bytes().ct_eq(csrf.as_bytes())))
+    };
 
     match (method, path) {
         ("GET", "/") => {
             let pending = queue.list().await;
-            let html = render_html(&pending);
+            let html = render_html(&pending, csrf);
             write_http(
                 &mut stream,
                 "200 OK",
@@ -171,6 +241,13 @@ async fn handle_http_conn(mut stream: TcpStream, queue: ApprovalQueue) -> Result
         }
         ("POST", "/decision") => {
             let params = parse_form(body);
+            let csrf_value = params
+                .iter()
+                .find(|(key, _)| key == "csrf")
+                .map(|(_, value)| value.as_str());
+            if !matches_csrf(csrf_value) {
+                return write_http(&mut stream, "403 Forbidden", "text/plain", b"Forbidden").await;
+            }
             let id = params
                 .iter()
                 .find(|(k, _)| k == "id")
@@ -191,6 +268,15 @@ async fn handle_http_conn(mut stream: TcpStream, queue: ApprovalQueue) -> Result
             stream.write_all(resp.as_bytes()).await?;
         }
         ("POST", "/api/decide") => {
+            let json_request = fields.get("content-type").is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+            });
+            if !json_request || !matches_csrf(fields.get("x-localpass-csrf").copied()) {
+                return write_http(&mut stream, "403 Forbidden", "text/plain", b"Forbidden").await;
+            }
             #[derive(Deserialize)]
             struct ApiDecision {
                 id: String,
@@ -239,39 +325,42 @@ fn parse_form(body: &str) -> Vec<(String, String)> {
     body.split('&')
         .filter_map(|pair| {
             let mut kv = pair.splitn(2, '=');
-            let k = url_decode(kv.next()?);
-            let v = url_decode(kv.next().unwrap_or(""));
+            let k = url_decode(kv.next()?)?;
+            let v = url_decode(kv.next().unwrap_or(""))?;
             Some((k, v))
         })
         .collect()
 }
 
-fn url_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn url_decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'+' => {
-                out.push(' ');
+                out.push(b' ');
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
-                if let Ok(val) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(val as char);
+                if let Some(val) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .ok()
+                    .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                {
+                    out.push(val);
                     i += 3;
                 } else {
-                    out.push('%');
+                    out.push(b'%');
                     i += 1;
                 }
             }
             c => {
-                out.push(c as char);
+                out.push(c);
                 i += 1;
             }
         }
     }
-    out
+    String::from_utf8(out).ok()
 }
 
 fn html_escape(s: &str) -> String {
@@ -282,7 +371,7 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
-fn render_html(pending: &[PendingApprovalView]) -> String {
+fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
     let mut cards = String::new();
     if pending.is_empty() {
         cards.push_str(
@@ -305,8 +394,8 @@ fn render_html(pending: &[PendingApprovalView]) -> String {
   <div class="row"><span class="label">Origin:</span> <code>{origin}</code></div>
   <div class="row"><span class="label">Top-Level:</span> <code>{top}</code></div>
   <div class="row"><span class="label">Action:</span> <span>{action}</span></div>
-  <div class="row"><span class="label">Account:</span> <strong>{user}</strong></div>
   <form method="POST" action="/decision" class="actions">
+    <input type="hidden" name="csrf" value="{csrf}" />
     <input type="hidden" name="id" value="{id}" />
     <button type="submit" name="action" value="approve" class="btn approve">Approve</button>
     <button type="submit" name="action" value="deny" class="btn deny">Deny</button>
@@ -317,7 +406,6 @@ fn render_html(pending: &[PendingApprovalView]) -> String {
                 origin = html_escape(&item.origin),
                 top = html_escape(&item.top_level_origin),
                 action = html_escape(&item.action),
-                user = html_escape(&item.username),
                 id = html_escape(&item.id),
             ));
         }
