@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use url::Url;
 
 use crate::error::ProtocolError;
@@ -148,7 +150,10 @@ impl OriginValidator {
         if request_origin.scheme != entry.scheme || request_origin.port != entry.port {
             return Ok(false);
         }
-        if !is_registrable_domain(&entry.ascii_host) {
+        let Some(entry_domain) = registrable_domain(&entry.ascii_host) else {
+            return Ok(false);
+        };
+        if registrable_domain(&request_origin.ascii_host) != Some(entry_domain) {
             return Ok(false);
         }
         let suffix = format!(".{}", entry.ascii_host);
@@ -165,105 +170,71 @@ pub fn has_punycode_label(ascii_host: &str) -> bool {
 
 /// Checks that `host` is at least an eTLD+1 registrable domain (not an IP, `localhost`, or bare public suffix).
 pub fn is_registrable_domain(host: &str) -> bool {
-    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
-    if trimmed.parse::<IpAddr>().is_ok() {
-        return false;
-    }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-        return false;
-    }
-    let labels: Vec<&str> = lower.split('.').collect();
-    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
-        return false;
-    }
-    if KNOWN_MULTI_LABEL_PUBLIC_SUFFIXES.contains(&lower.as_str()) {
-        return false;
-    }
-    // Reject generic 2-label ccTLD public suffixes such as `co.uk`, `com.au`, `or.jp`, `co.kr`, etc.
-    if labels.len() == 2 && labels[1].len() == 2 && CC_SLD_CATEGORIES.contains(&labels[0]) {
-        return false;
-    }
-    // Reject 3-label public suffixes under known multi-label platforms like `s3.amazonaws.com`
-    // already covered in KNOWN_MULTI_LABEL_PUBLIC_SUFFIXES.
-    true
+    registrable_domain(&host.to_ascii_lowercase()).is_some()
 }
 
-const CC_SLD_CATEGORIES: &[&str] = &[
-    "ac", "co", "com", "ed", "edu", "go", "gov", "gr", "lg", "mil", "ne", "net", "or", "org",
-];
+#[derive(Default)]
+struct PublicSuffixRules {
+    exact: HashSet<String>,
+    wildcard: HashSet<String>,
+    exception: HashSet<String>,
+}
 
-const KNOWN_MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-    "co.uk",
-    "org.uk",
-    "ac.uk",
-    "gov.uk",
-    "ltd.uk",
-    "plc.uk",
-    "me.uk",
-    "com.au",
-    "net.au",
-    "org.au",
-    "edu.au",
-    "gov.au",
-    "co.jp",
-    "ne.jp",
-    "or.jp",
-    "ac.jp",
-    "go.jp",
-    "ed.jp",
-    "gr.jp",
-    "lg.jp",
-    "co.kr",
-    "ne.kr",
-    "or.kr",
-    "re.kr",
-    "pe.kr",
-    "go.kr",
-    "com.cn",
-    "net.cn",
-    "org.cn",
-    "gov.cn",
-    "edu.cn",
-    "com.tw",
-    "org.tw",
-    "net.tw",
-    "com.hk",
-    "org.hk",
-    "com.sg",
-    "com.br",
-    "org.br",
-    "net.br",
-    "co.in",
-    "net.in",
-    "org.in",
-    "co.nz",
-    "org.nz",
-    "co.za",
-    "co.il",
-    "org.il",
-    "com.mx",
-    "com.tr",
-    "com.ar",
-    "com.pl",
-    "github.io",
-    "gitlab.io",
-    "pages.dev",
-    "workers.dev",
-    "herokuapp.com",
-    "appspot.com",
-    "cloudfront.net",
-    "s3.amazonaws.com",
-    "azurewebsites.net",
-    "netlify.app",
-    "vercel.app",
-    "fly.dev",
-    "firebaseapp.com",
-    "web.app",
-    "blogspot.com",
-    "wordpress.com",
-    "eu.org",
-];
+static PUBLIC_SUFFIX_RULES: LazyLock<PublicSuffixRules> = LazyLock::new(|| {
+    let mut rules = PublicSuffixRules::default();
+    for rule in include_str!("../../../spec/public_suffix_list.dat")
+        .lines()
+        .map(str::trim)
+    {
+        if rule.is_empty() || rule.starts_with("//") {
+            continue;
+        }
+        let (target, name) =
+            if let Some(name) = rule.strip_prefix("!.").or_else(|| rule.strip_prefix('!')) {
+                (&mut rules.exception, name)
+            } else if let Some(name) = rule.strip_prefix("*.") {
+                (&mut rules.wildcard, name)
+            } else {
+                (&mut rules.exact, rule)
+            };
+        let url::Host::Domain(ascii) = url::Host::parse(name).expect("valid PSL rule") else {
+            panic!("expected a PSL domain");
+        };
+        target.insert(ascii);
+    }
+    rules
+});
+
+fn registrable_domain(host: &str) -> Option<&str> {
+    if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.split('.').any(str::is_empty)
+    {
+        return None;
+    }
+    let rules = &*PUBLIC_SUFFIX_RULES;
+    let mut previous = None;
+    let mut suffix = host;
+    let mut best = None;
+    loop {
+        let next = suffix.split_once('.').map(|(_, rest)| rest);
+        if rules.exception.contains(suffix) {
+            return Some(suffix);
+        }
+        if best.is_none()
+            && (rules.exact.contains(suffix)
+                || next.is_some_and(|next| rules.wildcard.contains(next))
+                || next.is_none())
+        {
+            best = Some(previous);
+        }
+        let Some(next) = next else { break };
+        previous = Some(suffix);
+        suffix = next;
+    }
+    best.flatten()
+}
 
 #[cfg(test)]
 mod tests {

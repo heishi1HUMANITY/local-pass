@@ -165,7 +165,7 @@ Always:
 
 1. **Canonical Origin Format**:
    - `<scheme>://<ascii_host>[:<non_default_port>]`
-   - Lowercase scheme & ASCII Punycode host (`url` / IDNA), strip trailing slash, reject userinfo (`user:pass@`), reject paths/queries/fragments in origin string, omit default ports (`443` for `https`, `80` for `http`).
+   - Lowercase scheme & ASCII Punycode host (`url` / IDNA), strip trailing slash, reject userinfo (`user:pass@`), reject paths/queries/fragments in origin string, reject a trailing dot in the host, omit default ports (`443` for `https`, `80` for `http`).
 2. **Scheme Policy**:
    - `https` is required by default.
    - `http` is rejected UNLESS `allow_dev_localhost == true` AND host is strictly `localhost` or `127.0.0.1` (and never `0.0.0.0` or LAN IPs).
@@ -179,7 +179,7 @@ Always:
    - `request_id` (16 bytes) MUST be unseen within the replay window (cache TTL >= 60 seconds). Duplicate `request_id` MUST be rejected with `EXPIRED`.
 6. **Domain Matching**:
    - Exact match on canonical `(scheme, ascii_host, port)` is the default.
-   - Optional `allow_subdomains` policy on an entry permits matching `<subdomain>.<entry_host>` ONLY when same scheme, same port, and entry host is at least an eTLD+1 registrable domain (never a bare public suffix).
+   - Optional `allow_subdomains` policy on an entry permits matching `<subdomain>.<entry_host>` ONLY when same scheme, same port, and both hosts have the same registrable domain according to the bundled Public Suffix List, including private rules, wildcards and exceptions.
 
 ---
 
