@@ -1,3 +1,4 @@
+import { domainToASCII } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BackgroundController } from "../src/background-core.js";
@@ -39,8 +40,9 @@ test("property: 250 randomized origin canonicalization & iframe invariants", () 
   for (let i = 0; i < 250; i++) {
     const scheme = schemes[Math.floor(rng() * schemes.length)]!;
     const isPunycode = rng() < 0.35;
-    const baseLabel = randomLabel(rng);
-    const host = `${isPunycode ? "xn--" : ""}${baseLabel}.${tlds[Math.floor(rng() * tlds.length)]!}`;
+    const baseLabel = `a${randomLabel(rng)}`;
+    const label = isPunycode ? domainToASCII(`\u00fc${baseLabel}`) : baseLabel;
+    const host = `${label}.${tlds[Math.floor(rng() * tlds.length)]!}`;
     const hasCustomPort = rng() < 0.4;
     const port = hasCustomPort ? 1024 + Math.floor(rng() * 60000) : null;
     const url =
