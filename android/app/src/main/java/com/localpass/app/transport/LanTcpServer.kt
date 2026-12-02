@@ -71,7 +71,8 @@ class LanTcpServer(
         val transport = FramedStreamTransport(
             input = socket.getInputStream(),
             output = socket.getOutputStream(),
-            closeable = socket
+            closeable = socket,
+            onApprovalWait = { socket.soTimeout = if (it) 65_000 else 10_000 }
         )
         try {
             socket.tcpNoDelay = true

@@ -57,6 +57,7 @@ fun BackupRestoreScreen(
     onExportBackupBytes: (recoveryKey: ByteArray, passphrase: String?) -> ByteArray,
     onImportBackupBytes: (backupBytes: ByteArray, recoveryKey: ByteArray, passphrase: String?, merge: Boolean) -> Int,
     onStatusMessage: (String) -> Unit,
+    onFilePickerActive: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -72,10 +73,14 @@ fun BackupRestoreScreen(
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null) {
+            onFilePickerActive(false)
+            return@rememberLauncherForActivityResult
+        }
         val keyDisplay = generatedRecoveryKeyDisplay
         if (keyDisplay == null) {
             onStatusMessage("Generate a Recovery Key before exporting.")
+            onFilePickerActive(false)
             return@rememberLauncherForActivityResult
         }
         try {
@@ -94,13 +99,18 @@ fun BackupRestoreScreen(
             }
         } catch (e: Exception) {
             onStatusMessage("Backup export failed: ${e.message}")
+        } finally {
+            onFilePickerActive(false)
         }
     }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null) {
+            onFilePickerActive(false)
+            return@rememberLauncherForActivityResult
+        }
         try {
             val rawKey = BackupCrypto.decodeRecoveryKey(importRecoveryKeyInput)
             try {
@@ -119,6 +129,8 @@ fun BackupRestoreScreen(
             }
         } catch (e: Exception) {
             onStatusMessage("Backup restore failed: ${e.message}")
+        } finally {
+            onFilePickerActive(false)
         }
     }
 
@@ -227,7 +239,10 @@ fun BackupRestoreScreen(
                 )
 
                 Button(
-                    onClick = { exportLauncher.launch("localpass-backup.lpbk") },
+                    onClick = {
+                        onFilePickerActive(true)
+                        exportLauncher.launch("localpass-backup.lpbk")
+                    },
                     enabled = isVaultUnlocked && generatedRecoveryKeyDisplay != null,
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -271,7 +286,10 @@ fun BackupRestoreScreen(
                 }
                 Row(modifier = Modifier.fillMaxWidth()) {
                     Button(
-                        onClick = { importLauncher.launch(arrayOf("*/*")) },
+                        onClick = {
+                            onFilePickerActive(true)
+                            importLauncher.launch(arrayOf("*/*"))
+                        },
                         enabled = isVaultUnlocked && importRecoveryKeyInput.isNotBlank(),
                         modifier = Modifier.fillMaxWidth()
                     ) {

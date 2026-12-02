@@ -20,6 +20,7 @@ import java.nio.ByteOrder
 interface ReliableFrameTransport : Closeable {
     suspend fun readFrame(): ByteArray
     suspend fun writeFrame(payload: ByteArray)
+    fun awaitingApproval(active: Boolean) {}
 }
 
 object ProtocolFraming {
@@ -53,7 +54,8 @@ object ProtocolFraming {
 class FramedStreamTransport(
     private val input: InputStream,
     private val output: OutputStream,
-    private val closeable: Closeable? = null
+    private val closeable: Closeable? = null,
+    private val onApprovalWait: (Boolean) -> Unit = {}
 ) : ReliableFrameTransport {
     private val dataInput = DataInputStream(input)
     private val readMutex = Mutex()
@@ -86,6 +88,8 @@ class FramedStreamTransport(
             output.flush()
         }
     }
+
+    override fun awaitingApproval(active: Boolean) = onApprovalWait(active)
 
     override fun close() {
         runCatching { closeable?.close() }

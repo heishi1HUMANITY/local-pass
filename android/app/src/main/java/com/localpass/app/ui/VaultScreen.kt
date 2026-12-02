@@ -49,6 +49,12 @@ fun VaultScreen(
     isStrongBoxBacked: Boolean,
     entries: List<VaultEntryMetadata>,
     statusMessage: String?,
+    backgroundListening: Boolean,
+    experimentalBle: Boolean,
+    allowDevLocalhost: Boolean,
+    onSetBackgroundListening: (Boolean) -> Unit,
+    onSetExperimentalBle: (Boolean) -> Unit,
+    onSetDevLocalhost: (Boolean) -> Unit,
     onUnlockVault: () -> Unit,
     onLockVault: () -> Unit,
     onAddEntry: (origin: String, username: String, password: String, totpSecret: String?, allowSubdomains: Boolean) -> Unit,
@@ -98,6 +104,22 @@ fun VaultScreen(
                         Text("Lock")
                     }
                 }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = backgroundListening, onCheckedChange = onSetBackgroundListening)
+                Text("Listen in background")
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = experimentalBle, onCheckedChange = onSetExperimentalBle)
+                Text("Enable experimental BLE")
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = allowDevLocalhost, onCheckedChange = onSetDevLocalhost)
+                Text("Allow HTTP localhost and 127.0.0.1 for this session")
+            }
+            if (allowDevLocalhost) {
+                Text("Development mode is active.", color = MaterialTheme.colorScheme.error)
             }
 
             if (statusMessage != null) {
