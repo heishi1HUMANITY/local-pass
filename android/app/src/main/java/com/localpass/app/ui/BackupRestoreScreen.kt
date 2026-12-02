@@ -1,5 +1,12 @@
 package com.localpass.app.ui
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -31,9 +38,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -55,7 +60,7 @@ fun BackupRestoreScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
 
     var generatedRecoveryKeyDisplay by remember { mutableStateOf<String?>(null) }
     var exportPassphrase by remember { mutableStateOf("") }
@@ -194,8 +199,18 @@ fun BackupRestoreScreen(
                     )
                     OutlinedButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(generatedRecoveryKeyDisplay!!))
-                            onStatusMessage("Recovery Key copied. Clear clipboard after saving offline.")
+                            val clip = ClipData.newPlainText("LocalPass Recovery Key", generatedRecoveryKeyDisplay!!)
+                            val sensitive = if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE
+                                else "android.content.extra.IS_SENSITIVE"
+                            clip.description.extras = PersistableBundle().apply { putBoolean(sensitive, true) }
+                            clipboard.setPrimaryClip(clip)
+                            val timestamp = clipboard.primaryClipDescription?.timestamp
+                            Handler(Looper.getMainLooper()).postDelayed({
+                                if (timestamp != null && clipboard.primaryClipDescription?.timestamp == timestamp) {
+                                    clipboard.clearPrimaryClip()
+                                }
+                            }, 60_000L)
+                            onStatusMessage("Recovery Key copied.")
                         }
                     ) {
                         Text("Copy Recovery Key")
