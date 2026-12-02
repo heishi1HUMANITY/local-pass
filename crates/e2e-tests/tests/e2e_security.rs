@@ -165,17 +165,30 @@ async fn setup_paired_harness(
     }
 
     let start = pc_svc
-        .handle_request(NativeRequest::StartPair {
-            pc_name: Some("E2E-Workstation".into()),
-            bind_addr: Some("127.0.0.1:0".into()),
-        })
-        .await;
-    assert!(start.ok, "start_pair failed: {:?}", start.error);
-    let qr_payload = start.data["qr_payload"].as_str().unwrap();
-
-    let pair_res = pair_with_pc(&mut phone_state, qr_payload, None)
+        .start_pair_cli(Some("127.0.0.1:0".into()))
         .await
         .unwrap();
+    let confirm = async {
+        let ready = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5000),
+            })
+            .await;
+        assert_eq!(ready.data["stage"], "awaiting_sas");
+        assert!(pc_svc.store().lock().await.devices().is_empty());
+        let decision = pc_svc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: start.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+        assert!(decision.ok);
+    };
+    let (pair_res, ()) = tokio::join!(
+        pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+        confirm
+    );
+    let pair_res = pair_res.unwrap();
     let wait = pc_svc
         .handle_request(NativeRequest::WaitPair {
             timeout_ms: Some(3000),
@@ -215,6 +228,46 @@ async fn setup_paired_harness(
         server,
         endpoint,
     }
+}
+
+fn decode_pairing_svg(svg: &str) -> String {
+    let attribute = |name: &str| -> usize {
+        let marker = format!(r#" {name}=""#);
+        svg.split_once(&marker)
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let width = attribute("width");
+    let height = attribute("height");
+    let mut pixels = vec![255; width * height];
+    let path = svg
+        .split_once(r#" d=""#)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    for rect in path.split('M').skip(1) {
+        let parts: Vec<usize> = rect
+            .split([' ', 'h', 'v', 'H', 'V'])
+            .map(|n| n.parse().unwrap())
+            .collect();
+        for y in parts[1]..parts[1] + parts[3] {
+            pixels[y * width + parts[0]..y * width + parts[0] + parts[2]].fill(0);
+        }
+    }
+    let mut decoder = quircs::Quirc::default();
+    let code = decoder
+        .identify(width, height, &pixels)
+        .next()
+        .unwrap()
+        .unwrap();
+    String::from_utf8(code.decode().unwrap().payload).unwrap()
 }
 
 fn workspace_root() -> PathBuf {
@@ -885,37 +938,59 @@ fn test_4_native_messaging_binary_e2e() {
         }),
     );
     assert!(start_resp.ok, "start_pair failed: {:?}", start_resp.error);
-    let qr_payload = start_resp.data["qr_payload"].as_str().unwrap().to_string();
+    assert!(start_resp.data.get("qr_payload").is_none());
+    let session_id = start_resp.data["session_id"].as_str().unwrap();
+    let qr_payload = decode_pairing_svg(start_resp.data["qr_svg"].as_str().unwrap());
 
-    // 4c. Run `phone-sim pair <qr_payload>` against the live `--pair-worker`
-    let pair_out = Command::new(&phone_sim_bin)
+    let phone_pair = Command::new(&phone_sim_bin)
         .arg("--data-dir")
         .arg(phone_dir.path())
-        .args(["pair", &qr_payload])
-        .output()
-        .expect("run phone-sim pair");
-    assert!(
-        pair_out.status.success(),
-        "phone-sim pair failed: {}",
-        String::from_utf8_lossy(&pair_out.stderr)
-    );
-    let pair_stdout_str = String::from_utf8_lossy(&pair_out.stdout);
-    let phone_sas = pair_stdout_str
-        .lines()
-        .find_map(|line| line.strip_prefix("6-digit SAS: "))
-        .map(str::trim)
-        .expect("phone-sim pair must print 6-digit SAS")
-        .to_string();
+        .args(["pair", &qr_payload, "--yes-trust-sas"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn phone-sim pair");
 
-    // 4d. Send `wait_pair` and `list_devices` over Native Messaging stdin/stdout
-    let wait_resp = send_native_cmd(
+    let ready = send_native_cmd(
         &mut pc_stdin,
         &mut pc_stdout,
         &json!({ "cmd": "wait_pair", "timeout_ms": 5000 }),
     );
-    assert!(wait_resp.ok, "wait_pair failed: {:?}", wait_resp.error);
-    assert_eq!(wait_resp.data["paired"], true);
-    assert_eq!(wait_resp.data["sas"], phone_sas);
+    assert_eq!(ready.data["stage"], "awaiting_sas", "{:?}", ready.error);
+    let decision = send_native_cmd(
+        &mut pc_stdin,
+        &mut pc_stdout,
+        &json!({ "cmd": "confirm_pair", "session_id": session_id, "confirmed": true }),
+    );
+    assert!(decision.ok, "{:?}", decision.error);
+
+    let output = phone_pair.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "phone-sim pair failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let phone_sas = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("6-digit SAS: "))
+        .unwrap();
+    assert_eq!(ready.data["sas"], phone_sas);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = send_native_cmd(
+            &mut pc_stdin,
+            &mut pc_stdout,
+            &json!({ "cmd": "wait_pair" }),
+        );
+        if status.data["stage"] == "paired" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "PC pairing completion was not published"
+        );
+    }
 
     let list_resp = send_native_cmd(
         &mut pc_stdin,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::fill::{execute_fill, FillParams};
 use crate::keystore::PcKeyStore;
@@ -16,8 +16,9 @@ use crate::native_messaging::{
     read_native_frame, write_native_frame, NativeRequest, NativeResponse,
 };
 use crate::pairing::{
-    advertised_endpoint, build_qr_and_init_pending, generate_pairing_params, now_unix_secs,
-    read_pending_pair, run_pairing_listener, DeviceInfoView, StartPairOutcome, WaitPairOutcome,
+    acquire_listener, advertised_endpoint, confirm_pair, generate_pairing_params, init_pair_status,
+    make_pair_qr, read_pair_status, run_pairing_listener, DeviceInfoView, PairWorkerInput,
+    StartPairOutcome,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,16 @@ impl PcHelperService {
                 self.handle_start_pair(pc_name, bind_addr).await
             }
             NativeRequest::WaitPair { timeout_ms } => self.handle_wait_pair(timeout_ms).await,
+            NativeRequest::GetPairStatus => self.handle_pair_status("get_pair_status"),
+            NativeRequest::ConfirmPair {
+                session_id,
+                confirmed,
+            } => match confirm_pair(&self.data_dir, &session_id, confirmed) {
+                Ok(status) => NativeResponse::success("confirm_pair", json!(status)),
+                Err(error) => {
+                    NativeResponse::failure("confirm_pair", error.to_string(), json!(null))
+                }
+            },
             NativeRequest::ListDevices => self.handle_list_devices().await,
             NativeRequest::RemoveDevice { phone_id } => self.handle_remove_device(phone_id).await,
             NativeRequest::Fill {
@@ -133,87 +144,69 @@ impl PcHelperService {
         pc_name: Option<String>,
         bind_addr: Option<String>,
     ) -> NativeResponse {
+        match self.start_pair(pc_name, bind_addr).await {
+            Ok(data) => NativeResponse::success(
+                "start_pair",
+                json!({
+                    "qr_svg": data.qr_svg,
+                    "session_id": data.session_id,
+                    "expires_at": data.expires_at,
+                    "listen_addr": data.listen_addr,
+                }),
+            ),
+            Err(error) => NativeResponse::failure("start_pair", error.to_string(), json!(null)),
+        }
+    }
+
+    pub async fn start_pair_cli(&self, bind_addr: Option<String>) -> Result<StartPairOutcome> {
+        anyhow::ensure!(
+            self.pairing_mode == PairingMode::InProcess,
+            "CLI pairing requires a local listener"
+        );
+        self.start_pair(None, bind_addr).await
+    }
+
+    async fn start_pair(
+        &self,
+        pc_name: Option<String>,
+        bind: Option<String>,
+    ) -> Result<StartPairOutcome> {
         if let Some(name) = pc_name {
-            let mut guard = self.store.lock().await;
-            if let Err(e) = guard.set_pc_name(name) {
-                return NativeResponse::failure("start_pair", e.to_string(), json!(null));
-            }
+            self.store.lock().await.set_pc_name(name)?;
         }
-
-        let bind_target = bind_addr.unwrap_or_else(|| "0.0.0.0:0".to_string());
-        let outcome = match self.pairing_mode {
-            PairingMode::InProcess => self.start_in_process_pair(&bind_target).await,
-            PairingMode::DetachedWorker => self.start_detached_pair(&bind_target).await,
-        };
-
-        match outcome {
-            Ok(data) => NativeResponse::success("start_pair", serde_json::to_value(data).unwrap()),
-            Err(e) => NativeResponse::failure("start_pair", e.to_string(), json!(null)),
+        let input = generate_pairing_params(bind.unwrap_or_else(|| "0.0.0.0:0".into()));
+        match self.pairing_mode {
+            PairingMode::InProcess => {
+                let listener_lock = acquire_listener(&self.data_dir)?;
+                let listener = TcpListener::bind(&input.bind).await?;
+                let endpoint = advertised_endpoint(listener.local_addr()?);
+                let status = init_pair_status(&self.data_dir, &input, endpoint.clone())?;
+                let outcome = make_pair_qr(&*self.store.lock().await, &input, endpoint)?;
+                let dir = self.data_dir.clone();
+                let store = self.store.clone();
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        run_pairing_listener(listener, dir, input, status, store, listener_lock)
+                            .await
+                    {
+                        tracing::debug!("pairing ended: {error}");
+                    }
+                });
+                Ok(outcome)
+            }
+            PairingMode::DetachedWorker => self.start_detached_pair(input).await,
         }
     }
 
-    async fn start_in_process_pair(&self, bind_target: &str) -> Result<StartPairOutcome> {
-        let (session_id, token, expires_at) = generate_pairing_params(None);
-        let listener = TcpListener::bind(bind_target)
-            .await
-            .with_context(|| format!("failed to bind pairing listener on {}", bind_target))?;
-        let listen_addr = advertised_endpoint(listener.local_addr()?);
-
-        let outcome = {
-            let guard = self.store.lock().await;
-            build_qr_and_init_pending(
-                &guard,
-                &self.data_dir,
-                session_id.clone(),
-                token,
-                expires_at,
-                listen_addr.clone(),
-            )?
-        };
-
-        let data_dir = self.data_dir.clone();
-        let store = Arc::clone(&self.store);
-        tokio::spawn(async move {
-            if let Err(err) = run_pairing_listener(
-                listener,
-                data_dir,
-                session_id,
-                token,
-                expires_at,
-                listen_addr,
-                store,
-            )
-            .await
-            {
-                tracing::debug!("pairing listener ended: {}", err);
-            }
-        });
-
-        Ok(outcome)
-    }
-
-    async fn start_detached_pair(&self, bind_target: &str) -> Result<StartPairOutcome> {
-        let (session_id, token, expires_at) = generate_pairing_params(None);
-        let token_b64 =
-            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, token);
-        let exe = std::env::current_exe().context("failed to locate current executable")?;
-
-        let mut cmd = Command::new(exe);
+    async fn start_detached_pair(&self, input: PairWorkerInput) -> Result<StartPairOutcome> {
+        let command = std::env::current_exe().context("failed to locate current executable")?;
+        let mut cmd = Command::new(command);
         cmd.arg("--data-dir")
             .arg(&self.data_dir)
             .arg("--pair-worker")
-            .arg("--worker-session-id")
-            .arg(&session_id)
-            .arg("--worker-token-b64")
-            .arg(&token_b64)
-            .arg("--worker-expires-at")
-            .arg(expires_at.to_string())
-            .arg("--worker-bind")
-            .arg(bind_target)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -221,133 +214,59 @@ impl PcHelperService {
             const DETACHED_PROCESS: u32 = 0x0000_0008;
             cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
         }
-
-        let mut child = cmd
-            .spawn()
-            .context("failed to spawn detached pair worker")?;
-        let stdout = child
+        let mut worker = cmd.spawn().context("failed to start pairing worker")?;
+        {
+            let mut stdin = worker
+                .stdin
+                .take()
+                .context("missing pairing worker stdin")?;
+            let input_json = Zeroizing::new(serde_json::to_vec(&input)?);
+            stdin.write_all(&input_json)?;
+            stdin.write_all(b"\n")?;
+        }
+        let stdout = worker
             .stdout
             .take()
-            .ok_or_else(|| anyhow!("pair worker stdout missing"))?;
-
+            .context("missing pairing worker stdout")?;
         let listen_addr = tokio::task::spawn_blocking(move || -> Result<String> {
-            let mut reader = BufReader::new(stdout);
             let mut line = String::new();
-            reader.read_line(&mut line)?;
-            let v: serde_json::Value = serde_json::from_str(line.trim())
-                .with_context(|| format!("invalid pair worker handshake line: {:?}", line))?;
-            v.get("listen_addr")
-                .and_then(|s| s.as_str())
-                .map(|s| s.to_string())
-                .ok_or_else(|| anyhow!("pair worker did not report listen_addr"))
+            BufReader::new(stdout).read_line(&mut line)?;
+            serde_json::from_str::<String>(line.trim())
+                .context("pairing worker did not report a listening address")
         })
         .await??;
+        make_pair_qr(&*self.store.lock().await, &input, listen_addr)
+    }
 
-        // Drop child handle without waiting; worker exits after pairing or 120s timeout.
-        drop(child);
-
-        let guard = self.store.lock().await;
-        build_qr_and_init_pending(
-            &guard,
-            &self.data_dir,
-            session_id,
-            token,
-            expires_at,
-            listen_addr,
-        )
+    fn handle_pair_status(&self, command: &str) -> NativeResponse {
+        match read_pair_status(&self.data_dir) {
+            Ok(Some(status)) => NativeResponse::success(command, json!(status)),
+            Ok(None) => {
+                NativeResponse::success(command, json!({ "stage": "none", "paired": false }))
+            }
+            Err(error) => NativeResponse::failure(command, error.to_string(), json!(null)),
+        }
     }
 
     async fn handle_wait_pair(&self, timeout_ms: Option<u64>) -> NativeResponse {
-        let max_wait = Duration::from_millis(timeout_ms.unwrap_or(120_000).min(125_000));
-        let deadline = tokio::time::Instant::now() + max_wait;
-
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(timeout_ms.unwrap_or(1_000).min(125_000));
         loop {
-            match read_pending_pair(&self.data_dir) {
-                Ok(Some(state)) => {
-                    if state.paired {
-                        // Reload keystore in case detached pair worker wrote a new device to disk.
-                        if let Ok(reloaded) =
-                            PcKeyStore::load_or_create(&self.data_dir, None, || {
-                                Err(anyhow!("keystore missing during wait_pair reload"))
-                            })
-                        {
-                            let mut guard = self.store.lock().await;
-                            *guard = reloaded;
-                        }
-                        let out = WaitPairOutcome {
-                            paired: true,
-                            phone_id: state.phone_id,
-                            phone_name: state.phone_name,
-                            sas: state.sas,
-                            device: state.device,
-                        };
-                        return NativeResponse::success(
-                            "wait_pair",
-                            serde_json::to_value(out).unwrap(),
-                        );
-                    }
-                    if let Some(err) = state.error {
-                        return NativeResponse::failure(
-                            "wait_pair",
-                            err,
-                            serde_json::to_value(WaitPairOutcome {
-                                paired: false,
-                                phone_id: None,
-                                phone_name: None,
-                                sas: None,
-                                device: None,
-                            })
-                            .unwrap(),
-                        );
-                    }
-                    if now_unix_secs() > state.expires_at {
-                        return NativeResponse::failure(
-                            "wait_pair",
-                            "pairing token expired",
-                            serde_json::to_value(WaitPairOutcome {
-                                paired: false,
-                                phone_id: None,
-                                phone_name: None,
-                                sas: None,
-                                device: None,
-                            })
-                            .unwrap(),
-                        );
-                    }
-                }
-                Ok(None) => {
-                    return NativeResponse::failure(
-                        "wait_pair",
-                        "no active pairing session",
-                        serde_json::to_value(WaitPairOutcome {
-                            paired: false,
-                            phone_id: None,
-                            phone_name: None,
-                            sas: None,
-                            device: None,
-                        })
-                        .unwrap(),
-                    );
-                }
-                Err(e) => {
-                    return NativeResponse::failure("wait_pair", e.to_string(), json!(null));
+            let response = self.handle_pair_status("wait_pair");
+            let stage = response.data["stage"].as_str();
+            if stage == Some("paired") && self.pairing_mode == PairingMode::DetachedWorker {
+                if let Ok(store) = PcKeyStore::load_or_create(&self.data_dir, None, || {
+                    Err(anyhow!("keystore missing"))
+                }) {
+                    *self.store.lock().await = store;
                 }
             }
-
-            if tokio::time::Instant::now() >= deadline {
-                return NativeResponse::success(
-                    "wait_pair",
-                    serde_json::to_value(WaitPairOutcome {
-                        paired: false,
-                        phone_id: None,
-                        phone_name: None,
-                        sas: None,
-                        device: None,
-                    })
-                    .unwrap(),
-                );
+            let waiting = stage == Some("listening")
+                || (stage == Some("awaiting_sas") && response.data["pc_confirmed"].is_boolean());
+            if !response.ok || !waiting || tokio::time::Instant::now() >= deadline {
+                return response;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -422,53 +341,37 @@ pub async fn run_stdio_loop_with_io<R: Read, W: Write>(
     Ok(())
 }
 
-pub fn run_pair_worker(
-    data_dir: &Path,
-    session_id: String,
-    token_b64: String,
-    expires_at: u64,
-    bind_addr: String,
-) -> Result<()> {
-    let raw_token = base64::Engine::decode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        &token_b64,
-    )
-    .context("invalid worker token_b64")?;
-    let token: [u8; 16] = raw_token
-        .try_into()
-        .map_err(|_| anyhow!("worker token must be 16 bytes"))?;
-
+pub fn run_pair_worker(data_dir: &Path) -> Result<()> {
+    let mut input_json = Zeroizing::new(String::new());
+    std::io::stdin()
+        .lock()
+        .take(4096)
+        .read_line(&mut input_json)?;
+    let input: PairWorkerInput = serde_json::from_str(&input_json)?;
+    drop(input_json);
+    let listener_lock = acquire_listener(data_dir)?;
     let store = PcKeyStore::load_or_create(data_dir, None, || {
-        let kp = StaticKeypair::generate()?;
-        Ok((
-            zeroize::Zeroizing::new(*kp.private_bytes()),
-            *kp.public_bytes(),
-        ))
+        let key = StaticKeypair::generate()?;
+        Ok((Zeroizing::new(*key.private_bytes()), *key.public_bytes()))
     })?;
-
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async move {
-        let listener = TcpListener::bind(&bind_addr).await?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let listener = TcpListener::bind(&input.bind).await?;
         let listen_addr = advertised_endpoint(listener.local_addr()?);
-        // Report bound address to parent on first stdout line, then close stdout.
-        writeln!(
-            std::io::stdout().lock(),
-            "{}",
-            json!({ "listen_addr": listen_addr })
-        )?;
-        let _ = std::io::stdout().flush();
-
-        let store = Arc::new(Mutex::new(store));
-        let _ = run_pairing_listener(
+        let status = init_pair_status(data_dir, &input, listen_addr.clone())?;
+        {
+            let mut out = std::io::stdout().lock();
+            serde_json::to_writer(&mut out, &listen_addr)?;
+            writeln!(out)?;
+            out.flush()?;
+        }
+        run_pairing_listener(
             listener,
             data_dir.to_path_buf(),
-            session_id,
-            token,
-            expires_at,
-            listen_addr,
-            store,
+            input,
+            status,
+            Arc::new(Mutex::new(store)),
+            listener_lock,
         )
-        .await;
-        Ok::<(), anyhow::Error>(())
+        .await
     })
 }

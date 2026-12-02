@@ -17,6 +17,11 @@ pub enum NativeRequest {
     WaitPair {
         timeout_ms: Option<u64>,
     },
+    GetPairStatus,
+    ConfirmPair {
+        session_id: String,
+        confirmed: bool,
+    },
     ListDevices,
     RemoveDevice {
         phone_id: String,

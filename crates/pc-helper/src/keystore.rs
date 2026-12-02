@@ -218,6 +218,10 @@ impl PcKeyStore {
             .iter_mut()
             .find(|d| d.phone_id == phone.phone_id)
         {
+            anyhow::ensure!(
+                existing.phone_pub_b64 == phone.phone_pub_b64,
+                "phone ID already registered to a different key; remove it before pairing again"
+            );
             *existing = phone;
         } else {
             self.devices.push(phone);

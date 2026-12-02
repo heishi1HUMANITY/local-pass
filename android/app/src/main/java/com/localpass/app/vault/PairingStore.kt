@@ -1,11 +1,13 @@
 package com.localpass.app.vault
 
 import android.os.Build
+import android.net.InetAddresses
 import com.localpass.app.crypto.PairingKeyWrapper
 import com.localpass.app.crypto.zeroize
 import com.localpass.app.crypto.NoiseCrypto
 import com.localpass.app.crypto.NoiseRole
 import com.localpass.app.crypto.NoiseSession
+import com.localpass.app.crypto.NoiseTransport
 import com.localpass.app.crypto.X25519KeyPair
 import com.localpass.app.protocol.CborCodec
 import com.localpass.app.protocol.PairingQrPayload
@@ -17,6 +19,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.Closeable
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.net.InetSocketAddress
@@ -51,11 +56,19 @@ data class PairedPcRecord(
     }
 }
 
-data class PendingPairingHandshake(
+class PendingPairingHandshake(
     val qrPayload: PairingQrPayload,
     val sas: String,
-    val endpointUsed: String
-)
+    val endpointUsed: String,
+    internal val socket: Socket,
+    internal val transport: FramedStreamTransport,
+    internal val noise: NoiseTransport
+) : Closeable {
+    override fun close() {
+        transport.close()
+        noise.zeroize()
+    }
+}
 
 /**
  * Persists the Phone's identity (UUID, display name, X25519 static keypair)
@@ -125,8 +138,17 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
 
     @Synchronized
     fun savePairedPc(record: PairedPcRecord) {
+        val previous = pairedPcs[record.pcId]
+        require(previous == null || previous.pcPub.contentEquals(record.pcPub)) {
+            "PC ID already belongs to another key. Remove it before pairing again."
+        }
         pairedPcs[record.pcId] = record
-        persistLocked()
+        try {
+            persistLocked()
+        } catch (error: Exception) {
+            if (previous == null) pairedPcs.remove(record.pcId) else pairedPcs[record.pcId] = previous
+            throw error
+        }
     }
 
     @Synchronized
@@ -142,81 +164,83 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
      */
     suspend fun initiatePairing(qr: PairingQrPayload): PendingPairingHandshake =
         withContext(Dispatchers.IO) {
-            val nowSec = System.currentTimeMillis() / 1000L
-            require(nowSec <= qr.exp) { "Pairing QR code has expired" }
-
+            require(System.currentTimeMillis() / 1000L < qr.exp) { "Pairing QR code has expired" }
+            val existing = findById(qr.pcId)
+            require(existing == null || existing.pcPub.contentEquals(qr.pcPub)) {
+                "PC ID already belongs to another key. Remove it before pairing again."
+            }
             var lastError: Exception? = null
             for (endpoint in qr.endpoints) {
-                val hostPort = parseHostPort(endpoint) ?: continue
+                val address = parseEndpoint(endpoint) ?: continue
+                val socket = Socket()
+                var active: NoiseTransport? = null
+                var handedOff = false
                 try {
-                    Socket().use { socket ->
-                        socket.connect(InetSocketAddress(hostPort.first, hostPort.second), 5000)
-                        socket.soTimeout = 10_000
-                        socket.tcpNoDelay = true
-                        val transport = FramedStreamTransport(
-                            socket.getInputStream(),
-                            socket.getOutputStream(),
-                            socket
-                        )
-
-                        // Send 1-byte pairing session demux
-                        transport.writeFrame(byteArrayOf(ProtocolFraming.DEMUX_PAIRING))
-
-                        val noise = NoiseSession.createPairingSession(
-                            role = NoiseRole.INITIATOR,
-                            localStatic = getPhoneKeyPair(),
-                            remoteStaticPub = qr.pcPub
-                        )
-
-                        // IK msg 1: -> e, es, s, ss (empty payload or pair_req)
-                        val msg1 = noise.writeMessage(ByteArray(0))
-                        transport.writeFrame(msg1)
-
-                        // IK msg 2: <- e, ee, se
-                        val msg2 = transport.readFrame()
-                        noise.readMessage(msg2)
-
-                        val session = noise.intoTransport()
-                        try {
-                            val reqBytes = CborCodec.encodePairingRequest(
-                                PairingRequest(
-                                    token = qr.token,
-                                    phoneId = phoneId,
-                                    phoneName = phoneName
-                                )
-                            )
-                            transport.writeFrame(session.encrypt(reqBytes))
-
-                            val resCipher = transport.readFrame()
-                            val resBytes = session.decrypt(resCipher)
-                            val response = CborCodec.decodePairingResponse(resBytes)
-                            require(response.accepted) {
-                                response.error ?: "PC rejected pairing request"
-                            }
-
-                            return@withContext PendingPairingHandshake(
-                                qrPayload = qr,
-                                sas = session.sas,
-                                endpointUsed = endpoint
-                            )
-                        } finally {
-                            session.zeroize()
-                        }
+                    socket.connect(address, 3_000)
+                    socket.soTimeout = 5_000
+                    socket.tcpNoDelay = true
+                    val transport = FramedStreamTransport(socket.getInputStream(), socket.getOutputStream(), socket)
+                    transport.writeFrame(byteArrayOf(ProtocolFraming.DEMUX_PAIRING))
+                    val handshake = NoiseSession.createPairingSession(
+                        role = NoiseRole.INITIATOR, localStatic = getPhoneKeyPair(), remoteStaticPub = qr.pcPub
+                    )
+                    transport.writeFrame(handshake.writeMessage(ByteArray(0)))
+                    handshake.readMessage(transport.readFrame())
+                    val noise = handshake.intoTransport()
+                    active = noise
+                    val request = CborCodec.encodePairingRequest(PairingRequest(qr.token, phoneId, phoneName))
+                    try {
+                        transport.writeFrame(noise.encrypt(request))
+                    } finally {
+                        request.zeroize()
                     }
-                } catch (e: Exception) {
-                    lastError = e
+                    CborCodec.requirePairingReady(noise.decrypt(transport.readFrame()))
+                    handedOff = true
+                    return@withContext PendingPairingHandshake(qr, noise.sas, endpoint, socket, transport, noise)
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    lastError = error
+                } finally {
+                    if (!handedOff) {
+                        runCatching { socket.close() }
+                        active?.zeroize()
+                    }
                 }
             }
-            throw (lastError ?: IllegalStateException("No reachable endpoints in QR payload"))
+            throw lastError ?: IllegalStateException("No reachable local endpoints in pairing QR")
         }
 
-    private fun parseHostPort(endpoint: String): Pair<String, Int>? {
-        val lastColon = endpoint.lastIndexOf(':')
-        if (lastColon <= 0 || lastColon == endpoint.length - 1) return null
-        val host = endpoint.substring(0, lastColon).removePrefix("[").removeSuffix("]")
-        val port = endpoint.substring(lastColon + 1).toIntOrNull() ?: return null
-        if (port !in 1..65535) return null
-        return host to port
+    suspend fun finishPairing(pending: PendingPairingHandshake, confirmed: Boolean) =
+        withContext(Dispatchers.IO) {
+            pending.use {
+                val remaining = (pending.qrPayload.exp * 1000L - System.currentTimeMillis()).coerceAtMost(120_000L)
+                require(remaining > 0) { "Pairing QR code has expired" }
+                pending.socket.soTimeout = remaining.toInt()
+                pending.transport.writeFrame(pending.noise.encrypt(CborCodec.encodePairingConfirmation(confirmed)))
+                if (confirmed) {
+                    val result = CborCodec.decodePairingResponse(pending.noise.decrypt(pending.transport.readFrame()))
+                    require(result.accepted) { result.error ?: "PC rejected pairing" }
+                    savePairedPc(PairedPcRecord(
+                        pending.qrPayload.pcId, pending.qrPayload.pcName, pending.qrPayload.pcPub,
+                        System.currentTimeMillis() / 1000L, pending.endpointUsed
+                    ))
+                }
+            }
+        }
+
+    private fun parseEndpoint(endpoint: String): InetSocketAddress? {
+        val separator = endpoint.lastIndexOf(':')
+        if (separator <= 0 || separator == endpoint.lastIndex) return null
+        val port = endpoint.substring(separator + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val host = endpoint.substring(0, separator)
+        if (host.contains(':') && !(host.startsWith('[') && host.endsWith(']'))) return null
+        val address = runCatching { InetAddresses.parseNumericAddress(host.removePrefix("[").removeSuffix("]")) }
+            .getOrNull() ?: return null
+        val local = address.isLoopbackAddress || address.isLinkLocalAddress ||
+            (address is Inet4Address && address.isSiteLocalAddress) ||
+            (address is Inet6Address && (address.address[0].toInt() and 0xfe) == 0xfc)
+        return if (local) InetSocketAddress(address, port) else null
     }
 
     private fun persistLocked() {

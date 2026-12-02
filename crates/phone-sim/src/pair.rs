@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use localpass_protocol::{
-    NoiseHandshake, PairingQrPayload, PairingRequest, PairingResponse, ReliableFrameTransport,
-    SessionKind, TcpFrameTransport,
+    NoiseHandshake, PairingConfirmation, PairingQrPayload, PairingReady, PairingRequest,
+    PairingResponse, ReliableFrameTransport, SessionKind, TcpFrameTransport,
 };
 use std::fs;
 use std::path::Path;
@@ -37,6 +37,7 @@ pub async fn pair_with_pc(
     state: &mut PhoneState,
     qr_json_or_file: &str,
     endpoint_override: Option<&str>,
+    confirm_sas: impl FnOnce(&str) -> Result<bool>,
 ) -> Result<PairResult> {
     let json = load_qr_json(qr_json_or_file)?;
     let qr = PairingQrPayload::from_json(&json)?;
@@ -45,6 +46,16 @@ pub async fn pair_with_pc(
         .unwrap_or_default()
         .as_secs();
     let validated = qr.validate(Some(now_secs))?;
+    if let Some(existing) = state
+        .paired_pcs
+        .iter()
+        .find(|pc| pc.pc_id == validated.pc_id)
+    {
+        anyhow::ensure!(
+            existing.pc_pub_bytes()? == validated.pc_pub,
+            "PC ID already belongs to another key; remove it before pairing again"
+        );
+    }
 
     let endpoint = endpoint_override
         .map(|s| s.to_string())
@@ -76,7 +87,22 @@ pub async fn pair_with_pc(
     let req_ct = noise.encrypt(&req_cbor)?;
     transport.send_frame(&req_ct).await?;
 
-    let res_ct = transport.recv_frame().await?;
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(validated.exp.saturating_sub(now_secs));
+    let ready = tokio::time::timeout_at(deadline, transport.recv_frame()).await??;
+    let ready = noise.decrypt(&ready)?;
+    if PairingReady::from_cbor(&ready).is_err() {
+        let rejected = PairingResponse::from_cbor(&ready)?;
+        anyhow::bail!(
+            "PC rejected pairing: {}",
+            rejected.error.unwrap_or_default()
+        );
+    }
+    let confirmed = confirm_sas(&sas)?;
+    let confirmation = PairingConfirmation::PairConfirm { confirmed }.to_cbor()?;
+    transport.send_frame(&noise.encrypt(&confirmation)?).await?;
+    anyhow::ensure!(confirmed, "phone rejected the pairing SAS");
+    let res_ct = tokio::time::timeout_at(deadline, transport.recv_frame()).await??;
     let res_cbor = noise.decrypt(&res_ct)?;
     let _ = transport.close().await;
 

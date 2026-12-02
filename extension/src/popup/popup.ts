@@ -5,7 +5,6 @@ import type {
   DeviceInfo,
   ExtensionPreferences,
   FillAction,
-  ListDevicesData,
   RemoveDeviceData,
   StartPairData,
   StatusData,
@@ -74,7 +73,11 @@ const devicesListEl = document.getElementById("devices-list") as HTMLUListElemen
 let activeQrBlobUrl: string | null = null;
 let pairCountdownTimer: TimerHandle | null = null;
 let pairPollTimer: TimerHandle | null = null;
-let knownDeviceIds = new Set<string>();
+let activePairSession: string | null = null;
+let submittedDecision = false;
+let pollingPair = false;
+const confirmPairBtn = document.getElementById("confirm-pair-btn") as HTMLButtonElement;
+const rejectPairBtn = document.getElementById("reject-pair-btn") as HTMLButtonElement;
 let hostConnected = false;
 
 function setFeedback(text: string | null, kind: "ok" | "err" = "ok"): void {
@@ -100,11 +103,14 @@ function stopPairingUi(): void {
   pairPollTimer = clearTimer(pairPollTimer);
   clearQrBlobUrl();
   pairPanel.classList.add("hidden");
+  confirmPairBtn.classList.add("hidden");
+  rejectPairBtn.classList.add("hidden");
+  activePairSession = null;
+  submittedDecision = false;
   pairBtn.disabled = !hostConnected;
 }
 
 function renderDevices(devices: DeviceInfo[]): void {
-  knownDeviceIds = new Set(devices.map((d) => d.phone_id));
   devicesListEl.textContent = "";
 
   if (devices.length === 0) {
@@ -213,74 +219,98 @@ async function refreshHostStatus(): Promise<void> {
   await refreshActiveTab();
 }
 
-async function startPairingFlow(): Promise<void> {
-  setFeedback(null);
-  pairBtn.disabled = true;
-
-  const res = await sendBg<StartPairData>({ type: "LOCALPASS_START_PAIR" });
-  if (!res.ok || !res.data) {
-    setFeedback(res.error ?? "Failed to start pairing session.", "err");
-    pairBtn.disabled = !hostConnected;
-    return;
-  }
-
-  const data = res.data;
-  clearQrBlobUrl();
-  // Render SVG inside a sandboxed image Blob URL to eliminate script execution risk.
-  const svgBlob = new Blob([data.qr_svg], { type: "image/svg+xml" });
-  activeQrBlobUrl = URL.createObjectURL(svgBlob);
-  pairQrImg.src = activeQrBlobUrl;
-
-  pairSasEl.textContent = "Waiting...";
-  pairAddrEl.textContent = data.listen_addr ? `Listening: ${data.listen_addr}` : "";
+function showPairing(sessionId: string, expiresAt: number, listenAddr?: string): void {
+  activePairSession = sessionId;
   pairPanel.classList.remove("hidden");
-
-  const expiresMs = normalizeEpochMs(data.expires_at);
+  pairBtn.disabled = true;
+  pairAddrEl.textContent = listenAddr ?? "";
+  const deadline = normalizeEpochMs(expiresAt);
   const updateTimer = () => {
-    const remaining = expiresMs - Date.now();
-    pairTimerEl.textContent = formatCountdown(remaining);
-    if (remaining <= 0) {
+    pairTimerEl.textContent = formatCountdown(deadline - Date.now());
+    if (Date.now() >= deadline && activePairSession) {
       stopPairingUi();
-      setFeedback("Pairing QR code expired.", "err");
+      setFeedback("Pairing expired.", "err");
     }
   };
-  updateTimer();
+  pairCountdownTimer = clearTimer(pairCountdownTimer);
   pairCountdownTimer = startUiInterval(updateTimer, 500);
-
-  // Trigger optional wait_pair in parallel so SAS updates if pc-helper supports it.
-  void sendBg<WaitPairData>({ type: "LOCALPASS_WAIT_PAIR" }).then((waitRes) => {
-    if (pairPanel.classList.contains("hidden")) return;
-    if (waitRes.ok && waitRes.data) {
-      if (waitRes.data.sas) {
-        pairSasEl.textContent = waitRes.data.sas;
-      }
-      if (waitRes.data.paired) {
-        setFeedback(
-          `Paired with ${waitRes.data.phone_name ?? "new phone"} (SAS: ${waitRes.data.sas ?? "verified"}).`,
-          "ok"
-        );
-        stopPairingUi();
-        void refreshHostStatus();
-      }
-    }
-  });
-
-  const baselineIds = new Set(knownDeviceIds);
-  pairPollTimer = startUiInterval(async () => {
-    const devRes = await sendBg<ListDevicesData>({
-      type: "LOCALPASS_LIST_DEVICES",
-    });
-    if (!devRes.ok || !devRes.data) return;
-    const added = devRes.data.devices.find(
-      (d) => !baselineIds.has(d.phone_id)
-    );
-    if (added) {
-      setFeedback(`Paired with ${added.phone_name}.`, "ok");
-      stopPairingUi();
-      await refreshHostStatus();
-    }
-  }, 1500);
+  updateTimer();
+  if (!pairPollTimer && activePairSession) {
+    pairPollTimer = startUiInterval(() => void pollPairing(), 750);
+  }
 }
+
+async function pollPairing(): Promise<void> {
+  if (pollingPair) return;
+  pollingPair = true;
+  try {
+    const result = await sendBg<WaitPairData>({ type: "LOCALPASS_GET_PAIR_STATUS" });
+    const status = result.data;
+    if (!result.ok || !status) return;
+    if (status.stage === "none") {
+      if (activePairSession) stopPairingUi();
+      return;
+    }
+    if (activePairSession && status.session_id !== activePairSession) return;
+    if (status.stage === "paired" || status.stage === "rejected") {
+      if (activePairSession) {
+        stopPairingUi();
+        setFeedback(status.paired ? `Paired with ${status.phone_name ?? "phone"}.` : "Pairing rejected or expired.",
+          status.paired ? "ok" : "err");
+        await refreshHostStatus();
+      }
+      return;
+    }
+    if (!status.session_id || !status.expires_at) return;
+    if (!activePairSession) showPairing(status.session_id, status.expires_at, status.listen_addr);
+    const awaiting = status.stage === "awaiting_sas";
+    if (awaiting) clearQrBlobUrl();
+    pairSasEl.textContent = status.sas ?? "Waiting for phone";
+    confirmPairBtn.classList.toggle("hidden", !awaiting);
+    rejectPairBtn.classList.toggle("hidden", !awaiting);
+    submittedDecision ||= typeof status.pc_confirmed === "boolean";
+    confirmPairBtn.disabled = submittedDecision;
+    rejectPairBtn.disabled = submittedDecision;
+  } finally {
+    pollingPair = false;
+  }
+}
+
+async function startPairingFlow(): Promise<void> {
+  stopPairingUi();
+  setFeedback(null);
+  pairBtn.disabled = true;
+  const result = await sendBg<StartPairData>({ type: "LOCALPASS_START_PAIR" });
+  if (!result.ok || !result.data) {
+    setFeedback(result.error ?? "Failed to start pairing.", "err");
+    pairBtn.disabled = !hostConnected;
+    await pollPairing();
+    return;
+  }
+  const data = result.data;
+  activeQrBlobUrl = URL.createObjectURL(new Blob([data.qr_svg], { type: "image/svg+xml" }));
+  pairQrImg.src = activeQrBlobUrl;
+  pairSasEl.textContent = "Waiting for phone";
+  showPairing(data.session_id, data.expires_at, data.listen_addr);
+}
+
+async function submitPairDecision(confirmed: boolean): Promise<void> {
+  if (!activePairSession || submittedDecision) return;
+  submittedDecision = true;
+  confirmPairBtn.disabled = true;
+  rejectPairBtn.disabled = true;
+  const result = await sendBg({
+    type: "LOCALPASS_CONFIRM_PAIR", sessionId: activePairSession, confirmed,
+  });
+  if (!result.ok) {
+    submittedDecision = false;
+    setFeedback(result.error ?? "Failed to submit pairing confirmation.", "err");
+  }
+  await pollPairing();
+}
+
+confirmPairBtn.addEventListener("click", () => void submitPairDecision(true));
+rejectPairBtn.addEventListener("click", () => void submitPairDecision(false));
 
 async function requestFill(action: FillAction): Promise<void> {
   fillBtn.disabled = true;
@@ -335,6 +365,7 @@ async function init(): Promise<void> {
   }
   await refreshHostStatus();
   await refreshActiveTab();
+  await pollPairing();
 }
 
 void init();

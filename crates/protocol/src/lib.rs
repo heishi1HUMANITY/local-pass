@@ -17,8 +17,9 @@ pub use ble::{
 pub use error::ProtocolError;
 pub use mdns::{DiscoveredDevice, MdnsAdvertiser, MdnsDiscovery, MDNS_SERVICE_TYPE};
 pub use messages::{
-    Credential, FillAction, FillRequest, FillResponse, FillStatus, PairingQrPayload,
-    PairingRequest, PairingResponse, ValidatedQrPayload, MAX_CREDENTIAL_TTL_MS,
+    Credential, FillAction, FillRequest, FillResponse, FillStatus, PairingConfirmation,
+    PairingQrPayload, PairingReady, PairingRequest, PairingResponse, ValidatedQrPayload,
+    MAX_CREDENTIAL_TTL_MS,
 };
 pub use noise::{
     derive_sas, NoiseHandshake, NoiseTransport, StaticKeypair, NOISE_PAIR_PATTERN,

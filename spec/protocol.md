@@ -89,6 +89,11 @@ All CBOR maps MUST use **text string keys** (`tstr`) for unambiguous cross-langu
 }
 ```
 
+After validating the token, expiry, and device identity, the PC sends `{"type":"pair_ready"}`.
+The phone displays the SAS and sends `{"type":"pair_confirm","confirmed":bool}`.
+The popup renders the same SAS through `get_pair_status` and submits a decision through `confirm_pair`.
+The PC commits the phone key only after explicit approval by both sides. The phone commits only after receiving final acceptance.
+
 ### 3.2 `PairingResponse` (PC -> Phone, over `Noise_IK`)
 ```text
 {
@@ -139,6 +144,9 @@ Uses standard Chrome/Edge Native Messaging framing on `stdin` / `stdout`:
 ### Requests
 - `{"cmd":"status"}`
 - `{"cmd":"start_pair","pc_name"?:string}`
+- `{"cmd":"get_pair_status"}`
+- `{"cmd":"wait_pair","timeout_ms"?:number}`
+- `{"cmd":"confirm_pair","session_id":string,"confirmed":bool}`
 - `{"cmd":"list_devices"}`
 - `{"cmd":"remove_device","phone_id":string}`
 - `{"cmd":"fill","origin":string,"top_level_origin":string,"action":"login"|"totp","phone_id"?:string}`
@@ -154,7 +162,7 @@ Always:
 }
 ```
 - `status` data: `{ "pc_id": string, "pc_name": string, "paired_count": number, "devices": [...] }`
-- `start_pair` data: `{ "qr_payload": string, "qr_svg": string, "sas": string | null, "expires_at": number, "listen_addr": string }` (Note: `sas` may be `null` before Phone connects, or a pairing poll/wait endpoint/command returns paired status; `wait_pair` optional or `start_pair` listens in background and `list_devices` reflects completion.)
+- `start_pair` data: `{ "qr_svg": string, "session_id": string, "expires_at": number, "listen_addr": string }`.
 - `list_devices` data: `{ "devices": [{ "phone_id": string, "phone_name": string, "last_endpoint": string | null, "paired_at": number }] }`
 - `remove_device` data: `{ "removed": boolean, "phone_id": string }`
 - `fill` data: `{ "status": string, "username"?: string, "secret"?: string, "max_use_ttl_ms"?: number, "origin": string }` (on non-APPROVED status, `ok: false` or `data.status != "APPROVED"` with no `secret`).

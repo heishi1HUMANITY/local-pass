@@ -186,24 +186,8 @@ class MainActivity : FragmentActivity() {
                                 pendingHandshake = pendingPairing,
                                 pairingStatus = pairingStatus,
                                 onQrScanned = { json -> startQrPairing(json) },
-                                onConfirmSas = { pending ->
-                                    pairingStore.savePairedPc(
-                                        PairedPcRecord(
-                                            pcId = pending.qrPayload.pcId,
-                                            pcName = pending.qrPayload.pcName,
-                                            pcPub = pending.qrPayload.pcPub,
-                                            pairedAtEpochSec = System.currentTimeMillis() / 1000L,
-                                            lastEndpoint = pending.endpointUsed
-                                        )
-                                    )
-                                    pairedPcs = pairingStore.listPairedPcs()
-                                    pendingPairing = null
-                                    pairingStatus = "Paired with ${pending.qrPayload.pcName}"
-                                },
-                                onCancelSas = {
-                                    pendingPairing = null
-                                    pairingStatus = "Pairing cancelled: SAS mismatch."
-                                },
+                                onConfirmSas = { pending -> finishQrPairing(pending, true) },
+                                onCancelSas = { pendingPairing?.let { finishQrPairing(it, false) } },
                                 onRemovePc = { pcId ->
                                     pairingStore.removePairedPc(pcId)
                                     pairedPcs = pairingStore.listPairedPcs()
@@ -598,6 +582,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun startQrPairing(qrJson: String) {
+        if (pendingPairing != null || pairingStatus == "Connecting to PC...") return
         lifecycleScope.launch {
             pairingStatus = "Connecting to PC..."
             runCatching {
@@ -606,13 +591,36 @@ class MainActivity : FragmentActivity() {
             }.onSuccess { pending ->
                 pendingPairing = pending
                 pairingStatus = "Verify SAS code on your PC."
+                lifecycleScope.launch {
+                    kotlinx.coroutines.delay((pending.qrPayload.exp * 1000L - System.currentTimeMillis()).coerceAtLeast(0))
+                    if (pendingPairing === pending) {
+                        pendingPairing = null
+                        pending.close()
+                        pairingStatus = "Pairing expired."
+                    }
+                }
             }.onFailure { err ->
                 pairingStatus = "Pairing failed: ${err.message}"
             }
         }
     }
 
+    private fun finishQrPairing(pending: PendingPairingHandshake, confirmed: Boolean) {
+        if (pendingPairing !== pending) return
+        pendingPairing = null
+        lifecycleScope.launch {
+            pairingStatus = if (confirmed) "Waiting for PC confirmation..." else "Rejecting pairing..."
+            runCatching { pairingStore.finishPairing(pending, confirmed) }
+                .onSuccess {
+                    pairedPcs = pairingStore.listPairedPcs()
+                    pairingStatus = if (confirmed) "Paired with ${pending.qrPayload.pcName}" else "Pairing rejected."
+                }
+                .onFailure { pairingStatus = "Pairing failed: ${it.message}" }
+        }
+    }
+
     override fun onDestroy() {
+        pendingPairing?.close()
         super.onDestroy()
         vaultRepository.lock()
         nsdAdvertiser?.stop()
