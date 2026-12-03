@@ -24,15 +24,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -46,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,6 +62,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PendingPairingHandshake
+import java.util.Base64
 import java.util.concurrent.Executors
 
 /**
@@ -73,6 +78,8 @@ fun QrPairingScreen(
     onConfirmSas: (PendingPairingHandshake) -> Unit,
     onCancelSas: () -> Unit,
     onRemovePc: (String) -> Unit,
+    savePeerKeys: Set<String> = emptySet(),
+    onSetPeerSaveGrant: (pcId: String, enabled: Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -208,6 +215,8 @@ fun QrPairingScreen(
             Panel { Text("No PCs paired yet.", style = MaterialTheme.typography.bodyMedium) }
         }
         items(pairedPcs, key = { it.pcId }) { pc ->
+            val key = remember(pc.pcId, pc.pcPub) { Base64.getEncoder().encodeToString(pc.pcPub) }
+            val saveAllowed = key in savePeerKeys
             Panel {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconTile(Icons.Outlined.Laptop)
@@ -223,6 +232,24 @@ fun QrPairingScreen(
                     IconButton(onClick = { onRemovePc(pc.pcId) }) {
                         Icon(Icons.Outlined.DeleteOutline, contentDescription = "Unpair PC")
                     }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .toggleable(value = saveAllowed, role = Role.Switch, onValueChange = { onSetPeerSaveGrant(pc.pcId, it) })
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Allow password saving", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Let this PC propose passwords for you to review.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = saveAllowed, onCheckedChange = null)
                 }
             }
         }

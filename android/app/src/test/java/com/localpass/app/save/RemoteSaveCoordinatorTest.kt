@@ -113,4 +113,82 @@ class RemoteSaveCoordinatorTest {
             assertNull(coordinator.prepareReview(peer, quote.operationId, ::unwrap))
         }
     }
+
+    @Test fun cancelLocallyAndRevokeAllClearPendingSummariesAndCloseReviews() {
+        val (vault, store, _) = setup()
+        val peer2 = NoiseCrypto.generateX25519KeyPair().publicKey
+        store.savePairedPc(PairedPcRecord("pc2", "Desktop", peer2, 0, null))
+        store.updateSavePolicy(
+            vault, true, false,
+            setOf(Base64.getEncoder().encodeToString(peer), Base64.getEncoder().encodeToString(peer2))
+        ) { _, _ -> }
+        val closed = mutableListOf<String>()
+        var pendingChanges = 0
+        RemoteSaveCoordinator(
+            vault, store, { now }, { now },
+            onResolution = { },
+            onReviewClosed = { closed += it },
+            onPendingChanged = { pendingChanges++ }
+        ).use { coordinator ->
+            val s1 = Any()
+            val q1 = requireNotNull(coordinator.quote(peer, s1, nonce(1), now))
+            candidate(q1.operationId).use {
+                assertEquals(RemoteSaveCoordinator.Status.PENDING, coordinator.admit(peer, s1, it))
+            }
+            val s2 = Any()
+            val q2 = requireNotNull(coordinator.quote(peer2, s2, nonce(20), now))
+            SaveCommand.Password(nonce(21), now, q2.operationId, "https://example.com", "bob", "create", "secret2".toByteArray()).use {
+                assertEquals(RemoteSaveCoordinator.Status.PENDING, coordinator.admit(peer2, s2, it))
+            }
+            assertEquals(setOf("Laptop", "Desktop"), coordinator.pendingSummaries().map { it.source }.toSet())
+
+            val ch1 = requireNotNull(coordinator.prepareReview(peer, q1.operationId, ::unwrap))
+            coordinator.cancelLocally(peer, q1.operationId)
+            assertEquals(1, closed.size)
+            assertEquals(RemoteSaveCoordinator.Status.NOT_SAVED, coordinator.status(peer, nonce(3), now, q1.operationId))
+            assertEquals(
+                RemoteSaveCoordinator.Status.NOT_SAVED,
+                coordinator.finishReview(peer, q1.operationId, ch1, ch1.cipher, true, true)
+            )
+            assertEquals(listOf("Desktop"), coordinator.pendingSummaries().map { it.source })
+
+            val ch2 = requireNotNull(coordinator.prepareReview(peer2, q2.operationId, ::unwrap))
+            coordinator.revokeAll()
+            assertEquals(2, closed.size)
+            assertTrue(coordinator.pendingSummaries().isEmpty())
+            assertEquals(RemoteSaveCoordinator.Status.UNKNOWN, coordinator.status(peer2, nonce(4), now, q2.operationId))
+            assertEquals(
+                RemoteSaveCoordinator.Status.NOT_SAVED,
+                coordinator.finishReview(peer2, q2.operationId, ch2, ch2.cipher, true, true)
+            )
+            assertTrue(pendingChanges >= 4)
+        }
+    }
+
+    @Test fun sharedExternalPoolBlocksAdmissionWithoutEviction() {
+        val (vault, store, _) = setup()
+        var externalSlots = 4
+        RemoteSaveCoordinator(
+            vault, store, { now }, { now },
+            onResolution = { }, onReviewClosed = { }, onPendingChanged = { },
+            otherActiveCount = { externalSlots }
+        ).use { coordinator ->
+            assertNull(coordinator.quote(peer, Any(), nonce(10), now))
+            externalSlots = 3
+            val session = Any()
+            val quote = requireNotNull(coordinator.quote(peer, session, nonce(11), now))
+            externalSlots = 4
+            SaveCommand.Password(nonce(12), now, quote.operationId, "https://example.com", "alice", "create", "secret".toByteArray()).use {
+                assertEquals(RemoteSaveCoordinator.Status.NOT_SAVED, coordinator.admit(peer, session, it))
+            }
+            coordinator.endSession(session)
+            externalSlots = 3
+            val session2 = Any()
+            val q2 = requireNotNull(coordinator.quote(peer, session2, nonce(13), now))
+            SaveCommand.Password(nonce(14), now, q2.operationId, "https://example.com", "alice", "create", "secret".toByteArray()).use {
+                assertEquals(RemoteSaveCoordinator.Status.PENDING, coordinator.admit(peer, session2, it))
+            }
+            assertEquals(1, coordinator.activeSlotCount())
+        }
+    }
 }

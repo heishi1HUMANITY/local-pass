@@ -1,7 +1,7 @@
 # LocalPass Verification Report
 
-- **Generated (UTC)**: `2026-12-02T07:46:07.566Z`
-- **Overall Gate**: **PASS** (70.96s)
+- **Generated (UTC)**: `2026-12-03T09:16:05.929Z`
+- **Overall Gate**: **PASS** (99.81s)
 - **State Machine Artifact**: [docs/verification/state-chart.md](state-chart.md)
 - **Formal TLA+ Spec**: [formal/LocalPassProtocol.tla](../../formal/LocalPassProtocol.tla)
 
@@ -12,10 +12,10 @@
 | **Layer 2 (Guardrails)** | `node scripts/guardrails.mjs` | **PASS** | `LP-ARCH-001/002`, `LP-SEC-001/002`, `LP-SLOP-001`, `LP-SPEC-001` |
 | **Layer 1/2 (Rust Format)** | `cargo fmt --all -- --check` | **PASS** | Workspace formatting |
 | **Layer 1/2 (Rust Clippy)** | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** | `unsafe_code = "deny"`, correctness/suspicious/todo/dbg denied |
-| **Layer 3 (Rust Tests)** | `cargo test --workspace` | **PASS** | 45 passed, 0 failed across unit, property, state-machine, and binary E2E suites |
+| **Layer 3 (Rust Tests)** | `cargo test --workspace` | **PASS** | 70 passed, 0 failed across unit, property, state-machine, and binary E2E suites |
 | **Layer 1 (TS Strict)** | `npm.cmd run typecheck` | **PASS** | `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters` |
 | **Layer 1 (Ext Bundle)** | `npm.cmd run build` | **PASS** | Bundled MV3 extension in `extension/dist/` |
-| **Layer 3 (Ext Tests)** | `npm.cmd test` | **PASS** | 19 passed, 0 failed across unit and property suites |
+| **Layer 3 (Ext Tests)** | `npm.cmd test` | **PASS** | 49 passed, 0 failed across unit and property suites |
 
 ## 2. Feature Coverage Matrix
 

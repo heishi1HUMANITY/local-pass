@@ -24,8 +24,13 @@ internal object BrowserAutofillSession {
     private val releaseRegistrations = emptyList<BrowserAdapterRegistration<AssistStructure, AutofillId>>()
     private val sessions = BrowserSaveSessions(releaseRegistrations, SystemClock::elapsedRealtime)
 
-    // Remains unavailable until the shared runtime pool and private review activity are wired.
-    val admission: BrowserSaveAdmission? = null
+    @Volatile
+    var admission: BrowserSaveAdmission? = null
+        private set
+
+    internal fun installAdmission(value: BrowserSaveAdmission?) {
+        admission = value
+    }
 
     fun prepare(structure: AssistStructure, packageManager: PackageManager, admission: BrowserSaveAdmission?): FillResponse? {
         if (admission == null || releaseRegistrations.isEmpty()) return null

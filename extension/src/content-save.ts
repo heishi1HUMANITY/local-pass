@@ -102,6 +102,7 @@ function submissionDestination(event: SubmitEvent, form: HTMLFormElement, submit
 }
 function abort(snapshot: Armed): void {
   snapshot.expired = true;
+  snapshot.timer.cancel();
   showIndicator(snapshot.fields.passwords[0]!, "LocalPass did not save");
   void chrome.runtime.sendMessage({ type: "LOCALPASS_SAVE_ABORT", operationId: snapshot.request.operationId }).catch(() => undefined);
 }
@@ -113,6 +114,7 @@ function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | n
   const destination = submissionDestination(event, snapshot.fields.form, submitter);
   if (!destination) { abort(snapshot); return; }
   snapshot.used = true;
+  snapshot.timer.cancel();
   showIndicator(snapshot.fields.passwords[0]!, "LocalPass: sending for phone review");
   const deadlineMs = Date.now() + 5000;
   const account = snapshot.fields.account ? valueOf(snapshot.fields.account) : snapshot.request.account;
@@ -174,6 +176,7 @@ export function handleSaveContentMessage(message: unknown): { ok: boolean } | nu
   if (type === "LOCALPASS_SAVE_DISARM") {
     if (armed && (message as { operationId?: unknown }).operationId === armed.request.operationId) {
       armed.expired = true;
+      armed.timer.cancel();
       showIndicator(armed.fields.passwords[0]!, "LocalPass save unavailable");
     }
     return { ok: true };

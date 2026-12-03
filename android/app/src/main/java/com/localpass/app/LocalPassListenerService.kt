@@ -25,6 +25,7 @@ class LocalPassListenerService : Service() {
     override fun onDestroy() {
         runtime.setBackgroundListening(false)
         LocalPassNotifications.clearApproval(this)
+        LocalPassNotifications.clearPendingSave(this)
         super.onDestroy()
     }
 
@@ -41,8 +42,10 @@ class LocalPassListenerService : Service() {
 internal object LocalPassNotifications {
     const val SERVICE_ID = 101
     private const val APPROVAL_ID = 102
+    private const val PENDING_SAVE_ID = 103
     private const val LISTENER_CHANNEL = "localpass-listener"
     private const val APPROVAL_CHANNEL = "localpass-approval"
+    private const val SAVE_CHANNEL = "localpass-save"
 
     fun listener(context: Context): Notification {
         manager(context).createNotificationChannel(
@@ -70,6 +73,23 @@ internal object LocalPassNotifications {
     }
 
     fun clearApproval(context: Context) = manager(context).cancel(APPROVAL_ID)
+
+    @SuppressLint("MissingPermission")
+    fun showPendingSave(context: Context) {
+        val manager = manager(context)
+        if (!manager.areNotificationsEnabled()) return
+        manager.createNotificationChannel(
+            NotificationChannel(SAVE_CHANNEL, "Password save requests", NotificationManager.IMPORTANCE_HIGH)
+        )
+        val notification = base(context, SAVE_CHANNEL)
+            .setContentTitle("Password save waiting")
+            .setContentText("Open LocalPass to review.")
+            .setAutoCancel(true)
+            .build()
+        manager.notify(PENDING_SAVE_ID, notification)
+    }
+
+    fun clearPendingSave(context: Context) = manager(context).cancel(PENDING_SAVE_ID)
 
     private fun base(context: Context, channel: String): Notification.Builder {
         val activity = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)

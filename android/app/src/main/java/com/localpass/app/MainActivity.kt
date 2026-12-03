@@ -6,7 +6,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
-import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
@@ -16,8 +15,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -28,42 +27,57 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.localpass.app.crypto.BackupCrypto
 import com.localpass.app.crypto.VaultCrypto
 import com.localpass.app.crypto.isUnavailableVaultKey
 import com.localpass.app.crypto.zeroize
+import com.localpass.app.protocol.CanonicalOrigin
 import com.localpass.app.protocol.CborCodec
 import com.localpass.app.protocol.CredentialPayload
 import com.localpass.app.protocol.FillAction
 import com.localpass.app.protocol.FillResponse
 import com.localpass.app.protocol.FillStatus
+import com.localpass.app.protocol.OriginMatcher
+import com.localpass.app.protocol.OriginValidationResult
+import com.localpass.app.save.RemoteSaveCoordinator
+import com.localpass.app.save.SaveCandidatePreview
+import com.localpass.app.save.SaveRevealController
+import com.localpass.app.save.SaveReviewMode
+import com.localpass.app.save.SaveReviewScreen
+import com.localpass.app.security.SensitiveSurfaceCoordinator
+import com.localpass.app.security.SensitiveWindow
 import com.localpass.app.ui.ApprovalGateScreen
 import com.localpass.app.ui.BackupRestoreScreen
 import com.localpass.app.ui.LocalPassScaffold
 import com.localpass.app.ui.LocalPassTheme
+import com.localpass.app.ui.PasswordHistoryDialog
+import com.localpass.app.ui.PasswordHistoryItem
+import com.localpass.app.ui.PendingSaveItem
 import com.localpass.app.ui.QrPairingScreen
 import com.localpass.app.ui.VaultRecoveryDialog
 import com.localpass.app.ui.VaultScreen
 import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PendingPairingHandshake
-import com.localpass.app.vault.VaultRepository
 import com.localpass.app.vault.VaultEntryMetadata
+import com.localpass.app.vault.VaultRepository
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.util.UUID
+import javax.crypto.Cipher
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.util.UUID
-import javax.crypto.Cipher
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 class MainActivity : FragmentActivity() {
     private val model by lazy { ViewModelProvider(this)[MainViewModel::class.java] }
@@ -73,12 +87,48 @@ class MainActivity : FragmentActivity() {
     private val pairingStore get() = runtime.pairingStore
     private val pendingApproval get() = runtime.pendingApproval.value
     private var biometricsInProgress: PendingApprovalSession? = null
+    private var activeFillPrompt: BiometricPrompt? = null
+    private var activeFillBiometricLease: SensitiveSurfaceCoordinator.BiometricLease? = null
+
     private data class AccountSelection(
         val session: PendingApprovalSession,
         val entries: List<VaultEntryMetadata>,
         val selected: CompletableDeferred<String?> = CompletableDeferred()
     )
+
+    private class ActiveSaveReview(
+        val summary: RemoteSaveCoordinator.PendingSummary,
+        val operationIdHex: String,
+        val challenge: VaultRepository.AutomaticWriteChallenge,
+        val canonicalOrigin: CanonicalOrigin,
+        val review: VaultRepository.AutomaticReview,
+        val preview: SaveCandidatePreview,
+        val lease: SensitiveSurfaceCoordinator.SurfaceLease,
+        val revealController: SaveRevealController,
+        var prompt: BiometricPrompt? = null,
+        var biometricLease: SensitiveSurfaceCoordinator.BiometricLease? = null,
+        var finishing: Boolean = false
+    )
+
+    private class HistorySession(
+        val entry: VaultEntryMetadata,
+        val generation: Long,
+        val items: List<PasswordHistoryItem>,
+        val lease: SensitiveSurfaceCoordinator.SurfaceLease,
+        var prompt: BiometricPrompt? = null,
+        var biometricLease: SensitiveSurfaceCoordinator.BiometricLease? = null,
+        var challenge: VaultRepository.RecoveryChallenge? = null
+    )
+
     private var accountSelection by mutableStateOf<AccountSelection?>(null)
+    private var activeSaveReview by mutableStateOf<ActiveSaveReview?>(null)
+    private var historySession by mutableStateOf<HistorySession?>(null)
+    private var historyBusy by mutableStateOf(false)
+    private var pendingHistoryLease: SensitiveSurfaceCoordinator.SurfaceLease? = null
+    private var pendingHistoryBiometricLease: SensitiveSurfaceCoordinator.BiometricLease? = null
+    private var pendingHistoryPrompt: BiometricPrompt? = null
+    private var pendingHistoryChallenge: VaultRepository.RecoveryChallenge? = null
+
     private var pickingBackupFile = false
     private var vaultOperation by mutableStateOf<Job?>(null)
     private val vaultOperationInProgress get() = vaultOperation != null
@@ -112,25 +162,43 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) window.setHideOverlayWindows(true)
+        SensitiveWindow.protect(window)
         window.decorView.filterTouchesWhenObscured = true
 
         pairedPcs = pairingStore.listPairedPcs()
+
+        lifecycleScope.launch {
+            model.reviewClosed.collect { closedId ->
+                val current = activeSaveReview
+                if (current != null && current.operationIdHex == closedId && !current.finishing) {
+                    closeActiveSaveReview(current, cancelLocally = false)
+                    statusMessage = "Pending password save expired or was cancelled."
+                }
+            }
+        }
 
         setContent {
             LocalPassTheme {
                 val approval by model.pendingApproval.collectAsStateWithLifecycle()
                 val vault by model.vault.collectAsStateWithLifecycle()
                 val settings by model.settings.collectAsStateWithLifecycle()
+                val savePolicy by model.savePolicy.collectAsStateWithLifecycle()
+                val pendingSaves by model.pendingSaves.collectAsStateWithLifecycle()
                 val activeApproval = approval
+                val currentSaveReview = activeSaveReview
                 if (activeApproval != null) {
                     ApprovalGateScreen(
                         request = activeApproval.ui,
                         onApproveWithBiometric = { handleApproveFill(activeApproval) },
-                        onDeny = { activeApproval.deferred.complete(FillResponse(
-                            requestId = activeApproval.request.requestId, status = FillStatus.DENIED, error = "Denied by user"
-                        )) }
+                        onDeny = {
+                            activeApproval.deferred.complete(
+                                FillResponse(
+                                    requestId = activeApproval.request.requestId,
+                                    status = FillStatus.DENIED,
+                                    error = "Denied by user"
+                                )
+                            )
+                        }
                     )
                     accountSelection?.takeIf { it.session === activeApproval }?.let { selection ->
                         AlertDialog(
@@ -151,6 +219,25 @@ class MainActivity : FragmentActivity() {
                             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
                         )
                     }
+                } else if (currentSaveReview != null) {
+                    val mode = if (currentSaveReview.review.mode == VaultRepository.AutomaticWriteMode.CREATE) {
+                        SaveReviewMode.CREATE
+                    } else {
+                        SaveReviewMode.REPLACE
+                    }
+                    SaveReviewScreen(
+                        origin = currentSaveReview.canonicalOrigin,
+                        account = currentSaveReview.review.username,
+                        source = currentSaveReview.summary.source,
+                        operation = mode,
+                        preview = currentSaveReview.preview,
+                        revealController = currentSaveReview.revealController,
+                        onApproveWithBiometric = { approveRemoteSave(currentSaveReview) },
+                        onCancel = {
+                            closeActiveSaveReview(currentSaveReview, cancelLocally = true)
+                            statusMessage = "LocalPass did not save this password."
+                        }
+                    )
                 } else {
                     LocalPassScaffold(activeTab, onSelectTab = { activeTab = it }) {
                         when (activeTab) {
@@ -166,6 +253,7 @@ class MainActivity : FragmentActivity() {
                                     { recoveryGeneration = vaultRepository.currentGeneration(); recoveryFilePicker.launch(arrayOf("*/*")) }
                                 },
                                 onLockVault = {
+                                    closeHistorySession()
                                     runtime.lockVault()
                                     statusMessage = "Vault locked."
                                 },
@@ -200,7 +288,16 @@ class MainActivity : FragmentActivity() {
                                     runCatching { vaultRepository.deleteEntry(entryId, vault.generation) }
                                         .onFailure { statusMessage = "Vault changed; review the updated entries." }
                                     runtime.refreshVault()
-                                }
+                                },
+                                pendingSaves = pendingSaves.map { PendingSaveItem(toHex(it.operationId), it.source) },
+                                pcSaveEnabled = savePolicy.pcEnabled,
+                                browserSaveEnabled = savePolicy.browserEnabled,
+                                onSetPcSaveEnabled = { enabled -> updateSavePolicyUi { runtime.setPcSaveEnabled(enabled) } },
+                                onSetBrowserSaveEnabled = { enabled -> updateSavePolicyUi { runtime.setBrowserSaveEnabled(enabled) } },
+                                onReviewPendingSave = ::startRemoteSaveReview,
+                                onDismissPendingSave = ::dismissPendingSave,
+                                onEditEntry = ::editVaultEntry,
+                                onOpenPasswordHistory = ::openPasswordHistory
                             )
 
                             1 -> QrPairingScreen(
@@ -214,6 +311,20 @@ class MainActivity : FragmentActivity() {
                                     runCatching { runtime.removePairedPc(pcId) }
                                         .onFailure { statusMessage = "Could not remove the paired PC." }
                                     pairedPcs = pairingStore.listPairedPcs()
+                                },
+                                savePeerKeys = savePolicy.peerKeys,
+                                onSetPeerSaveGrant = { pcId, enabled ->
+                                    runCatching { runtime.setPeerSaveGrant(pcId, enabled) }
+                                        .onSuccess {
+                                            pairingStatus = if (enabled) {
+                                                "Password saving enabled for this PC."
+                                            } else {
+                                                "Password saving disabled for this PC."
+                                            }
+                                        }
+                                        .onFailure { error ->
+                                            pairingStatus = formatSavePolicyError(error)
+                                        }
                                 }
                             )
 
@@ -245,9 +356,379 @@ class MainActivity : FragmentActivity() {
                             onRestore = { keyText, passphrase -> recoverVault(uri, keyText, passphrase) }
                         )
                     }
+                    historySession?.let { session ->
+                        PasswordHistoryDialog(
+                            origin = session.entry.canonicalOrigin,
+                            username = session.entry.username,
+                            items = session.items,
+                            busy = historyBusy,
+                            onRestore = { item ->
+                                val action = if (item.pinned) {
+                                    VaultRepository.RecoveryAction.RestorePinned
+                                } else {
+                                    VaultRepository.RecoveryAction.RestoreRecent(item.recentIndex ?: 0)
+                                }
+                                runHistoryMutation(session, action, "Restore Previous Password")
+                            },
+                            onResetHistory = {
+                                runHistoryMutation(session, VaultRepository.RecoveryAction.ResetHistory, "Reset Password History")
+                            },
+                            onDismiss = { closeHistorySession() }
+                        )
+                    }
                 }
             }
         }
+    }
+
+    private fun formatSavePolicyError(error: Throwable): String {
+        val message = error.message
+        return if (!runtime.vault.value.unlocked && message?.contains("Unlock the vault", ignoreCase = true) == true) {
+            "Unlock the vault to enable password saving."
+        } else {
+            message ?: "Could not update password saving settings."
+        }
+    }
+
+    private fun updateSavePolicyUi(action: () -> Unit) {
+        runCatching(action).onFailure { error ->
+            statusMessage = formatSavePolicyError(error)
+        }
+    }
+
+    private fun startRemoteSaveReview(operationIdHex: String) {
+        if (activeSaveReview != null) return
+        val summary = runtime.pendingSaves.value.firstOrNull { toHex(it.operationId) == operationIdHex }
+        if (summary == null) {
+            statusMessage = "Pending password save is no longer available."
+            return
+        }
+        val lease = runtime.surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.SAVE_REVIEW)
+        if (lease == null) {
+            statusMessage = "Another protected screen is active."
+            return
+        }
+        val challenge = runCatching {
+            runtime.saveCoordinator.prepareReview(summary.peer, summary.operationId) { wrap ->
+                keystoreManager.forVaultKey(wrap.keyId).createUnwrapCipher(wrap.bytes)
+            }
+        }.getOrNull()
+        if (challenge == null) {
+            lease.close()
+            statusMessage = "Pending password save expired or is no longer available."
+            return
+        }
+        val review = runCatching { challenge.review() }.getOrNull()
+        val canonicalOrigin = review?.let {
+            (OriginMatcher.canonicalize(it.origin, allowDevLocalhost = false) as? OriginValidationResult.Valid)?.origin
+        }
+        if (review == null || canonicalOrigin == null) {
+            runtime.saveCoordinator.cancelLocally(summary.peer, summary.operationId)
+            challenge.close()
+            lease.close()
+            statusMessage = "LocalPass did not save this password."
+            return
+        }
+        val preview = SaveCandidatePreview { block ->
+            challenge.reviewValue { bytes -> withDecodedChars(bytes, block) }
+        }
+        activeSaveReview = ActiveSaveReview(
+            summary = summary,
+            operationIdHex = operationIdHex,
+            challenge = challenge,
+            canonicalOrigin = canonicalOrigin,
+            review = review,
+            preview = preview,
+            lease = lease,
+            revealController = SaveRevealController()
+        )
+    }
+
+    private fun dismissPendingSave(operationIdHex: String) {
+        val summary = runtime.pendingSaves.value.firstOrNull { toHex(it.operationId) == operationIdHex } ?: return
+        runtime.saveCoordinator.cancelLocally(summary.peer, summary.operationId)
+        statusMessage = "LocalPass did not save this password."
+    }
+
+    private fun approveRemoteSave(active: ActiveSaveReview) {
+        active.revealController.remask()
+        if (activeSaveReview !== active || active.finishing) return
+        val bioLease = active.lease.tryAcquireBiometric() ?: return
+        active.biometricLease = bioLease
+        active.prompt = authenticateBiometric(
+            title = "Save Password",
+            subtitle = "${active.summary.source} → ${active.canonicalOrigin.canonicalString}",
+            cipher = active.challenge.cipher,
+            onAuthenticated = { authedCipher ->
+                active.biometricLease?.close()
+                active.biometricLease = null
+                active.prompt = null
+                if (activeSaveReview !== active || active.finishing) return@authenticateBiometric
+                active.finishing = true
+                lifecycleScope.launch {
+                    try {
+                        val status = withContext(Dispatchers.IO) {
+                            runtime.saveCoordinator.finishReview(
+                                peer = active.summary.peer,
+                                operationId = active.summary.operationId,
+                                challenge = active.challenge,
+                                authenticatedCipher = authedCipher,
+                                serviceConfirmed = true,
+                                valueConfirmed = true
+                            )
+                        }
+                        closeActiveSaveReview(active, cancelLocally = false)
+                        statusMessage = when (status) {
+                            RemoteSaveCoordinator.Status.DONE ->
+                                "Password saved to your vault. Unlock your vault to manage logins."
+                            RemoteSaveCoordinator.Status.NOT_SAVED, RemoteSaveCoordinator.Status.PENDING ->
+                                "LocalPass did not save this password."
+                            RemoteSaveCoordinator.Status.UNKNOWN ->
+                                "Save outcome is uncertain. Unlock your vault and verify whether the password was saved before retrying."
+                        }
+                    } finally {
+                        active.finishing = false
+                        if (activeSaveReview === active) closeActiveSaveReview(active, cancelLocally = false)
+                    }
+                }
+            },
+            onError = { error ->
+                active.biometricLease?.close()
+                active.biometricLease = null
+                active.prompt = null
+                closeActiveSaveReview(active, cancelLocally = true)
+                statusMessage = "LocalPass did not save this password ($error)."
+            }
+        )
+    }
+
+    private fun closeActiveSaveReview(active: ActiveSaveReview, cancelLocally: Boolean) {
+        active.revealController.remask()
+        active.prompt?.cancelAuthentication()
+        active.prompt = null
+        active.biometricLease?.close()
+        active.biometricLease = null
+        if (cancelLocally) {
+            runtime.saveCoordinator.cancelLocally(active.summary.peer, active.summary.operationId)
+        }
+        active.challenge.close()
+        active.lease.close()
+        if (activeSaveReview === active) activeSaveReview = null
+    }
+
+    private fun editVaultEntry(
+        entryId: String,
+        origin: String,
+        username: String,
+        newPassword: String?,
+        newTotp: String?,
+        clearTotp: Boolean,
+        allowSubdomains: Boolean,
+        generation: Long
+    ) {
+        runCatching {
+            vaultRepository.withWriterAuthority {
+                check(vaultRepository.currentGeneration() == generation) { "Vault draft is stale" }
+                val existing = if (newPassword == null || (!clearTotp && newTotp == null)) {
+                    vaultRepository.exportSnapshot().entries.firstOrNull { it.entryId == entryId }
+                        ?: error("Login no longer exists")
+                } else null
+                val effectiveSecret = newPassword ?: checkNotNull(existing).secret
+                val effectiveTotp = when {
+                    clearTotp -> null
+                    newTotp != null -> newTotp
+                    else -> existing?.totpSecret
+                }
+                vaultRepository.addOrUpdateEntry(
+                    rawOrigin = origin,
+                    username = username,
+                    secret = effectiveSecret,
+                    totpSecret = effectiveTotp,
+                    allowSubdomains = allowSubdomains,
+                    allowDevLocalhost = runtime.settings.value.allowDevLocalhost,
+                    entryId = entryId,
+                    expectedGeneration = generation
+                )
+            }
+        }.onSuccess {
+            runtime.refreshVault()
+            statusMessage = "Updated ${it.canonicalOrigin}"
+        }.onFailure {
+            statusMessage = "Failed: ${it.message}"
+        }
+    }
+
+    private fun openPasswordHistory(entry: VaultEntryMetadata) {
+        if (historySession != null || pendingHistoryLease != null || vaultOperationInProgress) return
+        val lease = runtime.surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.HISTORY_RECOVERY)
+        if (lease == null) {
+            statusMessage = "Another protected screen is active."
+            return
+        }
+        val generation = vaultRepository.currentGeneration()
+        val promptIdentity = Any()
+        val challenge = runCatching {
+            vaultRepository.prepareRecovery(
+                entryId = entry.entryId,
+                action = VaultRepository.RecoveryAction.ListHistory,
+                expectedGeneration = generation,
+                promptIdentity = promptIdentity
+            ) { wrap -> keystoreManager.forVaultKey(wrap.keyId).createUnwrapCipher(wrap.bytes) }
+        }.getOrElse { error ->
+            lease.close()
+            statusMessage = "Could not open password history: ${error.message ?: "Vault unavailable"}"
+            return
+        }
+        val bioLease = lease.tryAcquireBiometric()
+        if (bioLease == null) {
+            challenge.close()
+            lease.close()
+            statusMessage = "Another biometric prompt is active."
+            return
+        }
+        pendingHistoryLease = lease
+        pendingHistoryBiometricLease = bioLease
+        pendingHistoryChallenge = challenge
+        pendingHistoryPrompt = authenticateBiometric(
+            title = "View Password History",
+            subtitle = "${entry.canonicalOrigin} — ${entry.username}",
+            cipher = challenge.cipher,
+            onAuthenticated = { authedCipher ->
+                pendingHistoryBiometricLease?.close()
+                pendingHistoryBiometricLease = null
+                pendingHistoryPrompt = null
+                lifecycleScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        vaultRepository.finishRecovery(challenge, promptIdentity, authedCipher)
+                    }
+                    if (pendingHistoryLease !== lease || !runtime.visible || isFinishing || isDestroyed) {
+                        lease.close()
+                        return@launch
+                    }
+                    pendingHistoryChallenge = null
+                    pendingHistoryLease = null
+                    when (result) {
+                        is VaultRepository.RecoveryResult.History -> {
+                            historyBusy = false
+                            historySession = HistorySession(
+                                entry = entry,
+                                generation = generation,
+                                items = result.options.map { PasswordHistoryItem(it.pinned, it.recentIndex, it.replacedAt) },
+                                lease = lease
+                            )
+                        }
+                        else -> {
+                            lease.close()
+                            statusMessage = "Could not load password history."
+                        }
+                    }
+                }
+            },
+            onError = { error ->
+                pendingHistoryChallenge?.close()
+                pendingHistoryChallenge = null
+                pendingHistoryBiometricLease?.close()
+                pendingHistoryBiometricLease = null
+                pendingHistoryPrompt = null
+                pendingHistoryLease?.close()
+                pendingHistoryLease = null
+                statusMessage = "Password history cancelled: $error"
+            }
+        )
+    }
+
+    private fun runHistoryMutation(
+        session: HistorySession,
+        action: VaultRepository.RecoveryAction,
+        title: String
+    ) {
+        if (historySession !== session || historyBusy) return
+        val bioLease = session.lease.tryAcquireBiometric() ?: return
+        val promptIdentity = Any()
+        val challenge = runCatching {
+            vaultRepository.prepareRecovery(
+                entryId = session.entry.entryId,
+                action = action,
+                expectedGeneration = session.generation,
+                promptIdentity = promptIdentity
+            ) { wrap -> keystoreManager.forVaultKey(wrap.keyId).createUnwrapCipher(wrap.bytes) }
+        }.getOrElse { error ->
+            bioLease.close()
+            statusMessage = "Could not start recovery: ${error.message ?: "Vault unavailable"}"
+            return
+        }
+        historyBusy = true
+        session.biometricLease = bioLease
+        session.challenge = challenge
+        session.prompt = authenticateBiometric(
+            title = title,
+            subtitle = "${session.entry.canonicalOrigin} — ${session.entry.username}",
+            cipher = challenge.cipher,
+            onAuthenticated = { authedCipher ->
+                session.biometricLease?.close()
+                session.biometricLease = null
+                session.prompt = null
+                lifecycleScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        vaultRepository.finishRecovery(challenge, promptIdentity, authedCipher)
+                    }
+                    session.challenge = null
+                    runtime.refreshVault()
+                    if (historySession === session) closeHistorySession()
+                    statusMessage = when (result) {
+                        VaultRepository.RecoveryResult.Done -> {
+                            if (action == VaultRepository.RecoveryAction.ResetHistory) {
+                                "Password history cleared. Unlock your vault to continue."
+                            } else {
+                                "Previous password restored. Unlock your vault to continue."
+                            }
+                        }
+                        VaultRepository.RecoveryResult.NotSaved ->
+                            "Password history change was not applied."
+                        VaultRepository.RecoveryResult.Unknown ->
+                            "Vault write outcome is uncertain. Unlock your vault and verify your login before retrying."
+                        is VaultRepository.RecoveryResult.History -> null
+                    }
+                }
+            },
+            onError = { error ->
+                session.challenge?.close()
+                session.challenge = null
+                session.biometricLease?.close()
+                session.biometricLease = null
+                session.prompt = null
+                historyBusy = false
+                statusMessage = "Action cancelled: $error"
+            }
+        )
+    }
+
+    private fun closeHistorySession() {
+        pendingHistoryPrompt?.cancelAuthentication()
+        pendingHistoryPrompt = null
+        pendingHistoryChallenge?.close()
+        pendingHistoryChallenge = null
+        pendingHistoryBiometricLease?.close()
+        pendingHistoryBiometricLease = null
+        pendingHistoryLease?.close()
+        pendingHistoryLease = null
+
+        val session = historySession
+        if (session != null) {
+            session.prompt?.cancelAuthentication()
+            session.prompt = null
+            session.challenge?.close()
+            session.challenge = null
+            session.biometricLease?.close()
+            session.biometricLease = null
+            session.lease.close()
+            historySession = null
+        }
+        historyBusy = false
+    }
+
+    private fun remaskSensitiveContent() {
+        activeSaveReview?.revealController?.remask()
     }
 
     private fun setBackgroundListening(enabled: Boolean) {
@@ -277,10 +758,18 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        remaskSensitiveContent()
         recoveryFileUri = null
         vaultOperation?.cancel()
+        activeSaveReview?.takeIf { !it.finishing }?.let { closeActiveSaveReview(it, cancelLocally = true) }
+        closeHistorySession()
         runtime.hideUi(isChangingConfigurations, pickingBackupFile)
         super.onStop()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) remaskSensitiveContent()
     }
 
     override fun onUserInteraction() {
@@ -308,12 +797,17 @@ class MainActivity : FragmentActivity() {
             return
         }
 
+        val bioLease = session.surfaceLease.tryAcquireBiometric() ?: return
         biometricsInProgress = session
-        authenticateBiometric(
+        activeFillBiometricLease = bioLease
+        activeFillPrompt = authenticateBiometric(
             title = "Approve Autofill",
             subtitle = "${session.ui.pcName} → ${session.canonicalOrigin.canonicalString}",
             cipher = cipher,
             onAuthenticated = { activated ->
+                activeFillBiometricLease?.close()
+                activeFillBiometricLease = null
+                activeFillPrompt = null
                 lifecycleScope.launch {
                     try {
                         if (pendingApproval !== session || !session.deferred.isActive) return@launch
@@ -333,6 +827,9 @@ class MainActivity : FragmentActivity() {
                 }
             },
             onError = { error ->
+                activeFillBiometricLease?.close()
+                activeFillBiometricLease = null
+                activeFillPrompt = null
                 if (biometricsInProgress === session) biometricsInProgress = null
                 session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = error))
             }
@@ -388,18 +885,18 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
-        if (event.flags and obscured != 0) return false
+        if (SensitiveWindow.rejectTouch(event, ::remaskSensitiveContent)) return true
         return super.dispatchTouchEvent(event)
     }
 
     private fun triggerVaultUnlockOrInit() {
-        runVaultOperation {
+        runVaultOperation { surfaceLease ->
             val wrap = vaultRepository.readDeviceWrap()
             try {
                 if (wrap == null) {
                     keystoreManager.ensureDeviceKek()
                     val cipher = authenticateVault(
+                        surfaceLease,
                         "Initialize LocalPass Vault",
                         "Protect your vault with strong biometrics",
                         keystoreManager.createWrapCipher()
@@ -413,8 +910,12 @@ class MainActivity : FragmentActivity() {
                     }
                 } else {
                     val key = keystoreManager.forVaultKey(wrap.keyId)
-                    val cipher = authenticateVault("Unlock LocalPass Vault", "Unlock with strong biometrics",
-                        key.createUnwrapCipher(wrap.bytes))
+                    val cipher = authenticateVault(
+                        surfaceLease,
+                        "Unlock LocalPass Vault",
+                        "Unlock with strong biometrics",
+                        key.createUnwrapCipher(wrap.bytes)
+                    )
                     if (!runtime.visible) return@runVaultOperation
                     val dek = key.unwrapDek(cipher, wrap.bytes)
                     try {
@@ -440,7 +941,7 @@ class MainActivity : FragmentActivity() {
         val generation = recoveryGeneration ?: return
         recoveryGeneration = null
         recoveryFileUri = null
-        runVaultOperation {
+        runVaultOperation { surfaceLease ->
             val snapshot = withContext(Dispatchers.IO) {
                 val recoveryKey = BackupCrypto.decodeRecoveryKey(keyText)
                 try {
@@ -458,8 +959,12 @@ class MainActivity : FragmentActivity() {
             var uncertain = false
             try {
                 key.ensureDeviceKek()
-                val cipher = authenticateVault("Recover LocalPass Vault", "Authorize a new vault key",
-                    key.createWrapCipher())
+                val cipher = authenticateVault(
+                    surfaceLease,
+                    "Recover LocalPass Vault",
+                    "Authorize a new vault key",
+                    key.createWrapCipher()
+                )
                 if (!runtime.visible) return@runVaultOperation
                 val count = withContext(Dispatchers.IO) {
                     val dek = VaultCrypto.generateDek()
@@ -490,31 +995,59 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun runVaultOperation(operation: suspend () -> Unit) {
+    private fun runVaultOperation(operation: suspend (SensitiveSurfaceCoordinator.SurfaceLease) -> Unit) {
         if (vaultOperationInProgress || biometricsInProgress != null) return
+        val surfaceLease = runtime.surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.MANUAL_VAULT)
+        if (surfaceLease == null) {
+            statusMessage = "Another protected screen is active."
+            return
+        }
         vaultOperation = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
-                operation()
+                operation(surfaceLease)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 statusMessage = "Vault operation failed: ${error.message ?: "Vault unavailable"}"
             } finally {
+                surfaceLease.close()
                 vaultOperation = null
             }
         }
         vaultOperation?.start()
     }
 
-    private suspend fun authenticateVault(title: String, subtitle: String, cipher: Cipher): Cipher =
-        suspendCancellableCoroutine { continuation ->
-            val prompt = authenticateBiometric(title, subtitle, cipher,
-                onAuthenticated = { if (continuation.isActive) continuation.resume(it) },
-                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) })
-            continuation.invokeOnCancellation {
-                ContextCompat.getMainExecutor(this).execute { prompt.cancelAuthentication() }
+    private suspend fun authenticateVault(
+        surfaceLease: SensitiveSurfaceCoordinator.SurfaceLease,
+        title: String,
+        subtitle: String,
+        cipher: Cipher
+    ): Cipher = suspendCancellableCoroutine { continuation ->
+        val bioLease = surfaceLease.tryAcquireBiometric()
+        if (bioLease == null) {
+            if (continuation.isActive) continuation.resumeWithException(IllegalStateException("Another biometric prompt is active"))
+            return@suspendCancellableCoroutine
+        }
+        val prompt = authenticateBiometric(
+            title,
+            subtitle,
+            cipher,
+            onAuthenticated = { authed ->
+                bioLease.close()
+                if (continuation.isActive) continuation.resume(authed)
+            },
+            onError = { err ->
+                bioLease.close()
+                if (continuation.isActive) continuation.resumeWithException(IllegalStateException(err))
+            }
+        )
+        continuation.invokeOnCancellation {
+            ContextCompat.getMainExecutor(this).execute {
+                prompt.cancelAuthentication()
+                bioLease.close()
             }
         }
+    }
 
     private fun authenticateBiometric(
         title: String,
@@ -555,17 +1088,20 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun enableNativeAutofill() {
-        val request = android.content.Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
-            android.net.Uri.parse("package:$packageName"))
+        val request = android.content.Intent(
+            android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
+            android.net.Uri.parse("package:$packageName")
+        )
         runCatching { startActivity(request) }.onFailure {
             runCatching { startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS)) }
         }
     }
 
     private fun chooseNativeApp(entryId: String, generation: Long) {
-        val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+        val launcher = android.content.Intent(android.content.Intent.ACTION_MAIN)
+            .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
         @Suppress("DEPRECATION")
-        val apps = packageManager.queryIntentActivities(intent, 0).distinctBy { it.activityInfo.packageName }
+        val apps = packageManager.queryIntentActivities(launcher, 0).distinctBy { it.activityInfo.packageName }
             .filter { it.activityInfo.packageName != packageName }.mapNotNull { app ->
                 val binding = com.localpass.app.autofill.installedAppBinding(packageManager, app.activityInfo.packageName)
                     ?: return@mapNotNull null
@@ -586,17 +1122,10 @@ class MainActivity : FragmentActivity() {
                     runtime.refreshVault()
                 }
             }.setNegativeButton("Cancel", null).create()
-        dialog.window?.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE)
-        if (android.os.Build.VERSION.SDK_INT >= 31) dialog.window?.setHideOverlayWindows(true)
+        dialog.window?.let { SensitiveWindow.protect(it) }
         dialog.setOnShowListener {
             dialog.window?.let { dialogWindow ->
-                val callback = dialogWindow.callback
-                dialogWindow.callback = object : android.view.Window.Callback by callback {
-                    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                        val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
-                        return if (event.flags and obscured != 0) true else callback.dispatchTouchEvent(event)
-                    }
-                }
+                dialogWindow.callback = SensitiveWindow.guardedCallback(dialogWindow.callback, ::remaskSensitiveContent)
             }
         }
         dialog.show()
@@ -640,7 +1169,31 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun toHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    private fun withDecodedChars(bytes: ByteArray, block: (CharArray) -> Unit) {
+        val decoded = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+        val chars = CharArray(decoded.remaining())
+        try {
+            decoded.get(chars)
+            block(chars)
+        } finally {
+            chars.fill('\u0000')
+            if (decoded.hasArray()) decoded.array().fill('\u0000')
+        }
+    }
+
     override fun onDestroy() {
+        remaskSensitiveContent()
+        activeFillPrompt?.cancelAuthentication()
+        activeFillPrompt = null
+        activeFillBiometricLease?.close()
+        activeFillBiometricLease = null
+        activeSaveReview?.let { closeActiveSaveReview(it, cancelLocally = !it.finishing) }
+        closeHistorySession()
         pendingPairing?.close()
         super.onDestroy()
     }

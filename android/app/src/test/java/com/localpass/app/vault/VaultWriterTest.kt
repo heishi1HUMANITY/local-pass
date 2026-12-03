@@ -267,4 +267,64 @@ class VaultWriterTest {
             repository.finishAutomaticWrite(another, prompt, another.cipher, { _, _ -> true }))
         assertEquals(1, indexReads)
     }
+
+    @Test fun totpMetadataEditKeepsHistoryRestoreIsReversibleAndResetClearsHistory() {
+        val repository = repository()
+        repository.addOrUpdateEntry(
+            "https://example.com", "alice", "first",
+            totpSecret = "JBSWY3DPEHPK3PXP", allowSubdomains = false,
+            entryId = "a", expectedGeneration = repository.currentGeneration()
+        )
+        val prompt = Any()
+        for (pw in listOf("second", "third")) {
+            val ch = prepare(repository, VaultRepository.AutomaticWriteMode.REPLACE, pw.toByteArray(), prompt)
+            assertEquals(
+                VaultRepository.AutomaticWriteResult.DONE,
+                repository.finishAutomaticWrite(ch, prompt, ch.cipher, { _, _ -> true })
+            )
+        }
+        // Metadata edit (allowSubdomains + TOTP) keeping same password preserves history.
+        repository.unlockWithDek(dek)
+        repository.addOrUpdateEntry(
+            "https://example.com", "alice", "third",
+            totpSecret = "JBSWY3DPEHPK3PXQ", allowSubdomains = true,
+            entryId = "a", expectedGeneration = repository.currentGeneration()
+        )
+        fun listHistory(): List<VaultRepository.HistoryOption> {
+            val ch = repository.prepareRecovery("a", VaultRepository.RecoveryAction.ListHistory,
+                repository.currentGeneration(), prompt, ::unwrap)
+            return (repository.finishRecovery(ch, prompt, ch.cipher) as VaultRepository.RecoveryResult.History).options
+        }
+        val beforeRestore = listHistory()
+        assertEquals(listOf(true, false), beforeRestore.map { it.pinned })
+
+        // Restore pinned ("first"); previous active ("third") moves to recent so restore is reversible.
+        val restorePinned = repository.prepareRecovery("a", VaultRepository.RecoveryAction.RestorePinned,
+            repository.currentGeneration(), prompt, ::unwrap)
+        assertEquals(VaultRepository.RecoveryResult.Done, repository.finishRecovery(restorePinned, prompt, restorePinned.cipher))
+        assertFalse(repository.isUnlocked())
+        repository.unlockWithDek(dek)
+        assertEquals("first", repository.exportSnapshot().entries.single().secret)
+        val afterFirstRestore = listHistory()
+        assertEquals(3, afterFirstRestore.size)
+
+        // Reverse by restoring the most recent displaced password ("third" at recentIndex = 1).
+        val lastRecent = afterFirstRestore.last { !it.pinned }
+        val restoreRecent = repository.prepareRecovery(
+            "a", VaultRepository.RecoveryAction.RestoreRecent(requireNotNull(lastRecent.recentIndex)),
+            repository.currentGeneration(), prompt, ::unwrap
+        )
+        assertEquals(VaultRepository.RecoveryResult.Done, repository.finishRecovery(restoreRecent, prompt, restoreRecent.cipher))
+        repository.unlockWithDek(dek)
+        assertEquals("third", repository.exportSnapshot().entries.single().secret)
+
+        // Reset history clears both pinned and recent while keeping active password intact.
+        val reset = repository.prepareRecovery("a", VaultRepository.RecoveryAction.ResetHistory,
+            repository.currentGeneration(), prompt, ::unwrap)
+        assertEquals(VaultRepository.RecoveryResult.Done, repository.finishRecovery(reset, prompt, reset.cipher))
+        assertFalse(repository.isUnlocked())
+        repository.unlockWithDek(dek)
+        assertEquals("third", repository.exportSnapshot().entries.single().secret)
+        assertTrue(listHistory().isEmpty())
+    }
 }

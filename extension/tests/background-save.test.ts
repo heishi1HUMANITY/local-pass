@@ -184,3 +184,165 @@ test("expired and overlong deadlines are refused before native handoff", async (
     assert.equal(env.ports[0]?.commands.some((command) => command.cmd === "save_password"), false);
   }
 });
+
+test("webNavigation permission denial refuses prepare before opening native port, then enable succeeds", async () => {
+  const env = environment();
+  let hasPermission = false;
+  env.api.permissions.contains = async () => hasPermission;
+  const broker = new SaveBroker();
+
+  const denied = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup) as { ok: boolean; error?: string };
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error, "Enable save permission first.");
+  assert.equal(env.ports.length, 0);
+  assert.equal(env.messages.length, 0);
+
+  hasPermission = true;
+  const enabled = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup) as { ok: boolean };
+  assert.equal(enabled.ok, true);
+  assert.equal(env.ports.length, 1);
+  broker.invalidate(true);
+});
+
+test("create vs replace prep enforces account rules and rejects http origins", async () => {
+  const env = environment();
+  const broker = new SaveBroker();
+
+  // create mode rejects non-empty popup account
+  const badCreate = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "alice" }, env.popup) as { ok: boolean };
+  assert.equal(badCreate.ok, false);
+  assert.equal(env.ports.length, 0);
+
+  // replace mode rejects empty, bidi-control, C0-control, or >512-byte account
+  for (const badAccount of ["", "alice\u202e", "alice\u0007", "a".repeat(513)]) {
+    const badReplace = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "replace", account: badAccount }, env.popup) as { ok: boolean };
+    assert.equal(badReplace.ok, false);
+    assert.equal(env.ports.length, 0);
+  }
+
+  // HTTP localhost is always rejected for save even on localhost
+  env.tab.url = "http://localhost:3000/signup";
+  env.frame.url = "http://localhost:3000/signup";
+  const httpPrep = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup) as { ok: boolean; error?: string };
+  assert.equal(httpPrep.ok, false);
+  assert.equal(httpPrep.error, "Save requires an HTTPS page.");
+  assert.equal(env.ports.length, 0);
+
+  // Valid create prep arms with mode "create" and empty account
+  env.tab.url = "https://example.com/signup";
+  env.frame.url = "https://example.com/signup";
+  const okCreate = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup) as { ok: boolean };
+  assert.equal(okCreate.ok, true);
+  assert.deepEqual(env.messages.at(-1), {
+    type: "LOCALPASS_SAVE_ARM",
+    operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+    origin: "https://example.com",
+    mode: "create",
+    account: "",
+    expiresAt: (env.messages.at(-1) as { expiresAt: number }).expiresAt,
+  });
+  broker.invalidate(true);
+
+  // Valid replace prep arms with mode "replace" and exact popup account
+  const okReplace = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "replace", account: "alice@example.com" }, env.popup) as { ok: boolean };
+  assert.equal(okReplace.ok, true);
+  const armMsg = env.messages.at(-1) as { type: string; mode: string; account: string };
+  assert.equal(armMsg.type, "LOCALPASS_SAVE_ARM");
+  assert.equal(armMsg.mode, "replace");
+  assert.equal(armMsg.account, "alice@example.com");
+  broker.invalidate(true);
+});
+
+test("mismatched account on replace candidate is rejected and cleared before native handoff", async () => {
+  const env = environment();
+  const broker = new SaveBroker();
+  await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "replace", account: "alice@example.com" }, env.popup);
+
+  const candidate = {
+    type: "LOCALPASS_SAVE_CANDIDATE" as const,
+    operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+    username: "bob@example.com",
+    password: "secret-password",
+    destination: "https://example.com/finish",
+    deadlineMs: Date.now() + 4500,
+  };
+  const result = await broker.handle(candidate, env.content) as { ok: boolean };
+  assert.equal(result.ok, false);
+  assert.equal(candidate.password, "");
+  assert.equal(env.ports[0]?.commands.some((command) => command.cmd === "save_password"), false);
+  assert.equal(env.ports[0]?.closed, true);
+});
+
+test("5s application deadline is preserved without renewal and expiry during async verification aborts handoff", async () => {
+  const realNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  try {
+    // Part 1: original deadline (1800ms remaining) is forwarded verbatim, never renewed to now + 5000.
+    const env1 = environment();
+    const broker1 = new SaveBroker();
+    await broker1.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env1.popup);
+    const originalDeadline = now + 1800;
+    env1.api.tabs.get = async () => {
+      now += 600;
+      return env1.tab;
+    };
+    const candidate1 = {
+      type: "LOCALPASS_SAVE_CANDIDATE" as const,
+      operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+      username: "alice",
+      password: "secret",
+      destination: "https://example.com/finish",
+      deadlineMs: originalDeadline,
+    };
+    const res1 = await broker1.handle(candidate1, env1.content) as { ok: boolean };
+    assert.equal(res1.ok, true);
+    assert.equal(env1.ports[0]?.commands[1]?.deadline_ms, originalDeadline);
+    assert.notEqual(env1.ports[0]?.commands[1]?.deadline_ms, now + 5000);
+
+    // Part 2: if clock passes original deadline during async tab/frame verification, handoff aborts without renewal.
+    const env2 = environment();
+    const broker2 = new SaveBroker();
+    await broker2.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env2.popup);
+    const shortDeadline = now + 500;
+    env2.api.tabs.get = async () => {
+      now = shortDeadline + 1;
+      return env2.tab;
+    };
+    const candidate2 = {
+      type: "LOCALPASS_SAVE_CANDIDATE" as const,
+      operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+      username: "alice",
+      password: "secret",
+      destination: "https://example.com/finish",
+      deadlineMs: shortDeadline,
+    };
+    const res2 = await broker2.handle(candidate2, env2.content) as { ok: boolean };
+    assert.equal(res2.ok, false);
+    assert.equal(candidate2.password, "");
+    assert.equal(env2.ports[0]?.commands.some((command) => command.cmd === "save_password"), false);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("disconnected port invalidates arm and refuses any subsequent candidate without opening a new port", async () => {
+  const env = environment();
+  const broker = new SaveBroker();
+  await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup);
+
+  env.ports[0]?.disconnect();
+  const candidate = {
+    type: "LOCALPASS_SAVE_CANDIDATE" as const,
+    operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+    username: "alice",
+    password: "secret",
+    destination: "https://example.com/finish",
+    deadlineMs: Date.now() + 4500,
+  };
+  const result = await broker.handle(candidate, env.content) as { ok: boolean };
+  assert.equal(result.ok, false);
+  assert.equal(candidate.password, "");
+  assert.equal(env.ports.length, 1);
+  assert.equal(env.ports[0]?.commands.some((command) => command.cmd === "save_password"), false);
+});

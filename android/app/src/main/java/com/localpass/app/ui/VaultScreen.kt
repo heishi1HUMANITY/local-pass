@@ -48,7 +48,14 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.localpass.app.vault.VaultEntryMetadata
+
+data class PendingSaveItem(
+    val operationIdHex: String,
+    val source: String
+)
 
 @Composable
 fun VaultScreen(
@@ -72,10 +79,21 @@ fun VaultScreen(
     onDeleteEntry: (entryId: String) -> Unit,
     onBindEntry: (entryId: String) -> Unit,
     onEnableAutofill: () -> Unit,
+    pendingSaves: List<PendingSaveItem> = emptyList(),
+    pcSaveEnabled: Boolean = false,
+    browserSaveEnabled: Boolean = false,
+    onSetPcSaveEnabled: (Boolean) -> Unit = {},
+    onSetBrowserSaveEnabled: (Boolean) -> Unit = {},
+    onReviewPendingSave: (operationIdHex: String) -> Unit = {},
+    onDismissPendingSave: (operationIdHex: String) -> Unit = {},
+    onEditEntry: (entryId: String, origin: String, username: String, password: String?, totpSecret: String?, clearTotp: Boolean, allowSubdomains: Boolean, generation: Long) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onOpenPasswordHistory: (VaultEntryMetadata) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showAddDialog by remember(isUnlocked) { mutableStateOf(false) }
     var addGeneration by remember(isUnlocked) { mutableStateOf(0L) }
+    var editingEntry by remember(isUnlocked) { mutableStateOf<VaultEntryMetadata?>(null) }
+    var editGeneration by remember(isUnlocked) { mutableStateOf(0L) }
     var settingsExpanded by remember(isUnlocked) { mutableStateOf(!isUnlocked) }
     val listState = key(isUnlocked) { rememberLazyListState() }
     val hardwareLabel = if (isStrongBoxBacked) "StrongBox Keystore" else "TEE Keystore"
@@ -87,6 +105,43 @@ fun VaultScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            if (pendingSaves.isNotEmpty()) {
+                item {
+                    Panel {
+                        Text("Pending password saves (${pendingSaves.size})", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            "Review each request explicitly before saving to your vault.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        pendingSaves.forEachIndexed { index, pending ->
+                            if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("From ${pending.source}", style = MaterialTheme.typography.titleMedium)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    LocalPassButton(
+                                        onClick = { onReviewPendingSave(pending.operationIdHex) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Review")
+                                    }
+                                    OutlinedButton(
+                                        shape = MaterialTheme.shapes.extraSmall,
+                                        onClick = { onDismissPendingSave(pending.operationIdHex) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Dismiss")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 if (isUnlocked) {
                     Panel {
@@ -158,6 +213,10 @@ fun VaultScreen(
                         OutlinedButton(onClick = onEnableAutofill, modifier = Modifier.fillMaxWidth()) { Text("Set up Android autofill") }
                         SettingSwitch("Background listening", "Receive autofill requests in the background.", backgroundListening, onSetBackgroundListening)
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SettingSwitch("PC password saving", "Allow authorized paired PCs to propose password saves over LAN.", pcSaveEnabled, onSetPcSaveEnabled)
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SettingSwitch("Android browser saving", "Allow verified Android browsers to propose password saves.", browserSaveEnabled, onSetBrowserSaveEnabled)
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         SettingSwitch("Experimental Bluetooth", "Allow PC connections over BLE.", experimentalBle, onSetExperimentalBle)
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         SettingSwitch("Localhost development", "Allow HTTP localhost and 127.0.0.1 for this session.", allowDevLocalhost, onSetDevLocalhost)
@@ -181,7 +240,6 @@ fun VaultScreen(
                                 Text(entry.canonicalOrigin, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
                                 Text(entry.username, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 entry.nativeAppBinding?.let { Text("App: ${it.packageName}", style = MaterialTheme.typography.bodySmall) }
-                                TextButton(onClick = { onBindEntry(entry.entryId) }) { Text("Choose Android app") }
                                 val tags = buildList {
                                     if (entry.allowSubdomains) add("Subdomains")
                                     if (entry.hasTotp) add("TOTP")
@@ -189,6 +247,14 @@ fun VaultScreen(
                                 if (tags.isNotEmpty()) {
                                     Text(tags.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                                 }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = {
+                                        editGeneration = currentGeneration()
+                                        editingEntry = entry
+                                    }) { Text("Edit") }
+                                    TextButton(onClick = { onOpenPasswordHistory(entry) }) { Text("Password history") }
+                                }
+                                TextButton(onClick = { onBindEntry(entry.entryId) }) { Text("Choose Android app") }
                             }
                             IconButton(onClick = { onDeleteEntry(entry.entryId) }) {
                                 Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete login")
@@ -218,6 +284,17 @@ fun VaultScreen(
             onSave = { origin, username, password, totp, allowSubdomains ->
                 onAddEntry(origin, username, password, totp, allowSubdomains, addGeneration)
                 showAddDialog = false
+            }
+        )
+    }
+
+    editingEntry?.let { current ->
+        EditCredentialDialog(
+            entry = current,
+            onDismiss = { editingEntry = null },
+            onSave = { origin, username, password, totp, clearTotp, allowSubdomains ->
+                onEditEntry(current.entryId, origin, username, password, totp, clearTotp, allowSubdomains, editGeneration)
+                editingEntry = null
             }
         )
     }
@@ -320,6 +397,110 @@ private fun AddCredentialDialog(
             TextButton(onClick = onDismiss) {
                 Text("Cancel")
             }
-        }
+        },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
+    )
+}
+
+@Composable
+private fun EditCredentialDialog(
+    entry: VaultEntryMetadata,
+    onDismiss: () -> Unit,
+    onSave: (origin: String, username: String, password: String?, totp: String?, clearTotp: Boolean, allowSubdomains: Boolean) -> Unit
+) {
+    var origin by remember(entry.entryId) { mutableStateOf(entry.canonicalOrigin) }
+    var username by remember(entry.entryId) { mutableStateOf(entry.username) }
+    var password by remember(entry.entryId) { mutableStateOf("") }
+    var totp by remember(entry.entryId) { mutableStateOf("") }
+    var clearTotp by remember(entry.entryId) { mutableStateOf(false) }
+    var allowSubdomains by remember(entry.entryId) { mutableStateOf(entry.allowSubdomains) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit Credential") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = origin,
+                    onValueChange = { origin = it },
+                    label = { Text("Origin (https://example.com)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("New password (leave blank to keep current)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = totp,
+                    onValueChange = {
+                        totp = it
+                        if (it.isNotBlank()) clearTotp = false
+                    },
+                    label = {
+                        Text(
+                            if (entry.hasTotp) "New TOTP Secret (leave blank to keep current)"
+                            else "TOTP Secret (optional Base32)"
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (entry.hasTotp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = clearTotp,
+                            onCheckedChange = {
+                                clearTotp = it
+                                if (it) totp = ""
+                            }
+                        )
+                        Text("Remove TOTP secret")
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = allowSubdomains,
+                        onCheckedChange = { allowSubdomains = it }
+                    )
+                    Text("Allow subdomains (eTLD+1 safe)")
+                }
+                Spacer(Modifier.height(2.dp))
+            }
+        },
+        confirmButton = {
+            LocalPassButton(
+                onClick = {
+                    onSave(
+                        origin.trim(),
+                        username.trim(),
+                        password.ifEmpty { null },
+                        totp.trim().ifEmpty { null },
+                        clearTotp,
+                        allowSubdomains
+                    )
+                },
+                enabled = origin.isNotBlank() && username.isNotBlank()
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
     )
 }

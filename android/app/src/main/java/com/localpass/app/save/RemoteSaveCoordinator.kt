@@ -23,7 +23,8 @@ internal class RemoteSaveCoordinator(
     private val onResolution: (Status) -> Unit,
     private val onReviewClosed: (String) -> Unit,
     private val onPendingChanged: () -> Unit,
-    private val random: SecureRandom = SecureRandom()
+    private val random: SecureRandom = SecureRandom(),
+    private val otherActiveCount: () -> Int = { 0 }
 ) : Closeable {
     internal enum class Status { PENDING, DONE, NOT_SAVED, UNKNOWN }
     internal data class QuoteReply(val operationId: ByteArray, val ttlMs: Long)
@@ -53,6 +54,10 @@ internal class RemoteSaveCoordinator(
         return policy.pcEnabled && owner(key) in policy.peerKeys
     }
     fun isAuthorized(key: ByteArray): Boolean = vault.withWriterAuthority { authorized(key) }
+    internal fun activeSlotCount(): Int = vault.withWriterAuthority {
+        expire()
+        pending.size + receipts.size
+    }
     fun endSession(session: Any) = vault.withWriterAuthority {
         quotes.entries.removeAll { it.value.session === session }
     }
@@ -97,8 +102,10 @@ internal class RemoteSaveCoordinator(
         expire()
         if (!authorized(peer)) return@withWriterAuthority null
         val owner = owner(peer)
+        val external = otherActiveCount()
         if (!budget(quoteAttempts, owner, 3) || quotes.values.any { it.owner == owner } ||
-            pending.values.any { it.quote.owner == owner } || quotes.size >= 4 ||
+            pending.values.any { it.quote.owner == owner } || quotes.size + external >= 4 ||
+            pending.size + receipts.size + external >= 4 ||
             !replay.checkAndRecord(owner, requestId, timestamp)) return@withWriterAuthority null
         val operation = ByteArray(16).also(random::nextBytes)
         val token = id(operation)
@@ -119,7 +126,7 @@ internal class RemoteSaveCoordinator(
             return@withWriterAuthority Status.NOT_SAVED
         }
         if (
-            pending.size >= 4 || pending.size + receipts.size >= 4 ||
+            pending.size + receipts.size + otherActiveCount() >= 4 ||
             !replay.checkAndRecord(owner, request.requestId, request.timestampMs)) return@withWriterAuthority Status.NOT_SAVED
         quotes.remove(operation)
         val deadline = minOf(quote.deadline, plus(elapsed(), 60_000))
@@ -242,6 +249,18 @@ internal class RemoteSaveCoordinator(
             } else false
         }
         receipts.entries.removeAll { it.value.owner == owner }
+        onPendingChanged()
+    }
+
+    /** Must run inside the same writer authority as disabling PC password saving globally. */
+    fun revokeAll() = vault.withWriterAuthority {
+        quotes.clear()
+        pending.forEach { (operation, entry) ->
+            if (entry.challenge != null) runCatching { onReviewClosed(operation) }
+            entry.clear()
+        }
+        pending.clear()
+        receipts.clear()
         onPendingChanged()
     }
 

@@ -1,8 +1,13 @@
 package com.localpass.app
 
 import android.app.Application
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.IntentSender
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
+import com.localpass.app.autofill.BrowserAutofillSession
+import com.localpass.app.autofill.BrowserSaveReviewActivity
 import com.localpass.app.crypto.KeystoreManager
 import com.localpass.app.crypto.NoiseRole
 import com.localpass.app.crypto.NoiseSession
@@ -18,7 +23,9 @@ import com.localpass.app.protocol.ReplayCheckResult
 import com.localpass.app.protocol.ReplayGuard
 import com.localpass.app.protocol.SaveCommand
 import com.localpass.app.protocol.SaveWire
+import com.localpass.app.save.BrowserSaveCoordinator
 import com.localpass.app.save.RemoteSaveCoordinator
+import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.transport.BleGattTransport
 import com.localpass.app.transport.LanTcpServer
 import com.localpass.app.transport.NsdAdvertiser
@@ -36,7 +43,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -45,6 +54,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 
 class LocalPassApplication : Application() {
     internal val runtime by lazy { LocalPassRuntime(this) }
@@ -54,6 +64,7 @@ internal data class PendingApprovalSession(
     val request: FillRequest,
     val canonicalOrigin: CanonicalOrigin,
     val ui: PendingApprovalUiModel,
+    val surfaceLease: SensitiveSurfaceCoordinator.SurfaceLease,
     val deferred: CompletableDeferred<FillResponse> = CompletableDeferred()
 )
 
@@ -82,6 +93,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal val pendingApproval = runtime.pendingApproval
     internal val vault = runtime.vault
     internal val settings = runtime.settings
+    internal val savePolicy = runtime.savePolicy
+    internal val pendingSaves = runtime.pendingSaves
+    internal val reviewClosed = runtime.reviewClosed
 }
 
 /** Application-owned transports and approval state. Lifecycle mutations are made on the main thread. */
@@ -89,14 +103,35 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     val keystore = KeystoreManager(application)
     val vaultRepository = VaultRepository(File(application.filesDir, "vault"))
     val pairingStore = PairingStore(File(application.filesDir, "pairing"), keystore.pairingKeyWrapper())
+    val surfaceCoordinator = SensitiveSurfaceCoordinator()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val replayGuard = ReplayGuard()
     private val saveSessions = mutableMapOf<String, MutableSet<ReliableFrameTransport>>()
-    private val saveCoordinator = RemoteSaveCoordinator(
-        vaultRepository, pairingStore, SystemClock::elapsedRealtime, System::currentTimeMillis,
+    private val browserReviewRequestCodes = AtomicInteger(10_000)
+    private val _reviewClosed = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val reviewClosed = _reviewClosed.asSharedFlow()
+    private val _savePolicy = MutableStateFlow(pairingStore.savePolicy())
+    val savePolicy = _savePolicy.asStateFlow()
+    private val _pendingSaves = MutableStateFlow<List<RemoteSaveCoordinator.PendingSummary>>(emptyList())
+    val pendingSaves = _pendingSaves.asStateFlow()
+    val saveCoordinator = RemoteSaveCoordinator(
+        vault = vaultRepository,
+        pairings = pairingStore,
+        elapsed = SystemClock::elapsedRealtime,
+        wall = System::currentTimeMillis,
         onResolution = { _vault.value = readVaultState() },
-        onReviewClosed = { },
-        onPendingChanged = { }
+        onReviewClosed = { operation -> _reviewClosed.tryEmit(operation) },
+        onPendingChanged = { publishPendingSaves() },
+        otherActiveCount = { browserActiveSlots() }
+    )
+    val browserSaveCoordinator = BrowserSaveCoordinator(
+        vault = vaultRepository,
+        pairings = pairingStore,
+        elapsed = SystemClock::elapsedRealtime,
+        otherActiveCount = { saveCoordinator.activeSlotCount() },
+        createReviewIntentSender = ::createBrowserSaveReviewSender,
+        onResolution = { _vault.value = readVaultState() },
+        onReviewClosed = { token -> _reviewClosed.tryEmit(token) }
     )
     private val approvalMutex = Mutex()
     private val _pendingApproval = MutableStateFlow<PendingApprovalSession?>(null)
@@ -105,6 +140,33 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     val vault = _vault.asStateFlow()
     private val _settings = MutableStateFlow(ListenerSettings())
     val settings = _settings.asStateFlow()
+
+    init {
+        BrowserAutofillSession.installAdmission(browserSaveCoordinator)
+    }
+
+    private fun browserActiveSlots(): Int = browserSaveCoordinator.activeSlotCount()
+
+    private fun createBrowserSaveReviewSender(token: String): IntentSender {
+        val intent = Intent(application, BrowserSaveReviewActivity::class.java)
+            .putExtra(BrowserSaveReviewActivity.EXTRA_TOKEN, token)
+        return PendingIntent.getActivity(
+            application,
+            browserReviewRequestCodes.incrementAndGet(),
+            intent,
+            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+        ).intentSender
+    }
+
+    private fun publishPendingSaves() {
+        val list = saveCoordinator.pendingSummaries()
+        _pendingSaves.value = list
+        if (list.isEmpty()) {
+            LocalPassNotifications.clearPendingSave(application)
+        } else if (!visible && settings.value.backgroundListening) {
+            LocalPassNotifications.showPendingSave(application)
+        }
+    }
 
     private var lan: LanTcpServer? = null
     private var advertiser: NsdAdvertiser? = null
@@ -116,6 +178,9 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     fun showUi() {
         visible = true
         LocalPassNotifications.clearApproval(application)
+        LocalPassNotifications.clearPendingSave(application)
+        _savePolicy.value = pairingStore.savePolicy()
+        _pendingSaves.value = saveCoordinator.pendingSummaries()
         updateListeners()
         recordInteraction()
     }
@@ -124,8 +189,13 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         if (changingConfigurations) return
         visible = false
         if (!pickingFile) lockVault()
-        if (settings.value.backgroundListening && pendingApproval.value != null) {
-            LocalPassNotifications.showApproval(application)
+        if (settings.value.backgroundListening) {
+            if (pendingApproval.value != null) {
+                LocalPassNotifications.showApproval(application)
+            }
+            if (_pendingSaves.value.isNotEmpty()) {
+                LocalPassNotifications.showPendingSave(application)
+            }
         }
         updateListeners()
     }
@@ -168,14 +238,64 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         updateListeners()
     }
 
+    fun setPcSaveEnabled(enabled: Boolean) {
+        val current = pairingStore.savePolicy()
+        updateSavePolicy(enabled, current.browserEnabled, current.peerKeys)
+    }
+
+    fun setBrowserSaveEnabled(enabled: Boolean) {
+        val current = pairingStore.savePolicy()
+        updateSavePolicy(current.pcEnabled, enabled, current.peerKeys)
+    }
+
+    fun setPeerSaveGrant(pcId: String, enabled: Boolean) {
+        val pc = pairingStore.findById(pcId) ?: error("Paired PC not found")
+        val key = Base64.getEncoder().encodeToString(pc.pcPub)
+        val current = pairingStore.savePolicy()
+        val nextPeers = if (enabled) current.peerKeys + key else current.peerKeys - key
+        updateSavePolicy(current.pcEnabled, current.browserEnabled, nextPeers)
+    }
+
+    private fun updateSavePolicy(pcEnabled: Boolean, browserEnabled: Boolean, peerKeys: Set<String>) {
+        try {
+            pairingStore.updateSavePolicy(vaultRepository, pcEnabled, browserEnabled, peerKeys, ::onSavePolicyRevoked)
+        } finally {
+            _savePolicy.value = pairingStore.savePolicy()
+            _pendingSaves.value = saveCoordinator.pendingSummaries()
+        }
+    }
+
+    private fun onSavePolicyRevoked(before: PairingStore.SavePolicy, after: PairingStore.SavePolicy) {
+        if (before.pcEnabled && !after.pcEnabled) {
+            saveCoordinator.revokeAll()
+            saveSessions.values.flatten().forEach { runCatching { it.close() } }
+            saveSessions.clear()
+        } else {
+            val revokedKeys = before.peerKeys - after.peerKeys
+            for (encoded in revokedKeys) {
+                runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()?.let { saveCoordinator.revoke(it) }
+                saveSessions.remove(encoded)?.forEach { runCatching { it.close() } }
+            }
+        }
+        if (before.browserEnabled != after.browserEnabled) {
+            browserSaveCoordinator.onPolicyChanged(after.browserEnabled)
+        }
+    }
+
     fun removePairedPc(pcId: String) {
         val publicKey = pairingStore.findById(pcId)?.pcPub?.copyOf()
-        pairingStore.removePairedPc(vaultRepository, pcId) { _, _ ->
-            if (publicKey != null) {
-                saveCoordinator.revoke(publicKey)
-                val key = Base64.getEncoder().encodeToString(publicKey)
-                saveSessions.remove(key)?.forEach { runCatching { it.close() } }
+        try {
+            pairingStore.removePairedPc(vaultRepository, pcId) { before, after ->
+                onSavePolicyRevoked(before, after)
+                if (publicKey != null) {
+                    saveCoordinator.revoke(publicKey)
+                    val key = Base64.getEncoder().encodeToString(publicKey)
+                    saveSessions.remove(key)?.forEach { runCatching { it.close() } }
+                }
             }
+        } finally {
+            _savePolicy.value = pairingStore.savePolicy()
+            _pendingSaves.value = saveCoordinator.pendingSummaries()
         }
         updateListeners()
     }
@@ -234,7 +354,7 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         transport: ReliableFrameTransport
     ) {
         try {
-            if (source == SessionTransport.LAN && demux == ProtocolFraming.DEMUX_SAVE && SAVE_RUNTIME_ENABLED) {
+            if (source == SessionTransport.LAN && demux == ProtocolFraming.DEMUX_SAVE) {
                 handleSaveSession(transport)
                 return
             }
@@ -242,7 +362,6 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
                 transport.close()
                 return
             }
-            // Save sessions are rejected until their authenticated coordinator is installed.
             if (demux != ProtocolFraming.DEMUX_FILL) {
                 transport.close()
                 return
@@ -310,7 +429,7 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         }
     }
 
-    /** LAN-only save protocol. It remains disabled until protected review integration is complete. */
+    /** LAN-only save protocol. Fail-closed via PairingStore policy and coordinator authorization. */
     private suspend fun handleSaveSession(transport: ReliableFrameTransport) {
         val first = transport.readFrame()
         var peer: PairedPcRecord? = null
@@ -407,11 +526,6 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         }
     }
 
-    companion object {
-        // Release activation requires the complete protected review and verified device evidence.
-        private const val SAVE_RUNTIME_ENABLED = false
-    }
-
     private suspend fun processFillRequest(
         pc: PairedPcRecord,
         req: FillRequest
@@ -449,6 +563,12 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
             return FillResponse(req.requestId, FillStatus.DENIED,
                 error = "Another approval request is already pending")
         }
+        val surfaceLease = surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.PC_FILL)
+        if (surfaceLease == null) {
+            approvalMutex.unlock()
+            return FillResponse(req.requestId, FillStatus.DENIED,
+                error = "Another protected screen is active")
+        }
         val session = PendingApprovalSession(req, canonicalOrigin, PendingApprovalUiModel(
             requestIdHex = req.requestId.joinToString("") { "%02x".format(it) },
             pcName = pc.pcName,
@@ -457,7 +577,7 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
             canonicalOrigin = canonicalOrigin,
             isCrossOrigin = false,
             action = req.action
-        ))
+        ), surfaceLease)
         try {
             withContext(Dispatchers.Main.immediate) {
                 _pendingApproval.value = session
@@ -473,6 +593,7 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
                     LocalPassNotifications.clearApproval(application)
                 }
             }
+            surfaceLease.close()
             approvalMutex.unlock()
         }
     }
