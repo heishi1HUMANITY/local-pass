@@ -102,6 +102,30 @@ pub fn read_native_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>> {
     Ok(Some(payload))
 }
 
+/// Reads a native frame into an owner that clears even partially read payloads.
+pub fn read_secure_native_frame<R: Read>(
+    reader: &mut R,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    let mut header = [0u8; 4];
+    let mut used = 0;
+    while used < header.len() {
+        match reader.read(&mut header[used..]) {
+            Ok(0) if used == 0 => return Ok(None),
+            Ok(0) => return Err(anyhow!("unexpected EOF while reading native frame header")),
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let len = u32::from_le_bytes(header) as usize;
+    if len == 0 || len > MAX_NATIVE_MSG_BYTES {
+        return Err(anyhow!("invalid native frame length"));
+    }
+    let mut payload = zeroize::Zeroizing::new(vec![0; len]);
+    reader.read_exact(&mut payload)?;
+    Ok(Some(payload))
+}
+
 /// Writes one Native Messaging frame `[u32 LE length][UTF-8 JSON]` and flushes.
 pub fn write_native_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<()> {
     if payload.is_empty() || payload.len() > MAX_NATIVE_MSG_BYTES {

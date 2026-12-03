@@ -25,6 +25,8 @@ Immediately after opening a transport stream, the TCP/transport connector MUST s
   - Role: **PC = Initiator**, **Phone = Responder**
   - Both static public keys (`pc_pub`, `phone_pub`) are known from prior pairing. Unrecognized static keys MUST abort the handshake immediately.
 
+- `0x03`: **Authenticated Password Save Session**, LAN TCP only, using `Noise_KK_25519_ChaChaPoly_BLAKE2s` with prologue `b"localpass-v1-save"` and PC as initiator. BLE rejects this demux before handshake. The phone checks its device switch and authenticated PC grant before reading a save frame.
+
 ### 1.3 Noise Handshake & Transport Messages
 - Each Noise handshake message (`-> e, es, s, ss`, `<- e, ee, se`, etc.) is sent as a single framed payload (`[u32 BE len][handshake_msg]`).
 - Once `is_handshake_finished()` is true, each application payload is a CBOR-encoded message encrypted via Noise `write_message` (ChaCha20-Poly1305 AEAD, 16-byte tag) and sent as a single frame (`[u32 BE len][ciphertext_with_tag]`).
@@ -135,6 +137,39 @@ For a TOTP request, the approved credential contains only a six-digit RFC 6238 c
 
 ---
 
+### 3.5 Password Save Messages
+
+All keys are text. A phone-generated random 16-byte `operation_id` is a single-use quote capability. Each command has an independent random request ID and UTC timestamp; replies echo the command ID.
+
+```cddl
+id = bytes .size 16
+request-fields = (request_id: id, timestamp_ms: uint)
+save-quote = {type: "save_quote_req", request-fields}
+save-quote-reply = save-quote-ready / {
+  type: "save_quote_res", request_id: id, status: "NOT_SAVED"
+}
+save-quote-ready = {
+  type: "save_quote_res", request_id: id, status: "READY",
+  operation_id: id, ttl_ms: 1..120000
+}
+save-password = {
+  type: "save_req", request-fields, operation_id: id,
+  origin: tstr, top_level_origin: tstr,
+  mode: "create" / "replace", username: tstr, new_password: tstr
+}
+save-status = {type: "save_status_req", request-fields, operation_id: id}
+save-cancel = {type: "save_cancel_req", request-fields, operation_id: id}
+save-receipt = {
+  type: "save_res" / "save_status_res" / "save_cancel_res",
+  request_id: id, operation_id: id,
+  status: "PENDING" / "DONE" / "NOT_SAVED" / "UNKNOWN"
+}
+```
+
+Username is 1–512 UTF-8 bytes without C0/C1 or Unicode Bidi_Control characters. Password is 1–1024 UTF-8 bytes. Both origins must be the same exact canonical HTTPS origin. Quotes expire on the phone monotonic clock within 120 seconds; candidates expire by the quote deadline and within 60 seconds of intake. A duplicate save request must not mutate an existing candidate or receipt. DONE requires an approved resolution; missing, expired or foreign receipts yield UNKNOWN. Status and cancellation require the authenticated owner. After an acknowledgement loss, query the operation ID; never resend the password.
+
+---
+
 ## 4. Native Messaging JSON Protocol (Extension <-> PC Native Helper)
 
 Uses standard Chrome/Edge Native Messaging framing on `stdin` / `stdout`:
@@ -151,6 +186,10 @@ Uses standard Chrome/Edge Native Messaging framing on `stdin` / `stdout`:
 - `{"cmd":"list_devices"}`
 - `{"cmd":"remove_device","phone_id":string}`
 - `{"cmd":"fill","origin":string,"top_level_origin":string,"action":"login"|"totp","phone_id"?:string}`
+
+The dedicated save port accepts `{"cmd":"save_quote","phone_id":string}` and returns data `{ "status":"READY", "operation_id":string, "ttl_ms":number }`; operation IDs are unpadded base64url of the 16-byte capability. The next message is `{"cmd":"save_password","origin":string,"top_level_origin":string,"mode":"create"|"replace","username":string,"new_password":string,"deadline_ms":number}`. The deadline is UTC Unix milliseconds fixed at the first browser read plus 5000 ms; expired deadlines and those more than 5000 ms ahead are rejected. A successful handoff returns data `{ "status":string, "operation_id":string }`. `{"cmd":"save_cancel"}` cancels on the quote port. A new port may use `{"cmd":"save_status"|"save_cancel","phone_id":string,"operation_id":string}`, returning data `{ "status":string }`. Failures carry the generic error `save unavailable`.
+
+The dedicated save port uses `save_quote`, `save_password`, `save_status`, and `save_cancel`. The quote and candidate share an authenticated LAN save session; status and cancel may use a new save session authenticated as the same paired key. The helper keeps the quote session open only until its deadline or one candidate handoff, exits on native stdin EOF, cancellation, or idle/deadline expiry, and zeroizes owned candidate buffers. A lost receipt is queried using the previously obtained operation ID; a candidate is never resent. This save port is separate from one-shot fill messaging.
 
 ### Responses
 Always:

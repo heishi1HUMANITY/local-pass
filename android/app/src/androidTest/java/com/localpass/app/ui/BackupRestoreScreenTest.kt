@@ -35,7 +35,7 @@ class BackupRestoreScreenTest {
 
     @Test
     fun lockClearsSecretsAndRejectsPickerResultInNextSession() {
-        val vault = MutableStateFlow(VaultSessionState(true, VaultUnlockSession(), false, emptyList()))
+        val vault = MutableStateFlow(VaultSessionState(true, VaultUnlockSession(), false, emptyList(), 0L))
         val statuses = mutableListOf<String>()
         val pickerTransitions = mutableListOf<Boolean>()
         val registry = object : ActivityResultRegistry() {
@@ -60,7 +60,8 @@ class BackupRestoreScreenTest {
                         vault = vault,
                         statusMessage = null,
                         onExportBackupBytes = { _, _ -> error("Unexpected export") },
-                        onImportBackupBytes = { _, _, _, _ -> error("Unexpected restore") },
+                        currentGeneration = { 0L },
+                        onImportBackupBytes = { _, _, _, _, _ -> error("Unexpected restore") },
                         onStatusMessage = { statuses += it },
                         onFilePickerActive = { pickerTransitions += it }
                     )

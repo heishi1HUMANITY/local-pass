@@ -47,6 +47,10 @@ enum class NoisePattern(val protocolName: String, val prologue: ByteArray) {
     KK_SESS(
         protocolName = "Noise_KK_25519_ChaChaPoly_BLAKE2s",
         prologue = "localpass-v1-sess".toByteArray(Charsets.UTF_8)
+    ),
+    KK_SAVE(
+        protocolName = "Noise_KK_25519_ChaChaPoly_BLAKE2s",
+        prologue = "localpass-v1-save".toByteArray(Charsets.UTF_8)
     )
 }
 
@@ -139,7 +143,7 @@ class NoiseSession private constructor(
                 }
             }
 
-            NoisePattern.KK_SESS -> {
+            NoisePattern.KK_SESS, NoisePattern.KK_SAVE -> {
                 val rs = requireNotNull(remoteStaticPub) { "Remote static key required for KK" }
                 if (role == NoiseRole.INITIATOR) {
                     // -> e, es, ss
@@ -202,7 +206,7 @@ class NoiseSession private constructor(
                 }
             }
 
-            NoisePattern.KK_SESS -> {
+            NoisePattern.KK_SESS, NoisePattern.KK_SAVE -> {
                 if (role == NoiseRole.RESPONDER) {
                     val rs = requireNotNull(remoteStaticPub) { "Remote static missing for KK" }
                     // Responder reads -> e, es, ss
@@ -297,9 +301,20 @@ class NoiseSession private constructor(
             localStatic: X25519KeyPair,
             remoteStaticPub: ByteArray,
             ephemeralGenerator: () -> X25519KeyPair = { NoiseCrypto.generateX25519KeyPair() }
+        ): NoiseSession = createKkSession(NoisePattern.KK_SESS, role, localStatic, remoteStaticPub, ephemeralGenerator)
+
+        fun createSaveSession(
+            role: NoiseRole,
+            localStatic: X25519KeyPair,
+            remoteStaticPub: ByteArray,
+            ephemeralGenerator: () -> X25519KeyPair = { NoiseCrypto.generateX25519KeyPair() }
+        ): NoiseSession = createKkSession(NoisePattern.KK_SAVE, role, localStatic, remoteStaticPub, ephemeralGenerator)
+
+        private fun createKkSession(
+            pattern: NoisePattern, role: NoiseRole, localStatic: X25519KeyPair,
+            remoteStaticPub: ByteArray, ephemeralGenerator: () -> X25519KeyPair
         ): NoiseSession {
             require(remoteStaticPub.size == 32) { "Remote static public key must be 32 bytes" }
-            val pattern = NoisePattern.KK_SESS
             val sym = NoiseSymmetricState(pattern.protocolName)
             sym.mixHash(pattern.prologue)
             if (role == NoiseRole.INITIATOR) {

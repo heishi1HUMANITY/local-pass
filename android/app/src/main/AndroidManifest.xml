@@ -57,6 +57,7 @@
             <meta-data android:name="android.autofill" android:resource="@xml/autofill_service" />
         </service>
         <activity android:name=".autofill.NativeFillActivity" android:exported="false" android:excludeFromRecents="true" />
+        <activity android:name=".autofill.BrowserSaveReviewActivity" android:exported="false" android:excludeFromRecents="true" />
 
         <service
             android:name=".LocalPassListenerService"

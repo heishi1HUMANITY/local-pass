@@ -1,3 +1,4 @@
+import type { SaveMessage, SaveMode } from "../shared/save-protocol.js";
 import type {
   ActiveTabOriginInfo,
   BackgroundRequest,
@@ -114,6 +115,11 @@ function stopPairingUi(): void {
 
 function renderDevices(devices: DeviceInfo[]): void {
   const selected = fillPhoneId.value;
+  const savePhone = document.getElementById("save-phone-id") as HTMLSelectElement;
+  const saveSelected = savePhone.value;
+  savePhone.replaceChildren(new Option("Choose a phone", ""));
+  for (const device of devices) savePhone.add(new Option(device.phone_name, device.phone_id));
+  savePhone.value = devices.some((device) => device.phone_id === saveSelected) ? saveSelected : "";
   fillPhoneId.replaceChildren(new Option("Most recent phone", ""));
   for (const device of devices) {
     fillPhoneId.add(new Option(device.phone_name, device.phone_id));
@@ -366,9 +372,120 @@ cancelPairBtn.addEventListener("click", () => {
 
 window.addEventListener("unload", () => {
   clearQrBlobUrl();
+  saveViewTimer = clearTimer(saveViewTimer);
+});
+
+const saveEnable = document.getElementById("save-enable") as HTMLButtonElement;
+const saveDisable = document.getElementById("save-disable") as HTMLButtonElement;
+const savePrepare = document.getElementById("save-prepare") as HTMLButtonElement;
+const saveCancel = document.getElementById("save-cancel") as HTMLButtonElement;
+const saveStatus = document.getElementById("save-status-btn") as HTMLButtonElement;
+const saveDismiss = document.getElementById("save-dismiss") as HTMLButtonElement;
+const savePhone = document.getElementById("save-phone-id") as HTMLSelectElement;
+const saveMode = document.getElementById("save-mode") as HTMLSelectElement;
+const saveAccount = document.getElementById("save-account") as HTMLInputElement;
+const saveAccountLabel = document.getElementById("save-account-label") as HTMLLabelElement;
+const saveFeedback = document.getElementById("save-feedback") as HTMLParagraphElement;
+let saveViewTimer: TimerHandle | null = null;
+let saveViewPolling = false;
+let saveWasReady = false;
+function sendSave(message: SaveMessage): Promise<BackgroundResponse<{ status?: string; expiresAt?: number }>> {
+  return new Promise((resolve) => chrome.runtime.sendMessage(message, (response) => {
+    if (chrome.runtime.lastError) { resolve({ ok: false, error: "Save unavailable." }); return; }
+    resolve(response as BackgroundResponse<{ status?: string; expiresAt?: number }> ?? { ok: false });
+  }));
+}
+async function updateSavePermission(): Promise<void> {
+  const enabled = await chrome.permissions.contains({ permissions: ["webNavigation"] });
+  saveEnable.disabled = enabled;
+  saveDisable.disabled = !enabled;
+  savePrepare.disabled = !enabled;
+}
+async function updateSaveView(): Promise<void> {
+  if (saveViewPolling) return;
+  saveViewPolling = true;
+  try {
+    const result = await sendSave({ type: "LOCALPASS_SAVE_VIEW" });
+    const state = result.data;
+    if (state?.status === "READY" && state.expiresAt) {
+      saveWasReady = true;
+      saveFeedback.textContent = `Ready for one submission: ${formatCountdown(state.expiresAt - Date.now())}`;
+    } else if (state?.status === "PENDING") {
+      saveWasReady = false; saveFeedback.textContent = "Waiting for phone review.";
+    } else if (state?.status === "DONE") {
+      saveWasReady = false; saveFeedback.textContent = "Saved after phone approval.";
+    } else if (state?.status === "NOT_SAVED") {
+      saveWasReady = false; saveFeedback.textContent = "Not saved. Check the password at the service.";
+    } else if (state?.status === "UNKNOWN") {
+      saveWasReady = false; saveFeedback.textContent = "Status unknown. Check status or the password at the service.";
+    } else if (saveWasReady) {
+      saveWasReady = false; saveFeedback.textContent = "Save unavailable. Prepare again.";
+    }
+  } finally { saveViewPolling = false; }
+}
+chrome.runtime.onMessage.addListener((message) => {
+  if (message && typeof message === "object" && (message as { type?: unknown }).type === "LOCALPASS_SAVE_EVENT") {
+    void updateSaveView();
+  }
+});
+saveMode.addEventListener("change", () => saveAccountLabel.classList.toggle("hidden", saveMode.value !== "replace"));
+saveEnable.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void chrome.permissions.request({ permissions: ["webNavigation"] }).then(async (granted) => {
+    saveFeedback.textContent = granted ? "Save enabled. Prepare the next submission." : "Save permission was not granted.";
+    await updateSavePermission();
+  });
+});
+saveDisable.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void (async () => {
+    await sendSave({ type: "LOCALPASS_SAVE_CANCEL" });
+    await chrome.permissions.remove({ permissions: ["webNavigation"] });
+    saveFeedback.textContent = "Save disabled.";
+    await updateSavePermission();
+  })();
+});
+savePrepare.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void (async () => {
+    savePrepare.disabled = true;
+    const mode = saveMode.value as SaveMode;
+    const result = await sendSave({ type: "LOCALPASS_SAVE_PREPARE", phoneId: savePhone.value, mode,
+      account: mode === "replace" ? saveAccount.value : "" });
+    if (!result.ok || !result.data?.expiresAt) {
+      saveFeedback.textContent = result.error ?? "Could not prepare save.";
+      await updateSavePermission(); return;
+    }
+    await updateSaveView();
+  })();
+});
+saveCancel.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void sendSave({ type: "LOCALPASS_SAVE_CANCEL" }).then(() => {
+    saveFeedback.textContent = "Cancellation requested. Check status."; void updateSavePermission();
+  });
+});
+saveStatus.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void sendSave({ type: "LOCALPASS_SAVE_STATUS" }).then((result) => {
+    const status = result.data?.status ?? "UNKNOWN";
+    saveFeedback.textContent = status === "DONE" ? "Saved after phone approval." :
+      status === "PENDING" ? "Waiting for phone review." : status === "NOT_SAVED" ? "Not saved. Check the password at the service." :
+      status === "READY" ? "Ready for one submission." : "Status unknown. Check the password at the service.";
+  });
+});
+saveDismiss.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void sendSave({ type: "LOCALPASS_SAVE_DISMISS" }).then((result) => {
+    saveFeedback.textContent = result.ok ? "Result dismissed." : "Save is still active.";
+    void updateSavePermission();
+  });
 });
 
 async function init(): Promise<void> {
+  await updateSavePermission();
+  await updateSaveView();
+  saveViewTimer = startUiInterval(() => void updateSaveView(), 500);
   const prefRes = await sendBg<ExtensionPreferences>({
     type: "LOCALPASS_GET_PREFERENCES",
   });

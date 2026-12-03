@@ -29,12 +29,16 @@ pub const DEMUX_PAIRING: u8 = 0x01;
 /// Session demux byte for `Noise_KK` authenticated fill sessions.
 pub const DEMUX_SESSION: u8 = 0x02;
 
+/// Session demux for LAN-only password save sessions.
+pub const DEMUX_SAVE: u8 = 0x03;
+
 /// Session type negotiated by the initial 1-byte demux frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SessionKind {
     Pairing = DEMUX_PAIRING,
     Session = DEMUX_SESSION,
+    Save = DEMUX_SAVE,
 }
 
 impl SessionKind {
@@ -43,6 +47,7 @@ impl SessionKind {
         match byte {
             DEMUX_PAIRING => Ok(Self::Pairing),
             DEMUX_SESSION => Ok(Self::Session),
+            DEMUX_SAVE => Ok(Self::Save),
             other => Err(ProtocolError::InvalidDemuxByte(other)),
         }
     }

@@ -92,4 +92,7 @@ jobs:
           printf '%s  %s\n' '71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7' tla2tools.jar | sha256sum --check
       - name: Run TLC model checker
         working-directory: formal
-        run: java -cp ../tla2tools.jar tlc2.TLC -deadlock -config LocalPassProtocol.cfg LocalPassProtocol.tla
+        run: |
+          for model in LocalPassProtocol LocalPassPasswordSave LocalPassPasswordSaveIngress LocalPassPasswordSaveAdmission; do
+            java -cp ../tla2tools.jar tlc2.TLC -deadlock -config "$model.cfg" "$model.tla"
+          done

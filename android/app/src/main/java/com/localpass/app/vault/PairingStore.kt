@@ -24,6 +24,8 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.channels.FileChannel
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Base64
@@ -77,6 +79,7 @@ class PendingPairingHandshake(
 class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWrapper) {
     private val storeFile = File(storeDir, "pairing_store.enc")
     private val legacyFile = File(storeDir, "pairing_store.json")
+    private val revocationIntent = File(storeDir, "save-revoke.pending")
     private val b64 = Base64.getEncoder()
     private val b64Dec = Base64.getDecoder()
 
@@ -86,6 +89,11 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
         private set
     private var phoneKeyPair: X25519KeyPair
     private val pairedPcs = mutableMapOf<String, PairedPcRecord>()
+    private var pcSaveEnabled = false
+    private var browserSaveEnabled = false
+    private val savePeerKeys = mutableSetOf<String>()
+
+    internal data class SavePolicy(val pcEnabled: Boolean, val browserEnabled: Boolean, val peerKeys: Set<String>)
 
     init {
         if (!storeDir.exists()) storeDir.mkdirs()
@@ -113,6 +121,24 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
                 )
                 pairedPcs[rec.pcId] = rec
             }
+            pcSaveEnabled = encrypted && root.optBoolean("pc_save_enabled", false)
+            browserSaveEnabled = encrypted && root.optBoolean("browser_save_enabled", false)
+            val grants = if (encrypted) root.optJSONArray("save_peer_keys") ?: JSONArray() else JSONArray()
+            val pairedKeys = pairedPcs.values.map { b64.encodeToString(it.pcPub) }.toSet()
+            for (i in 0 until grants.length()) {
+                val key = grants.optString(i, "")
+                if (key in pairedKeys) savePeerKeys.add(key)
+            }
+            if (revocationIntent.exists()) {
+                pcSaveEnabled = false
+                browserSaveEnabled = false
+                savePeerKeys.clear()
+                runCatching {
+                    persistLocked()
+                    Files.deleteIfExists(revocationIntent.toPath())
+                    syncStoreDirectory()
+                }
+            }
             if (!encrypted) persistLocked()
             Files.deleteIfExists(legacyFile.toPath())
         } else {
@@ -137,6 +163,60 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
     fun findById(pcId: String): PairedPcRecord? = pairedPcs[pcId]
 
     @Synchronized
+    internal fun savePolicy(): SavePolicy = SavePolicy(pcSaveEnabled, browserSaveEnabled, savePeerKeys.toSet())
+
+    /** The caller supplies the revocation action; both execute under vault writer authority. */
+    internal fun updateSavePolicy(
+        repository: VaultRepository, pcEnabled: Boolean, browserEnabled: Boolean,
+        peerKeys: Set<String>, revoke: (SavePolicy, SavePolicy) -> Unit
+    ) = repository.withWriterAuthority {
+        synchronized(this) {
+            if (revocationIntent.exists()) {
+                val prior = savePolicy()
+                pcSaveEnabled = false
+                browserSaveEnabled = false
+                savePeerKeys.clear()
+                revoke(prior, savePolicy())
+                persistLocked()
+                Files.deleteIfExists(revocationIntent.toPath())
+                syncStoreDirectory()
+            }
+            val before = savePolicy()
+            val pairedKeys = pairedPcs.values.map { b64.encodeToString(it.pcPub) }.toSet()
+            require(peerKeys.all { it in pairedKeys }) { "Save grant requires a paired key" }
+            val enabling = (!before.pcEnabled && pcEnabled) || (!before.browserEnabled && browserEnabled) ||
+                peerKeys.any { it !in before.peerKeys }
+            check(!enabling || repository.isUnlocked()) { "Unlock the vault to enable password saving" }
+            pcSaveEnabled = pcEnabled
+            browserSaveEnabled = browserEnabled
+            savePeerKeys.clear()
+            savePeerKeys.addAll(peerKeys)
+            val after = savePolicy()
+            try {
+                revoke(before, after)
+                val intentResult = if (before != after) runCatching {
+                    revocationIntent.outputStream().use { it.write(1); it.fd.sync() }
+                    syncStoreDirectory()
+                } else Result.success(Unit)
+                if (enabling) intentResult.getOrThrow()
+                persistLocked()
+                if (before != after) {
+                    runCatching {
+                        Files.deleteIfExists(revocationIntent.toPath())
+                        syncStoreDirectory()
+                    }
+                }
+            } catch (error: Exception) {
+                // Failed grants must never become effective in this process.
+                pcSaveEnabled = before.pcEnabled && pcEnabled
+                browserSaveEnabled = before.browserEnabled && browserEnabled
+                savePeerKeys.retainAll(before.peerKeys)
+                throw error
+            }
+        }
+    }
+
+    @Synchronized
     fun savePairedPc(record: PairedPcRecord) {
         val previous = pairedPcs[record.pcId]
         require(previous == null || previous.pcPub.contentEquals(record.pcPub)) {
@@ -151,17 +231,23 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
         }
     }
 
-    @Synchronized
-    fun removePairedPc(pcId: String): Boolean {
-        val previous = pairedPcs.remove(pcId) ?: return false
-        try {
-            persistLocked()
-        } catch (error: Exception) {
-            pairedPcs[pcId] = previous
-            throw error
+    internal fun removePairedPc(repository: VaultRepository, pcId: String, revoke: (SavePolicy, SavePolicy) -> Unit): Boolean =
+        repository.withWriterAuthority {
+            synchronized(this) {
+                val previous = pairedPcs[pcId] ?: return@synchronized false
+                val key = b64.encodeToString(previous.pcPub)
+                val before = savePolicy()
+                updateSavePolicy(repository, before.pcEnabled, before.browserEnabled, before.peerKeys - key, revoke)
+                pairedPcs.remove(pcId)
+                try {
+                    persistLocked()
+                } catch (error: Exception) {
+                    pairedPcs[pcId] = previous
+                    throw error
+                }
+                true
+            }
         }
-        return true
-    }
 
     /**
      * Connects to the PC Helper endpoint from a scanned QR payload, completes `Noise_IK`
@@ -268,6 +354,9 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
             put("phone_name", phoneName)
             put("phone_priv", b64.encodeToString(phoneKeyPair.privateKey))
             put("pcs", pcsArr)
+            put("pc_save_enabled", pcSaveEnabled)
+            put("browser_save_enabled", browserSaveEnabled)
+            put("save_peer_keys", JSONArray(savePeerKeys.sorted()))
         }
         val plaintext = root.toString().toByteArray(Charsets.UTF_8)
         val protected = try {
@@ -282,8 +371,15 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
                 it.fd.sync()
             }
             Files.move(tmp.toPath(), storeFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            syncStoreDirectory()
         } finally {
             tmp.delete()
+        }
+    }
+
+    private fun syncStoreDirectory() {
+        if (!System.getProperty("os.name", "").orEmpty().startsWith("Windows", ignoreCase = true)) {
+            FileChannel.open(storeDir.toPath(), StandardOpenOption.READ).use { it.force(true) }
         }
     }
 }

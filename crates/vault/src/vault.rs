@@ -120,12 +120,74 @@ pub struct NewVaultEntry {
     pub totp_secret: Option<String>,
 }
 
+/// Explicit LPBK v1 projection, separate from runtime vault entries.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct BackupVaultEntry {
+    pub entry_id: String,
+    pub origin: String,
+    pub allow_subdomains: bool,
+    pub username: String,
+    pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_secret: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl std::fmt::Debug for BackupVaultEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupVaultEntry")
+            .field("entry_id", &self.entry_id)
+            .field("origin", &self.origin)
+            .field("allow_subdomains", &self.allow_subdomains)
+            .field("username", &self.username)
+            .field("secret", &"[REDACTED]")
+            .field(
+                "totp_secret",
+                &self.totp_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl From<&VaultEntry> for BackupVaultEntry {
+    fn from(entry: &VaultEntry) -> Self {
+        Self {
+            entry_id: entry.entry_id.clone(),
+            origin: entry.origin.clone(),
+            allow_subdomains: entry.allow_subdomains,
+            username: entry.username.clone(),
+            secret: entry.secret.clone(),
+            totp_secret: entry.totp_secret.clone(),
+            created_at: entry.created_at,
+            updated_at: entry.updated_at,
+        }
+    }
+}
+
+impl From<&BackupVaultEntry> for VaultEntry {
+    fn from(entry: &BackupVaultEntry) -> Self {
+        Self {
+            entry_id: entry.entry_id.clone(),
+            origin: entry.origin.clone(),
+            allow_subdomains: entry.allow_subdomains,
+            username: entry.username.clone(),
+            secret: entry.secret.clone(),
+            totp_secret: entry.totp_secret.clone(),
+            created_at: entry.created_at,
+            updated_at: entry.updated_at,
+        }
+    }
+}
+
 /// Portable CBOR snapshot used in `LPBK` offline backups (`spec/protocol.md` §7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultSnapshot {
     pub v: u32,
     pub created_at: u64,
-    pub entries: Vec<VaultEntry>,
+    pub entries: Vec<BackupVaultEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -485,7 +547,7 @@ impl Vault {
         Ok(VaultSnapshot {
             v: VAULT_FORMAT_VERSION,
             created_at: now_unix_secs(),
-            entries: self.entries.clone(),
+            entries: self.entries.iter().map(BackupVaultEntry::from).collect(),
         })
     }
 
@@ -511,7 +573,7 @@ impl Vault {
                 crate::totp::decode_totp_secret(secret)?;
             }
             let canon = validator.canonicalize(&entry.origin)?;
-            let mut cloned = entry.clone();
+            let mut cloned = VaultEntry::from(entry);
             cloned.origin = canon.canonical;
             imported.push(cloned);
         }

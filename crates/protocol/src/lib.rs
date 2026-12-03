@@ -8,6 +8,7 @@ pub mod messages;
 pub mod noise;
 pub mod origin;
 pub mod replay;
+pub mod save;
 pub mod transport;
 
 pub use ble::{
@@ -23,11 +24,12 @@ pub use messages::{
 };
 pub use noise::{
     derive_sas, NoiseHandshake, NoiseTransport, StaticKeypair, NOISE_PAIR_PATTERN,
-    NOISE_SESS_PATTERN, PAIR_PROLOGUE, SAS_CONTEXT, SESS_PROLOGUE,
+    NOISE_SESS_PATTERN, PAIR_PROLOGUE, SAS_CONTEXT, SAVE_PROLOGUE, SESS_PROLOGUE,
 };
 pub use origin::{has_punycode_label, is_registrable_domain, CanonicalOrigin, OriginValidator};
 pub use replay::{ReplayGuard, DEFAULT_REPLAY_TTL_MS, MAX_CLOCK_SKEW_MS};
 pub use transport::{
     decode_frame_header, encode_frame, validate_frame_len, ReliableFrameTransport, SessionKind,
-    StreamFrameTransport, TcpFrameTransport, DEMUX_PAIRING, DEMUX_SESSION, MAX_FRAME_BYTES,
+    StreamFrameTransport, TcpFrameTransport, DEMUX_PAIRING, DEMUX_SAVE, DEMUX_SESSION,
+    MAX_FRAME_BYTES,
 };

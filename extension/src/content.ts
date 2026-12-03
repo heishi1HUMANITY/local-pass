@@ -1,3 +1,4 @@
+import { handleSaveContentMessage } from "./content-save.js";
 import {
   findPasswordInputs,
   injectCredentialsIntoDom,
@@ -307,6 +308,8 @@ if (observeTarget) {
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  const saveResult = handleSaveContentMessage(message);
+  if (saveResult) { sendResponse(saveResult); return false; }
   if (
     !message ||
     typeof message !== "object" ||

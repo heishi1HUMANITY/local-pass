@@ -56,7 +56,7 @@ class VaultRecoveryTest {
         val recoveryKey = BackupCrypto.generateRecoveryKey()
         val backup = BackupCrypto.exportBackup(snapshot, recoveryKey, null)
         val authenticated = BackupCrypto.restoreBackup(backup, recoveryKey, null)
-        val count = repo.recoverFromSnapshot(checkNotNull(repo.readDeviceWrap()), authenticated, newDek) {
+        val count = repo.recoverFromSnapshot(checkNotNull(repo.readDeviceWrap()), authenticated, newDek, repo.currentGeneration()) {
             assertArrayEquals(newDek, it)
             VaultRepository.DeviceWrap(replacement, newKeyId)
         }
@@ -70,7 +70,7 @@ class VaultRecoveryTest {
         assertThrows(AEADBadTagException::class.java) { reopened.unlockWithDek(oldDek) }
         reopened.unlockWithDek(newDek)
         assertEquals(snapshot, reopened.exportSnapshot(nowEpochSec = 1))
-        reopened.addOrUpdateEntry("https://example.org", "new account", "new password", null, false)
+        reopened.addOrUpdateEntry("https://example.org", "new account", "new password", null, false, expectedGeneration = reopened.currentGeneration())
         assertEquals(newKeyId, VaultRepository(dir).readDeviceWrap()?.keyId)
     }
 
@@ -81,21 +81,21 @@ class VaultRecoveryTest {
         val oldDek = VaultCrypto.generateDek()
         val newDek = VaultCrypto.generateDek()
         repo.initializeNewVault(oldDek, ByteArray(60) { 1 })
-        repo.addOrUpdateEntry("https://example.org", "old account", "old password", null, false)
+        repo.addOrUpdateEntry("https://example.org", "old account", "old password", null, false, expectedGeneration = repo.currentGeneration())
         repo.lock()
         val previous = checkNotNull(repo.readDeviceWrap())
         val original = File(dir, "vault.enc").readBytes()
 
         assertThrows(IllegalArgumentException::class.java) {
-            repo.recoverFromSnapshot(previous, snapshot.copy(entries = listOf(entry, entry)), newDek) {
+            repo.recoverFromSnapshot(previous, snapshot.copy(entries = listOf(entry, entry)), newDek, repo.currentGeneration()) {
                 error("Invalid snapshot must be rejected before the key wrap")
             }
         }
         assertThrows(IllegalStateException::class.java) {
-            repo.recoverFromSnapshot(previous, snapshot, newDek) { error("Key authorization failed") }
+            repo.recoverFromSnapshot(previous, snapshot, newDek, repo.currentGeneration()) { error("Key authorization failed") }
         }
         assertThrows(IllegalArgumentException::class.java) {
-            repo.recoverFromSnapshot(previous, snapshot, newDek) {
+            repo.recoverFromSnapshot(previous, snapshot, newDek, repo.currentGeneration()) {
                 VaultRepository.DeviceWrap(ByteArray(1), UUID.randomUUID())
             }
         }

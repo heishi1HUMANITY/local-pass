@@ -23,7 +23,9 @@ class LanTcpServer(
     private val onSession: suspend (demuxByte: Byte, transport: ReliableFrameTransport) -> Unit
 ) : Closeable {
 
-    private val connections = Semaphore(8)
+    // Save sessions have separate capacity so four armed saves leave eight slots for fill.
+    private val connections = Semaphore(12)
+    private val saveConnections = Semaphore(4)
     private val clients = ConcurrentHashMap.newKeySet<Socket>()
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
@@ -72,7 +74,8 @@ class LanTcpServer(
             input = socket.getInputStream(),
             output = socket.getOutputStream(),
             closeable = socket,
-            onApprovalWait = { socket.soTimeout = if (it) 65_000 else 10_000 }
+            onApprovalWait = { socket.soTimeout = if (it) 65_000 else 10_000 },
+            onReadTimeout = { socket.soTimeout = it.coerceIn(1, 120_000) }
         )
         try {
             socket.tcpNoDelay = true
@@ -82,11 +85,21 @@ class LanTcpServer(
                 return
             }
             val demux = demuxFrame[0]
-            if (demux != ProtocolFraming.DEMUX_PAIRING && demux != ProtocolFraming.DEMUX_FILL) {
+            if (demux != ProtocolFraming.DEMUX_PAIRING && demux != ProtocolFraming.DEMUX_FILL &&
+                demux != ProtocolFraming.DEMUX_SAVE) {
                 transport.close()
                 return
             }
-            onSession(demux, transport)
+            if (demux == ProtocolFraming.DEMUX_SAVE) {
+                if (!saveConnections.tryAcquire()) return
+                try {
+                    onSession(demux, transport)
+                } finally {
+                    saveConnections.release()
+                }
+            } else {
+                onSession(demux, transport)
+            }
         } catch (_: Exception) {
             transport.close()
         }

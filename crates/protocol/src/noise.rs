@@ -15,6 +15,8 @@ pub const NOISE_SESS_PATTERN: &str = "Noise_KK_25519_ChaChaPoly_BLAKE2s";
 pub const PAIR_PROLOGUE: &[u8] = b"localpass-v1-pair";
 /// Prologue for authenticated fill sessions (17 bytes ASCII).
 pub const SESS_PROLOGUE: &[u8] = b"localpass-v1-sess";
+/// Prologue for LAN-only password save sessions.
+pub const SAVE_PROLOGUE: &[u8] = b"localpass-v1-save";
 /// Context label appended to Noise handshake hash when deriving the 6-digit SAS.
 pub const SAS_CONTEXT: &[u8] = b"localpass-sas-v1";
 
@@ -157,6 +159,34 @@ impl NoiseHandshake {
             .prologue(SESS_PROLOGUE)
             .local_private_key(phone_keypair.private_bytes())
             .remote_public_key(expected_pc_pub)
+            .build_responder()?;
+        Ok(Self { state })
+    }
+
+    /// Creates an initiator for the separate LAN save protocol.
+    pub fn new_save_initiator(
+        pc_keypair: &StaticKeypair,
+        phone_pub: &[u8; 32],
+    ) -> Result<Self, ProtocolError> {
+        let params: NoiseParams = NOISE_SESS_PATTERN.parse()?;
+        let state = Builder::new(params)
+            .prologue(SAVE_PROLOGUE)
+            .local_private_key(pc_keypair.private_bytes())
+            .remote_public_key(phone_pub)
+            .build_initiator()?;
+        Ok(Self { state })
+    }
+
+    /// Creates a responder for the separate LAN save protocol.
+    pub fn new_save_responder(
+        phone_keypair: &StaticKeypair,
+        pc_pub: &[u8; 32],
+    ) -> Result<Self, ProtocolError> {
+        let params: NoiseParams = NOISE_SESS_PATTERN.parse()?;
+        let state = Builder::new(params)
+            .prologue(SAVE_PROLOGUE)
+            .local_private_key(phone_keypair.private_bytes())
+            .remote_public_key(pc_pub)
             .build_responder()?;
         Ok(Self { state })
     }
@@ -333,6 +363,21 @@ mod tests {
             accepted,
             Err(ProtocolError::UnrecognizedRemoteKey)
         ));
+    }
+
+    #[test]
+    fn save_and_fill_prologues_are_separate() {
+        let pc = StaticKeypair::generate().unwrap();
+        let phone = StaticKeypair::generate().unwrap();
+        let mut save = NoiseHandshake::new_save_initiator(&pc, phone.public_bytes()).unwrap();
+        let first = save.write_message(b"").unwrap();
+        let mut fill = NoiseHandshake::new_session_responder(&phone, pc.public_bytes()).unwrap();
+        assert!(fill.read_message(&first).is_err());
+        let mut responder = NoiseHandshake::new_save_responder(&phone, pc.public_bytes()).unwrap();
+        responder.read_message(&first).unwrap();
+        let second = responder.write_message(b"").unwrap();
+        save.read_message(&second).unwrap();
+        assert!(save.is_handshake_finished());
     }
 
     #[test]

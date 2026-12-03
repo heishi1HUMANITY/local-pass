@@ -37,3 +37,9 @@ export function clearTimer(handle: TimerHandle | null): null {
   handle?.cancel();
   return null;
 }
+
+/** Schedules expiration; callers also compare the original deadline at every use. */
+export function scheduleDeadline(callback: () => void, deadlineMs: number): TimerHandle {
+  const id = globalThis.setTimeout(callback, Math.max(0, deadlineMs - Date.now()));
+  return { cancel() { globalThis.clearTimeout(id); } };
+}
