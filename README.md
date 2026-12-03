@@ -1,10 +1,20 @@
 # LocalPass
 
+![LocalPass typography banner](docs/design/localpass-readme-banner.png)
+
+English | [日本語](README.ja.md)
+
 LocalPass is a **zero-cloud, phone-backed credential vault and browser autofill system**. All long-term secrets remain encrypted inside your phone's hardware-backed vault (`Android Keystore` StrongBox/TEE on Android, or `localpass-phone-sim` on desktop for local testing). Your PC never persists passwords or vault keys: it holds only an ephemeral-session X25519 identity protected by Windows DPAPI and requests a single credential over an authenticated Noise channel only after explicit per-request approval.
 
 ---
 
 TCP with mDNS is the supported PC-to-phone transport. BLE GATT is experimental, disabled by default, and currently implements the Android peripheral. Enable it from the Vault settings on Android.
+
+## Distribution and installation
+
+See the [distribution guide](docs/DISTRIBUTION.md) for preview artifacts from [GitHub Actions](https://github.com/heishi1HUMANITY/local-pass/actions) and the [Releases](https://github.com/heishi1HUMANITY/local-pass/releases) process. The Android preview APK is a debug build for testing, not a production password vault.
+
+Password save and update are supported with phone-side settings, per-PC authorization, and review; remote saves use LAN TCP. See the [feature map](docs/FEATURE_MAP.md) and [protocol specification](spec/protocol.md) for details.
 
 ## Architecture
 
@@ -77,17 +87,17 @@ sequenceDiagram
 
 | Path | Purpose |
 | :--- | :--- |
-| [spec/protocol.md](file:///c:/Users/iwann/git/local-pass/spec/protocol.md) | Canonical wire protocol, Noise parameters, CBOR keys, origin rules, vault crypto, and `LPBK` spec |
-| [spec/test-vectors.json](file:///c:/Users/iwann/git/local-pass/spec/test-vectors.json) | Deterministic cross-language test vectors shared by Rust and Android |
-| [crates/protocol/](file:///c:/Users/iwann/git/local-pass/crates/protocol) | `localpass-protocol`: Noise IK/KK, SAS, TCP framing, BLE chunking, mDNS, CBOR messages, `OriginValidator`, `ReplayGuard` |
-| [crates/vault/](file:///c:/Users/iwann/git/local-pass/crates/vault) | `localpass-vault`: zero-knowledge vault storage, HKDF/AES-GCM, `DeviceKeyWrapper`, `LPBK` offline backup & Recovery Key |
-| [crates/pc-helper/](file:///c:/Users/iwann/git/local-pass/crates/pc-helper) | `localpass-pc-helper`: Chrome/Edge Native Messaging host, Windows DPAPI keystore, pairing server, `Noise_KK` fill client |
-| [crates/phone-sim/](file:///c:/Users/iwann/git/local-pass/crates/phone-sim) | `localpass-phone-sim`: CLI & local Approval Gate HTTP UI mirroring Android vault, pairing, fill, and backup workflows |
-| [crates/e2e-tests/](file:///c:/Users/iwann/git/local-pass/crates/e2e-tests) | `localpass-e2e-tests`: workspace E2E, negative security, `LPBK` tamper, and Native Messaging binary tests |
-| [extension/](file:///c:/Users/iwann/git/local-pass/extension) | Manifest V3 TypeScript browser extension (`esbuild` bundle into `extension/dist/`) + unit tests |
-| [demo/login-test.html](file:///c:/Users/iwann/git/local-pass/demo/login-test.html) | Local HTML harness for standard forms, React-style controlled inputs, and sandboxed cross-origin iframes |
-| [scripts/](file:///c:/Users/iwann/git/local-pass/scripts) | Windows PowerShell scripts for Native Messaging registration and E2E verification |
-| [android/](file:///c:/Users/iwann/git/local-pass/android) | Kotlin + Jetpack Compose Android app (`minSdk = 29`, `targetSdk = 35`) + JUnit test suite |
+| [spec/protocol.md](spec/protocol.md) | Canonical wire protocol, Noise parameters, CBOR keys, origin rules, vault crypto, and `LPBK` spec |
+| [spec/test-vectors.json](spec/test-vectors.json) | Deterministic cross-language test vectors shared by Rust and Android |
+| [crates/protocol/](crates/protocol) | `localpass-protocol`: Noise IK/KK, SAS, TCP framing, BLE chunking, mDNS, CBOR messages, `OriginValidator`, `ReplayGuard` |
+| [crates/vault/](crates/vault) | `localpass-vault`: zero-knowledge vault storage, HKDF/AES-GCM, `DeviceKeyWrapper`, `LPBK` offline backup & Recovery Key |
+| [crates/pc-helper/](crates/pc-helper) | `localpass-pc-helper`: Chrome/Edge Native Messaging host, Windows DPAPI keystore, pairing server, `Noise_KK` fill client |
+| [crates/phone-sim/](crates/phone-sim) | `localpass-phone-sim`: CLI & local Approval Gate HTTP UI mirroring Android vault, pairing, fill, and backup workflows |
+| [crates/e2e-tests/](crates/e2e-tests) | `localpass-e2e-tests`: workspace E2E, negative security, `LPBK` tamper, and Native Messaging binary tests |
+| [extension/](extension) | Manifest V3 TypeScript browser extension (`esbuild` bundle into `extension/dist/`) + unit tests |
+| [demo/login-test.html](demo/login-test.html) | Local HTML harness for standard forms, React-style controlled inputs, and sandboxed cross-origin iframes |
+| [scripts/](scripts) | Windows PowerShell scripts for Native Messaging registration and E2E verification |
+| [android/](android) | Kotlin + Jetpack Compose Android app (`minSdk = 29`, `targetSdk = 35`) + JUnit test suite |
 
 ---
 
@@ -96,7 +106,7 @@ sequenceDiagram
 ### Prerequisites
 
 - **Rust toolchain** (`cargo` in `%USERPROFILE%\.cargo\bin`)
-- **Node.js 20+** (`npm.cmd`)
+- **Node.js 22** (`npm.cmd`)
 - **Google Chrome or Microsoft Edge** (for the MV3 extension)
 - **Python 3** (optional, to serve `demo/` over `http://localhost:8080`)
 
@@ -118,7 +128,7 @@ This builds `target\debug\localpass-pc-helper.exe` and `target\debug\localpass-p
 
 ```powershell
 Set-Location extension
-npm.cmd install
+npm.cmd ci
 npm.cmd run build
 ```
 
@@ -206,21 +216,20 @@ cargo run -p localpass-phone-sim -- --data-dir .\restored-phone backup restore `
 
 ## Android Studio Build & Test Guide
 
-The Android companion app lives in [android/](file:///c:/Users/iwann/git/local-pass/android) (`minSdk = 29`, `targetSdk = 35`, Java 17, Jetpack Compose).
+The Android companion app lives in [android/](android) (`minSdk = 29`, `targetSdk = 35`, JDK 17, Gradle 8.9, Android SDK 35, Jetpack Compose).
 
-1. Open the `android/` directory in **Android Studio** (or configure the Android SDK + JDK 17 on a build host).
+1. Open the `android/` directory in **Android Studio** (or configure the Android SDK 35 + JDK 17 + Gradle 8.9 on a build host).
 2. Sync Gradle (`settings.gradle.kts` / `app/build.gradle.kts`).
 3. Run the JVM unit test suite (including `TestVectorsTest`, which validates `spec/test-vectors.json` compatibility for Noise SAS, HKDF, AES-GCM, CBOR, `LPBK`, Recovery Key checksum, and `OriginMatcher`):
 
 ```bash
-cd android
-./gradlew testDebugUnitTest
+gradle -p android testDebugUnitTest
 ```
 
 4. Build and install on a physical Android 10+ (API 29+) device with enrolled Strong Biometrics (recommended for StrongBox/TEE `BiometricPrompt.CryptoObject` verification):
 
 ```bash
-./gradlew assembleDebug
+gradle -p android assembleDebug
 ```
 
 ---
@@ -230,7 +239,7 @@ cd android
 LocalPass uses an **Inverted Pyramid** quality architecture prioritizing deterministic constraints, automated guardrails, property-based testing, and formal state-machine verification:
 
 - **Agent & Developer Contract**: [AGENTS.md](AGENTS.md) and [docs/DEVELOPMENT_FLOW.md](docs/DEVELOPMENT_FLOW.md)
-- **Feature Map**: [docs/FEATURE_MAP.md](docs/FEATURE_MAP.md) (`FEAT-01` .. `FEAT-06`)
+- **Feature Map**: [docs/FEATURE_MAP.md](docs/FEATURE_MAP.md) (`FEAT-01` .. `FEAT-08`)
 - **Custom Guardrails**: [scripts/guardrails.mjs](scripts/guardrails.mjs) (`LP-ARCH-001/002`, `LP-SEC-001/002`, `LP-SLOP-001`, `LP-SPEC-001`)
 - **Formal & Model Verification**: [formal/LocalPassProtocol.tla](formal/LocalPassProtocol.tla), [crates/e2e-tests/tests/state_machine_model.rs](crates/e2e-tests/tests/state_machine_model.rs), and [docs/verification/state-chart.md](docs/verification/state-chart.md)
 - **Latest Verification Report**: [docs/verification/latest-report.md](docs/verification/latest-report.md)
