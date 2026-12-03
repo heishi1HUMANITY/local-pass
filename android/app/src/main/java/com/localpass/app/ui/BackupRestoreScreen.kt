@@ -60,7 +60,8 @@ internal fun BackupRestoreScreen(
     vault: StateFlow<VaultSessionState>,
     statusMessage: String?,
     onExportBackupBytes: (recoveryKey: ByteArray, passphrase: String?) -> ByteArray,
-    onImportBackupBytes: (backupBytes: ByteArray, recoveryKey: ByteArray, passphrase: String?, merge: Boolean) -> Int,
+    currentGeneration: () -> Long,
+    onImportBackupBytes: (backupBytes: ByteArray, recoveryKey: ByteArray, passphrase: String?, merge: Boolean, generation: Long) -> Int,
     onStatusMessage: (String) -> Unit,
     onFilePickerActive: (Boolean) -> Unit,
     modifier: Modifier = Modifier
@@ -71,6 +72,7 @@ internal fun BackupRestoreScreen(
     val vaultState by vault.collectAsState()
     val session = vaultState.unlockSession
     val draft = remember(session) { BackupDraft(session) }
+    val draftGeneration = remember(session) { currentGeneration() }
     var pendingPicker by remember { mutableStateOf<PendingBackupPicker?>(null) }
 
     // The idle timer can lock the vault while the document picker covers this activity.
@@ -156,7 +158,8 @@ internal fun BackupRestoreScreen(
                     backupBytes,
                     rawKey,
                     draft.importPassphrase.ifEmpty { null },
-                    draft.mergeEntries
+                    draft.mergeEntries,
+                    draftGeneration
                 )
                 onStatusMessage("Restored $count entries from encrypted backup.")
             } finally {

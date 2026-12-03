@@ -84,6 +84,7 @@ class MainActivity : FragmentActivity() {
     private val vaultOperationInProgress get() = vaultOperation != null
     private var recoverableWrap by mutableStateOf<VaultRepository.DeviceWrap?>(null)
     private var recoveryFileUri by mutableStateOf<Uri?>(null)
+    private var recoveryGeneration: Long? = null
 
     private var activeTab by mutableIntStateOf(0)
     private var pairedPcs by mutableStateOf<List<PairedPcRecord>>(emptyList())
@@ -162,13 +163,14 @@ class MainActivity : FragmentActivity() {
                                 onUnlockVault = { triggerVaultUnlockOrInit() },
                                 vaultOperationInProgress = vaultOperationInProgress,
                                 onRecoverVault = recoverableWrap?.let {
-                                    { recoveryFilePicker.launch(arrayOf("*/*")) }
+                                    { recoveryGeneration = vaultRepository.currentGeneration(); recoveryFilePicker.launch(arrayOf("*/*")) }
                                 },
                                 onLockVault = {
                                     runtime.lockVault()
                                     statusMessage = "Vault locked."
                                 },
-                                onAddEntry = { origin, user, pass, totp, sub ->
+                                currentGeneration = vaultRepository::currentGeneration,
+                                onAddEntry = { origin, user, pass, totp, sub, generation ->
                                     runCatching {
                                         vaultRepository.addOrUpdateEntry(
                                             rawOrigin = origin,
@@ -176,7 +178,8 @@ class MainActivity : FragmentActivity() {
                                             secret = pass,
                                             totpSecret = totp,
                                             allowSubdomains = sub,
-                                            allowDevLocalhost = settings.allowDevLocalhost
+                                            allowDevLocalhost = settings.allowDevLocalhost,
+                                            expectedGeneration = generation
                                         )
                                     }.onSuccess {
                                         runtime.refreshVault()
@@ -192,9 +195,10 @@ class MainActivity : FragmentActivity() {
                                 onSetExperimentalBle = ::setExperimentalBle,
                                 onSetDevLocalhost = runtime::setDevLocalhost,
                                 onEnableAutofill = ::enableNativeAutofill,
-                                onBindEntry = ::chooseNativeApp,
+                                onBindEntry = { entryId -> chooseNativeApp(entryId, vault.generation) },
                                 onDeleteEntry = { entryId ->
-                                    vaultRepository.deleteEntry(entryId)
+                                    runCatching { vaultRepository.deleteEntry(entryId, vault.generation) }
+                                        .onFailure { statusMessage = "Vault changed; review the updated entries." }
                                     runtime.refreshVault()
                                 }
                             )
@@ -207,7 +211,8 @@ class MainActivity : FragmentActivity() {
                                 onConfirmSas = { pending -> finishQrPairing(pending, true) },
                                 onCancelSas = { pendingPairing?.let { finishQrPairing(it, false) } },
                                 onRemovePc = { pcId ->
-                                    pairingStore.removePairedPc(pcId)
+                                    runCatching { runtime.removePairedPc(pcId) }
+                                        .onFailure { statusMessage = "Could not remove the paired PC." }
                                     pairedPcs = pairingStore.listPairedPcs()
                                 }
                             )
@@ -223,9 +228,10 @@ class MainActivity : FragmentActivity() {
                                     val snapshot = vaultRepository.exportSnapshot()
                                     BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase)
                                 },
-                                onImportBackupBytes = { bytes, recoveryKey, passphrase, merge ->
+                                currentGeneration = vaultRepository::currentGeneration,
+                                onImportBackupBytes = { bytes, recoveryKey, passphrase, merge, generation ->
                                     val snapshot = BackupCrypto.restoreBackup(bytes, recoveryKey, passphrase)
-                                    val count = vaultRepository.importSnapshot(snapshot, merge)
+                                    val count = vaultRepository.importSnapshot(snapshot, merge, generation)
                                     runtime.refreshVault()
                                     count
                                 },
@@ -431,6 +437,8 @@ class MainActivity : FragmentActivity() {
 
     private fun recoverVault(uri: Uri, keyText: String, passphrase: String?) {
         val previous = recoverableWrap ?: return
+        val generation = recoveryGeneration ?: return
+        recoveryGeneration = null
         recoveryFileUri = null
         runVaultOperation {
             val snapshot = withContext(Dispatchers.IO) {
@@ -447,6 +455,7 @@ class MainActivity : FragmentActivity() {
             val keyId = UUID.randomUUID()
             val key = keystoreManager.forVaultKey(keyId)
             var installed = false
+            var uncertain = false
             try {
                 key.ensureDeviceKek()
                 val cipher = authenticateVault("Recover LocalPass Vault", "Authorize a new vault key",
@@ -455,7 +464,7 @@ class MainActivity : FragmentActivity() {
                 val count = withContext(Dispatchers.IO) {
                     val dek = VaultCrypto.generateDek()
                     try {
-                        vaultRepository.recoverFromSnapshot(previous, snapshot, dek) {
+                        vaultRepository.recoverFromSnapshot(previous, snapshot, dek, generation) {
                             VaultRepository.DeviceWrap(key.wrapDek(cipher, it), keyId)
                         }.also {
                             installed = true
@@ -467,11 +476,14 @@ class MainActivity : FragmentActivity() {
                     }
                 }
                 statusMessage = "Restored $count entries. Unlock your recovered vault to continue."
+            } catch (error: VaultRepository.UncertainVaultWriteException) {
+                uncertain = true
+                throw error
             } finally {
                 if (installed) {
                     recoverableWrap = null
                     runtime.refreshVault()
-                } else {
+                } else if (!uncertain) {
                     runCatching { key.deleteDeviceKek() }
                 }
             }
@@ -550,7 +562,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun chooseNativeApp(entryId: String) {
+    private fun chooseNativeApp(entryId: String, generation: Long) {
         val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER)
         @Suppress("DEPRECATION")
         val apps = packageManager.queryIntentActivities(intent, 0).distinctBy { it.activityInfo.packageName }
@@ -569,7 +581,7 @@ class MainActivity : FragmentActivity() {
                 if (binding != null && com.localpass.app.autofill.installedAppBinding(packageManager, binding.packageName) != binding) {
                     statusMessage = "The app changed; choose it again."
                 } else {
-                    runCatching { vaultRepository.setNativeAppBinding(entryId, binding) }
+                    runCatching { vaultRepository.setNativeAppBinding(entryId, binding, generation) }
                         .onFailure { statusMessage = "Could not update app association." }
                     runtime.refreshVault()
                 }
@@ -577,9 +589,14 @@ class MainActivity : FragmentActivity() {
         dialog.window?.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE)
         if (android.os.Build.VERSION.SDK_INT >= 31) dialog.window?.setHideOverlayWindows(true)
         dialog.setOnShowListener {
-            dialog.listView.setOnTouchListener { _, event ->
-                event.flags and (android.view.MotionEvent.FLAG_WINDOW_IS_OBSCURED or
-                    android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0
+            dialog.window?.let { dialogWindow ->
+                val callback = dialogWindow.callback
+                dialogWindow.callback = object : android.view.Window.Callback by callback {
+                    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                        val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+                        return if (event.flags and obscured != 0) true else callback.dispatchTouchEvent(event)
+                    }
+                }
             }
         }
         dialog.show()

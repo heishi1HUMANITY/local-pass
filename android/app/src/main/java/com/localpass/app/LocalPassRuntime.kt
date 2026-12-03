@@ -60,7 +60,8 @@ internal data class VaultSessionState(
     val initialized: Boolean,
     val unlockSession: VaultUnlockSession?,
     val strongBox: Boolean,
-    val entries: List<VaultEntryMetadata>
+    val entries: List<VaultEntryMetadata>,
+    val generation: Long
 ) {
     val unlocked: Boolean get() = unlockSession != null
 }
@@ -155,14 +156,23 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         updateListeners()
     }
 
-    private fun readVaultState(previousSession: VaultUnlockSession? = null): VaultSessionState = VaultSessionState(
+    fun removePairedPc(pcId: String) {
+        pairingStore.removePairedPc(vaultRepository, pcId) { _, _ ->
+            lan?.close()
+            lan = null
+        }
+        updateListeners()
+    }
+
+    private fun readVaultState(previousSession: VaultUnlockSession? = null): VaultSessionState = vaultRepository.withWriterAuthority { VaultSessionState(
         initialized = vaultRepository.isInitialized(),
         unlockSession = if (vaultRepository.isUnlocked()) previousSession ?: VaultUnlockSession() else null,
         strongBox = runCatching {
             keystore.forVaultKey(vaultRepository.readDeviceWrap()?.keyId).isStrongBoxBacked()
         }.getOrDefault(false),
-        entries = if (vaultRepository.isUnlocked()) vaultRepository.listEntries() else emptyList()
-    )
+        entries = if (vaultRepository.isUnlocked()) vaultRepository.listEntries() else emptyList(),
+        generation = vaultRepository.currentGeneration()
+    ) }
 
     private fun updateListeners() {
         if (!visible && !settings.value.backgroundListening) {

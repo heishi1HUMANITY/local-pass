@@ -67,13 +67,15 @@ fun VaultScreen(
     onRecoverVault: (() -> Unit)? = null,
     vaultOperationInProgress: Boolean = false,
     onLockVault: () -> Unit,
-    onAddEntry: (origin: String, username: String, password: String, totpSecret: String?, allowSubdomains: Boolean) -> Unit,
+    currentGeneration: () -> Long,
+    onAddEntry: (origin: String, username: String, password: String, totpSecret: String?, allowSubdomains: Boolean, generation: Long) -> Unit,
     onDeleteEntry: (entryId: String) -> Unit,
     onBindEntry: (entryId: String) -> Unit,
     onEnableAutofill: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAddDialog by remember(isUnlocked) { mutableStateOf(false) }
+    var addGeneration by remember(isUnlocked) { mutableStateOf(0L) }
     var settingsExpanded by remember(isUnlocked) { mutableStateOf(!isUnlocked) }
     val listState = key(isUnlocked) { rememberLazyListState() }
     val hardwareLabel = if (isStrongBoxBacked) "StrongBox Keystore" else "TEE Keystore"
@@ -91,7 +93,7 @@ fun VaultScreen(
                         Text("Your vault", style = MaterialTheme.typography.headlineMedium)
                         Text(hardwareLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         LocalPassButton(
-                            onClick = { showAddDialog = true },
+                            onClick = { addGeneration = currentGeneration(); showAddDialog = true },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Outlined.Add, contentDescription = null)
@@ -214,7 +216,7 @@ fun VaultScreen(
         AddCredentialDialog(
             onDismiss = { showAddDialog = false },
             onSave = { origin, username, password, totp, allowSubdomains ->
-                onAddEntry(origin, username, password, totp, allowSubdomains)
+                onAddEntry(origin, username, password, totp, allowSubdomains, addGeneration)
                 showAddDialog = false
             }
         )

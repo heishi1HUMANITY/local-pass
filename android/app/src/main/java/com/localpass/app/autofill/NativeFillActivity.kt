@@ -73,9 +73,15 @@ class NativeFillActivity : FragmentActivity() {
                 dialog.window?.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
                 if (Build.VERSION.SDK_INT >= 31) dialog.window?.setHideOverlayWindows(true)
                 dialog.setOnShowListener {
-                    dialog.listView.setOnTouchListener { _, event ->
-                        event.flags and (android.view.MotionEvent.FLAG_WINDOW_IS_OBSCURED or
-                            android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0
+                    dialog.window?.let { dialogWindow ->
+                        val callback = dialogWindow.callback
+                        dialogWindow.callback = object : android.view.Window.Callback by callback {
+                            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                                val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or
+                                    MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+                                return if (event.flags and obscured != 0) true else callback.dispatchTouchEvent(event)
+                            }
+                        }
                     }
                 }
                 dialog.show()

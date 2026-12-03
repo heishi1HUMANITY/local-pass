@@ -18,6 +18,52 @@ import org.junit.Test
 
 class PairingStoreTest {
     @Test
+    fun savePolicyDefaultsOffAndCannotBeEnabledWhileLocked() {
+        val directory = Files.createTempDirectory("localpass-save-policy").toFile()
+        try {
+            val wrapper = TestKey()
+            val store = PairingStore(File(directory, "pairing"), wrapper)
+            val vault = VaultRepository(File(directory, "vault"))
+            assertFalse(store.savePolicy().pcEnabled)
+            assertFalse(store.savePolicy().browserEnabled)
+            assertThrows(IllegalStateException::class.java) {
+                store.updateSavePolicy(vault, true, false, emptySet()) { _, _ -> }
+            }
+            val dek = ByteArray(32) { 9 }
+            vault.initializeNewVault(dek, ByteArray(60))
+            store.updateSavePolicy(vault, true, true, emptySet()) { _, _ -> }
+            vault.lock()
+            store.updateSavePolicy(vault, false, false, emptySet()) { _, _ -> }
+            val bytes = File(directory, "pairing/pairing_store.enc").readBytes()
+            assertFalse(bytes.toString(Charsets.ISO_8859_1).contains("pc_save_enabled"))
+            val reopened = PairingStore(File(directory, "pairing"), wrapper)
+            assertFalse(reopened.savePolicy().pcEnabled)
+            assertFalse(reopened.savePolicy().browserEnabled)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pendingRevocationForcesPolicyOffOnRestart() {
+        val directory = Files.createTempDirectory("localpass-revoke").toFile()
+        try {
+            val wrapper = TestKey()
+            val pairing = File(directory, "pairing")
+            val store = PairingStore(pairing, wrapper)
+            val vault = VaultRepository(File(directory, "vault"))
+            vault.initializeNewVault(ByteArray(32) { 3 }, ByteArray(60))
+            store.updateSavePolicy(vault, true, true, emptySet()) { _, _ -> }
+            File(pairing, "save-revoke.pending").writeBytes(byteArrayOf(1))
+            val reopened = PairingStore(pairing, wrapper)
+            assertFalse(reopened.savePolicy().pcEnabled)
+            assertFalse(reopened.savePolicy().browserEnabled)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun migratesLegacyIdentityToAuthenticatedStorage() {
         val directory = Files.createTempDirectory("localpass-pairing-test").toFile()
         try {
@@ -30,6 +76,9 @@ class PairingStoreTest {
                 put("phone_id", "phone-id")
                 put("phone_name", "Registered Phone")
                 put("phone_priv", b64.encodeToString(phone.privateKey))
+                put("pc_save_enabled", true)
+                put("browser_save_enabled", true)
+                put("save_peer_keys", JSONArray().put(b64.encodeToString(pc.publicKey)))
                 put("pcs", JSONArray().put(JSONObject().apply {
                     put("pc_id", "pc-id")
                     put("pc_name", "Registered Laptop")
@@ -39,6 +88,9 @@ class PairingStoreTest {
             }.toString())
 
             val initial = PairingStore(directory, wrapper)
+            assertFalse(initial.savePolicy().pcEnabled)
+            assertFalse(initial.savePolicy().browserEnabled)
+            assertEquals(emptySet<String>(), initial.savePolicy().peerKeys)
             assertArrayEquals(phone.privateKey, initial.getPhoneKeyPair().privateKey)
             assertFalse(legacy.exists())
             val path = File(directory, "pairing_store.enc")
@@ -75,3 +127,4 @@ class PairingStoreTest {
         }
     }
 }
+
