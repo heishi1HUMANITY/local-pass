@@ -106,7 +106,7 @@ sequenceDiagram
 ### Prerequisites
 
 - **Rust toolchain** (`cargo` in `%USERPROFILE%\.cargo\bin`)
-- **Node.js 20+** (`npm.cmd`)
+- **Node.js 22** (`npm.cmd`)
 - **Google Chrome or Microsoft Edge** (for the MV3 extension)
 - **Python 3** (optional, to serve `demo/` over `http://localhost:8080`)
 
@@ -128,7 +128,7 @@ This builds `target\debug\localpass-pc-helper.exe` and `target\debug\localpass-p
 
 ```powershell
 Set-Location extension
-npm.cmd install
+npm.cmd ci
 npm.cmd run build
 ```
 
@@ -216,21 +216,20 @@ cargo run -p localpass-phone-sim -- --data-dir .\restored-phone backup restore `
 
 ## Android Studio Build & Test Guide
 
-The Android companion app lives in [android/](android) (`minSdk = 29`, `targetSdk = 35`, Java 17, Jetpack Compose).
+The Android companion app lives in [android/](android) (`minSdk = 29`, `targetSdk = 35`, JDK 17, Gradle 8.9, Android SDK 35, Jetpack Compose).
 
-1. Open the `android/` directory in **Android Studio** (or configure the Android SDK + JDK 17 on a build host).
+1. Open the `android/` directory in **Android Studio** (or configure the Android SDK 35 + JDK 17 + Gradle 8.9 on a build host).
 2. Sync Gradle (`settings.gradle.kts` / `app/build.gradle.kts`).
 3. Run the JVM unit test suite (including `TestVectorsTest`, which validates `spec/test-vectors.json` compatibility for Noise SAS, HKDF, AES-GCM, CBOR, `LPBK`, Recovery Key checksum, and `OriginMatcher`):
 
 ```bash
-cd android
-./gradlew testDebugUnitTest
+gradle -p android testDebugUnitTest
 ```
 
 4. Build and install on a physical Android 10+ (API 29+) device with enrolled Strong Biometrics (recommended for StrongBox/TEE `BiometricPrompt.CryptoObject` verification):
 
 ```bash
-./gradlew assembleDebug
+gradle -p android assembleDebug
 ```
 
 ---

@@ -71,7 +71,7 @@ sequenceDiagram
 
 ## クイックスタート（Windows、シミュレーター）
 
-Rust、Node.js 20 以降、Chrome または Edge が必要です。デモページの配信には Python 3 を使用します。PowerShell で Cargo の PATH を設定し、実行ポリシーの問題を避けるため `npm.cmd` を使用します。
+Rust、Node.js 22、Chrome または Edge が必要です。デモページの配信には Python 3 を使用します。PowerShell で Cargo の PATH を設定し、実行ポリシーの問題を避けるため `npm.cmd` を使用します。
 
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
@@ -87,7 +87,7 @@ cargo build --workspace
 
 ```powershell
 Set-Location extension
-npm.cmd install
+npm.cmd ci
 npm.cmd run build
 ```
 
@@ -162,19 +162,18 @@ cargo run -p localpass-phone-sim -- --data-dir .\restored-phone backup restore `
 
 ## Android のビルド
 
-[android/](android/) は Kotlin と Jetpack Compose を使用し、Android 10（API 29）以降に対応します。Android Studio でディレクトリを開いて Gradle を同期するか、Android SDK と JDK 17 を設定してください。
+[android/](android/) は Kotlin と Jetpack Compose を使用し、Android 10（API 29）以降に対応します。Android Studio でディレクトリを開いて Gradle を同期するか、Android SDK 35、JDK 17、Gradle 8.9 を設定してください。
 
 JVM テスト:
 
 ```bash
-cd android
-./gradlew testDebugUnitTest
+gradle -p android testDebugUnitTest
 ```
 
 デバッグビルド:
 
 ```bash
-./gradlew assembleDebug
+gradle -p android assembleDebug
 ```
 
 強い生体認証を登録した実機で Keystore と認証を確認してください。Android の自動入力は、保管庫のログインに対象アプリを関連付け、接続設定から LocalPass をシステムの自動入力サービスに選択して使用します。
