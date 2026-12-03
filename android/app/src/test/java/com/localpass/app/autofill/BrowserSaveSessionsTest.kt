@@ -29,6 +29,7 @@ class BrowserSaveSessionsTest {
         val result = sessions.take(structure, who, prepared.token, 42L)!!
         assertEquals(3, adapter.reads)
         assertEquals(42, result.generation)
+        assertEquals(61_000, result.deadlineElapsedMs)
         assertEquals("https://example.com", result.origin)
         assertEquals("synthetic-password", result.password.toString(Charsets.UTF_8))
         result.close()
@@ -101,6 +102,27 @@ class BrowserSaveSessionsTest {
         assertEquals(3, adapter.reads)
         assertEquals(BrowserSaveMode.REPLACE, result.mode)
         result.close()
+    }
+
+    @Test fun expirationDuringReadingStopsAndWipesOwnedCopy() {
+        var time = 1000L
+        var reads = 0
+        val ownedAccount = "alice".toCharArray()
+        val adapter = object : BrowserSaveAdapter<Structure, String> {
+            override val id = "test-adapter"
+            override fun inspect(structure: Structure, identity: BrowserIdentity) = structure.form
+            override fun readValue(structure: Structure, field: String, maxChars: Int): CharArray {
+                reads++
+                time = 61_000L
+                return ownedAccount
+            }
+        }
+        val sessions = BrowserSaveSessions(listOf(BrowserAdapterRegistration(pin, adapter)), { time })
+        val structure = sample()
+        val token = sessions.prepare(structure, who, 2, true)!!.token
+        assertNull(sessions.take(structure, who, token, 2))
+        assertEquals(1, reads)
+        assertTrue(ownedAccount.all { it == '\u0000' })
     }
 
 }

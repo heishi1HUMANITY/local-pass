@@ -37,7 +37,7 @@ internal data class BrowserSavePreparation<I>(val token: String, val account: I,
 /** Single-owner candidate; consumers must close it on every path. */
 internal class BrowserSaveCandidate(
     val identity: BrowserIdentity, val adapterId: String, val origin: String,
-    val mode: BrowserSaveMode, val generation: Long,
+    val mode: BrowserSaveMode, val generation: Long, val deadlineElapsedMs: Long,
     val username: ByteArray, val password: ByteArray,
 ) : Closeable {
     override fun close() { username.fill(0); password.fill(0) }
@@ -81,7 +81,9 @@ internal class BrowserSaveSessions<S, I>(
         var passwordBytes: ByteArray? = null
         try {
             account = registration.adapter.readValue(structure, fresh.account.id, 512) ?: return null
+            if (now() >= binding.deadline) return null
             password = registration.adapter.readValue(structure, fresh.newPassword.id, 1024) ?: return null
+            if (now() >= binding.deadline) return null
             if (fresh.confirmation != null) {
                 confirmation = registration.adapter.readValue(structure, fresh.confirmation.id, 1024) ?: return null
                 if (!password.contentEquals(confirmation)) return null
@@ -89,8 +91,9 @@ internal class BrowserSaveSessions<S, I>(
             if (account.size > 512 || password.size > 1024 || confirmation?.size?.let { it > 1024 } == true || !validAccount(account)) return null
             accountBytes = encodeUtf8(account, 512) ?: return null
             passwordBytes = encodeUtf8(password, 1024) ?: return null
+            if (now() >= binding.deadline) return null
             return BrowserSaveCandidate(identity.copy(signerSha256 = identity.signerSha256.toSet()), fresh.adapterId, binding.origin,
-                fresh.mode, binding.generation, accountBytes, passwordBytes).also { accountBytes = null; passwordBytes = null }
+                fresh.mode, binding.generation, binding.deadline, accountBytes, passwordBytes).also { accountBytes = null; passwordBytes = null }
         } finally {
             account?.fill('\u0000'); password?.fill('\u0000'); confirmation?.fill('\u0000')
             accountBytes?.fill(0); passwordBytes?.fill(0)
