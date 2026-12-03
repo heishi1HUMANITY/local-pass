@@ -5,168 +5,330 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="LocalPass is a phone-backed credential vault and browser autofill project."
+      content="LocalPass: a phone-backed credential vault and browser autofill project."
     />
-    <title>LocalPass — Your phone holds the keys</title>
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'"
+    />
+    <title>LocalPass — Phone-backed credentials</title>
     <link rel="icon" href="assets/icon.png" />
     <link rel="stylesheet" href="style.css" />
+    <script src="site.js" defer></script>
   </head>
   <body>
-    <header class="wrap header">
-      <a class="brand" href="#top"
-        ><img src="assets/icon.png" alt="" width="32" height="32" />
-        LocalPass</a
-      >
-      <nav aria-label="Main navigation">
-        <a href="#how-it-works">How it works</a
-        ><a href="#get-started">Get started</a
-        ><a href="https://github.com/heishi1HUMANITY/local-pass">GitHub</a>
-      </nav>
+    <header class="header">
+      <div class="wrap header-inner">
+        <a class="brand" href="#overview"
+          ><img
+            src="assets/icon.png"
+            alt=""
+            width="24"
+            height="24"
+          />LocalPass</a
+        >
+        <nav aria-label="Main navigation">
+          <a href="#overview">Overview</a><a href="#download">Download</a
+          ><a href="#security">Security</a><a href="#demo">Demo</a
+          ><a href="#faq">FAQ</a>
+        </nav>
+        <div class="header-actions">
+          <a class="button small" href="#download">Get preview</a>
+        </div>
+      </div>
     </header>
-    <main id="top">
-      <section class="hero wrap">
-        <div>
-          <h1>Your phone holds<br /><em>the keys.</em></h1>
-          <p class="lead">
-            LocalPass brings credentials to your browser with a phone-backed
-            vault, a local connection, and approval for each request.
-          </p>
-          <div class="actions">
-            <a class="button primary" href="#get-started">Explore the preview</a
-            ><a
-              class="button secondary"
-              href="https://github.com/heishi1HUMANITY/local-pass"
-              >View the source</a
-            >
-          </div>
-        </div>
-        <div class="hero-art">
-          <img
-            src="assets/mark.png"
-            alt="LocalPass monochrome identity artwork"
-          />
-        </div>
-      </section>
-      <section class="statement">
-        <div class="wrap statement-inner">
-          <h2>Keep the vault close.<br />Keep the decision yours.</h2>
-          <p>
-            Your encrypted vault lives on your phone. The PC helper and browser
-            extension do not persist passwords or vault data. When a site needs
-            a credential, the phone asks for approval before releasing it.
-          </p>
-        </div>
-      </section>
-      <section id="how-it-works" class="wrap section">
-        <h2>From phone to form,<br />with you in the loop.</h2>
-        <div class="steps">
-          <article>
-            <h3>Pair your devices</h3>
+    <main>
+      <section class="hero" id="overview">
+        <div class="wrap hero-grid">
+          <div class="hero-copy">
+            <p class="badge">ANDROID 10+ <span>·</span> MIT LICENSE</p>
+            <h1>Zero cloud.<br />Phone-backed vault.</h1>
             <p>
-              Connect the browser extension and phone using a QR code, then
-              compare and confirm the six-digit pairing code.
+              Keep your encrypted credentials on your phone. Pair with your PC
+              and approve browser autofill requests on Android.
             </p>
-          </article>
-          <article>
-            <h3>Request a fill</h3>
-            <p>
-              Choose a login in your browser. The PC and phone communicate over
-              an authenticated Noise channel on your local network.
+            <div class="actions">
+              <a
+                class="button"
+                href="https://github.com/heishi1HUMANITY/local-pass/actions/workflows/distribution.yml"
+                >Get preview builds</a
+              ><a class="button outline" href="#demo">Try autofill demo</a>
+            </div>
+            <p class="hero-meta">
+              ANDROID KEYSTORE <span>·</span> LOCAL NETWORK
+              <span>·</span> PER-REQUEST APPROVAL
             </p>
-          </article>
-          <article>
-            <h3>Approve on your phone</h3>
-            <p>
-              Review the request and authenticate. An approved response releases
-              at most one credential for a short time.
+          </div>
+          <figure class="app-preview">
+            <figcaption>
+              ANDROID UI PREVIEW · SIMULATED LOCKED-VAULT STATE
+            </figcaption>
+            <picture>
+              <source
+                media="(prefers-color-scheme: dark)"
+                srcset="assets/android-preview-dark.png"
+              />
+              <img
+                src="assets/android-preview.png"
+                alt="LocalPass Android vault locked screen and connection settings, captured in a test harness"
+              />
+            </picture>
+            <p class="capture-note">
+              Captured from the Android UI in a test harness; the displayed
+              StrongBox state is simulated.
             </p>
-          </article>
+          </figure>
         </div>
       </section>
-      <section class="detail">
-        <div class="wrap detail-grid">
-          <div>
-            <h2>Small details.<br />Clear boundaries.</h2>
+      <section id="download" class="download section">
+        <div class="wrap">
+          <div class="section-header">
+            <div>
+              <p class="eyebrow">DISTRIBUTION</p>
+              <h2>Preview builds &amp; verification</h2>
+            </div>
+            <p class="section-note">TESTING BUILDS · SEE INSTALLATION GUIDE</p>
           </div>
-          <div class="detail-list">
-            <article>
-              <h3>Encrypted at rest</h3>
+          <div class="download-grid">
+            <article class="card artifact">
+              <div class="card-title">
+                <h3>LocalPass preview packages</h3>
+                <span class="status">PREVIEW</span>
+              </div>
               <p>
-                On Android, the vault key is protected by Android Keystore and
-                strong biometric authentication.
+                Download the Android, Windows helper, and Chromium extension
+                packages from a successful distribution workflow run.
               </p>
+              <div class="artifact-details">
+                <div><span>ANDROID</span><strong>10+ test device</strong></div>
+                <div><span>WINDOWS</span><strong>x64 helper</strong></div>
+                <div><span>BROWSER</span><strong>Chrome / Edge</strong></div>
+              </div>
+              <p class="callout">
+                The Android APK is a debuggable build signed with an ephemeral
+                CI key. It is for testing, not a production password vault. The
+                Windows helper is unsigned.
+              </p>
+              <div class="actions">
+                <a
+                  class="button"
+                  href="https://github.com/heishi1HUMANITY/local-pass/actions/workflows/distribution.yml"
+                  >View Actions builds</a
+                ><a
+                  class="button outline"
+                  href="https://github.com/heishi1HUMANITY/local-pass/releases"
+                  >All releases</a
+                >
+              </div>
             </article>
-            <article>
-              <h3>Made for the network you’re on</h3>
+            <article class="card verify">
+              <h3>Install &amp; verify</h3>
               <p>
-                TCP with mDNS is the supported PC-to-phone transport. BLE is
-                experimental and disabled by default.
+                Read the installation steps and build limitations before trying
+                a preview.
               </p>
-            </article>
-            <article>
-              <h3>Recovery stays in your hands</h3>
+              <a
+                class="verification-link"
+                href="https://github.com/heishi1HUMANITY/local-pass/blob/main/docs/DISTRIBUTION.md"
+                >Distribution and installation guide</a
+              >
+              <h4>RELEASE CHECKSUMS</h4>
               <p>
-                Export an encrypted offline backup and keep its recovery key
-                somewhere safe.
+                Release ZIP hashes accompany published prereleases. Check the
+                corresponding release for its files and hashes.
               </p>
+              <a
+                class="text-link"
+                href="https://github.com/heishi1HUMANITY/local-pass/releases"
+                >View releases</a
+              >
             </article>
-            <a
-              class="text-link"
-              href="https://github.com/heishi1HUMANITY/local-pass/blob/main/spec/protocol.md"
-              >Read the protocol specification</a
-            >
           </div>
         </div>
       </section>
-      <section id="get-started" class="wrap section start">
-        <div>
-          <h2>Try LocalPass.</h2>
-          <p class="lead">
-            Explore the project with preview artifacts or build from source. The
-            distribution guide walks through setup and installation.
-          </p>
-          <a
-            class="button primary"
-            href="https://github.com/heishi1HUMANITY/local-pass/blob/main/docs/DISTRIBUTION.md"
-            >Read the distribution guide</a
-          >
-        </div>
-        <div class="notice">
-          <h3>For testing, with care.</h3>
-          <p>
-            The Windows x64 helper is unsigned; the Chromium extension is loaded
-            unpacked in Chrome or Edge. The Android preview requires Android 10+
-            and is a debug build for testing, not a production password vault.
-          </p>
-          <div class="resource-links">
-            <a
-              href="https://github.com/heishi1HUMANITY/local-pass/actions/workflows/distribution.yml"
-              >Actions preview builds</a
-            ><a href="https://github.com/heishi1HUMANITY/local-pass/releases"
-              >Releases</a
-            ><a
-              href="https://github.com/heishi1HUMANITY/local-pass/blob/main/README.md"
-              >Source quickstart</a
-            >
+      <section id="security" class="security section">
+        <div class="wrap">
+          <div class="security-grid">
+            <article class="security-feature">
+              <p class="eyebrow">ANDROID KEYSTORE</p>
+              <h3>Protected on your phone.</h3>
+              <p>
+                The encrypted vault key is wrapped by Android Keystore, with
+                StrongBox preferred and TEE fallback. Credential release
+                requires strong biometric authentication.
+              </p>
+              <p class="security-foot">AES-256-GCM · BIOMETRICPROMPT</p>
+            </article>
+            <div class="security-stack">
+              <article class="card">
+                <p class="eyebrow">BROWSER AUTOFILL</p>
+                <h3>Approval for each request</h3>
+                <p>
+                  Review the target on your phone. An approved response releases
+                  at most one credential with a maximum five-second use window.
+                </p>
+              </article>
+              <article class="card">
+                <p class="eyebrow">OFFLINE BACKUP</p>
+                <h3>Encrypted export</h3>
+                <p>
+                  Export an encrypted LPBK backup and keep its recovery key
+                  somewhere safe.
+                </p>
+              </article>
+            </div>
           </div>
+          <div class="table-card">
+            <div class="table-heading">
+              <h3>Security details</h3>
+              <a
+                href="https://github.com/heishi1HUMANITY/local-pass/blob/main/spec/protocol.md"
+                >PROTOCOL SPECIFICATION</a
+              >
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>COMPONENT</th>
+                    <th>DESIGN</th>
+                    <th>DETAILS</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th>Vault key</th>
+                    <td>Android Keystore</td>
+                    <td>StrongBox preferred, TEE fallback</td>
+                  </tr>
+                  <tr>
+                    <th>Backup</th>
+                    <td>LPBK</td>
+                    <td>Encrypted offline export with recovery key</td>
+                  </tr>
+                  <tr>
+                    <th>Transport</th>
+                    <td>Noise</td>
+                    <td>Authenticated PC-to-phone sessions</td>
+                  </tr>
+                  <tr>
+                    <th>Autofill</th>
+                    <td>Origin-bound release</td>
+                    <td>One credential, maximum 5-second use window</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="demo" class="demo section" aria-label="Autofill demo">
+        <div class="wrap demo-layout">
+          <section>
+            <p class="eyebrow">LOCALPASS AUTOFILL DEMO</p>
+            <h2>Try a safe sign-in.</h2>
+            <p class="demo-intro">
+              Use a dummy login to see LocalPass fill a standard form. This page
+              does not send or store the values you enter.
+            </p>
+            <ol class="demo-steps">
+              <li>
+                Save a dummy login in LocalPass for this page’s origin. For
+                example, use <strong>demo@example.com</strong> and a password
+                used nowhere else.
+              </li>
+              <li>
+                Pair your PC and phone, then use the extension to fill the form
+                and approve the request on your phone.
+              </li>
+              <li>
+                Check that the fields fill. The sign-in button only shows a
+                local confirmation.
+              </li>
+            </ol>
+            <p class="demo-hint">
+              For a local HTTP preview, enable Dev Localhost Mode on both the PC
+              and phone. HTTPS is required otherwise.
+            </p>
+          </section>
+          <section class="card demo-card">
+            <h2>Sign in</h2>
+            <p>Demo form · Use dummy credentials only</p>
+            <form id="demo-form">
+              <label for="username">Username</label
+              ><input
+                id="username"
+                type="text"
+                autocomplete="username"
+                required
+              /><label for="password">Password</label
+              ><input
+                id="password"
+                type="password"
+                autocomplete="current-password"
+                required
+              /><button class="button" type="submit">Sign in</button>
+              <p id="demo-status" role="status" aria-live="polite"></p>
+            </form>
+          </section>
+        </div>
+      </section>
+      <section id="faq" class="faq section">
+        <div class="faq-inner">
+          <h2>FAQ</h2>
+          <details>
+            <summary>Where can I get the preview?</summary>
+            <p>
+              Open a successful distribution workflow run on GitHub Actions and
+              download its artifacts. See the
+              <a
+                href="https://github.com/heishi1HUMANITY/local-pass/blob/main/docs/DISTRIBUTION.md"
+                >distribution guide</a
+              >
+              for extraction and installation steps.
+            </p>
+          </details>
+          <details>
+            <summary>
+              Can I use the Android preview as my password vault?
+            </summary>
+            <p>
+              No. The preview APK is a debug build intended for testing. It is
+              not a production password vault.
+            </p>
+          </details>
+          <details>
+            <summary>How do I restore on a new phone?</summary>
+            <p>
+              Use an encrypted LPBK backup and its recovery key. Keep the
+              recovery key separate and safe; consult the
+              <a
+                href="https://github.com/heishi1HUMANITY/local-pass/blob/main/spec/protocol.md"
+                >protocol specification</a
+              >
+              for backup details.
+            </p>
+          </details>
+          <details>
+            <summary>How do the PC and phone connect?</summary>
+            <p>
+              TCP with mDNS is the supported transport. BLE GATT is experimental
+              and disabled by default.
+            </p>
+          </details>
         </div>
       </section>
     </main>
     <footer>
       <div class="wrap footer-inner">
+        <p><strong>LocalPass</strong> <span>· MIT LICENSE</span></p>
         <div>
-          <strong>LocalPass</strong>
-          <p>Open source under the MIT License.</p>
-        </div>
-        <div class="footer-links">
-          <a href="https://github.com/heishi1HUMANITY/local-pass">GitHub</a
+          <a href="#overview">Overview</a><a href="#security">Security</a
+          ><a href="https://github.com/heishi1HUMANITY/local-pass">GitHub</a
           ><a
             href="https://github.com/heishi1HUMANITY/local-pass/blob/main/README.ja.md"
             lang="ja"
-            >日本語 README</a
-          ><a
-            href="https://github.com/heishi1HUMANITY/local-pass/blob/main/docs/FEATURE_MAP.md"
-            >Feature map</a
+            >日本語</a
           >
         </div>
       </div>
