@@ -25,7 +25,9 @@ param(
     [ValidateSet("All", "Chrome", "Edge")]
     [string]$Browser = "All",
 
-    [string]$ManifestDir = (Join-Path $env:LOCALAPPDATA "LocalPass")
+    [string]$ManifestDir = (Join-Path $env:LOCALAPPDATA "LocalPass"),
+
+    [string]$BinaryPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,28 +35,22 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
-$ProfileDir = if ($Release) { "release" } else { "debug" }
-$CargoArgs = @("build", "-p", "localpass-pc-helper")
-if ($Release) {
-    $CargoArgs += "--release"
+if ($ExtensionId -notmatch '^[a-p]{32}$' -or @($AdditionalExtensionIds | Where-Object { $_ -notmatch '^[a-p]{32}$' }).Count -gt 0) {
+    throw "Extension IDs must be 32 lowercase characters from a to p."
 }
-
-Write-Host "Building localpass-pc-helper ($ProfileDir)..." -ForegroundColor Cyan
-Push-Location $RepoRoot
-try {
-    & cargo @CargoArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed with exit code $LASTEXITCODE"
-    }
-} finally {
-    Pop-Location
+if ($BinaryPath) {
+    $ExePath = (Resolve-Path -LiteralPath $BinaryPath).Path
+} else {
+    $ProfileDir = if ($Release) { "release" } else { "debug" }
+    $CargoArgs = @("build", "-p", "localpass-pc-helper")
+    if ($Release) { $CargoArgs += "--release" }
+    Push-Location $RepoRoot
+    try {
+        & cargo @CargoArgs
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+    } finally { Pop-Location }
+    $ExePath = (Resolve-Path (Join-Path $RepoRoot "target\$ProfileDir\localpass-pc-helper.exe")).Path
 }
-
-$ExePath = Join-Path $RepoRoot "target\$ProfileDir\localpass-pc-helper.exe"
-if (-not (Test-Path $ExePath)) {
-    throw "Built binary not found at $ExePath"
-}
-$ExePath = (Resolve-Path $ExePath).Path
 
 New-Item -ItemType Directory -Path $ManifestDir -Force | Out-Null
 $ManifestPath = Join-Path $ManifestDir "com.localpass.helper.json"
