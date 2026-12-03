@@ -33,6 +33,13 @@
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".LocalPassApplication"
         android:allowBackup="false"
@@ -43,6 +50,13 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.LocalPass"
         tools:targetApi="35">
+
+        <service android:name=".autofill.LocalPassAutofillService" android:exported="true"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE">
+            <intent-filter><action android:name="android.service.autofill.AutofillService" /></intent-filter>
+            <meta-data android:name="android.autofill" android:resource="@xml/autofill_service" />
+        </service>
+        <activity android:name=".autofill.NativeFillActivity" android:exported="false" android:excludeFromRecents="true" />
 
         <service
             android:name=".LocalPassListenerService"
