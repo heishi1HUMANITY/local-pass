@@ -1,9 +1,18 @@
 package com.localpass.app.save
 
 import java.security.SecureRandom
+import java.io.Closeable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Volatile staging; the runtime must not expose it until the vault writer is integrated. */
-internal class SaveStaging(private val now: () -> Long, private val random: SecureRandom = SecureRandom()) {
+internal class SaveStaging(private val now: () -> Long, private val random: SecureRandom = SecureRandom()) : Closeable {
+    private val expiryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var closed = false
     internal enum class Status { PENDING, NOT_SAVED, UNKNOWN }
     internal enum class Mode { CREATE, REPLACE }
     private data class Quote(val owner: String, val generation: Long, val deadline: Long)
@@ -14,6 +23,7 @@ internal class SaveStaging(private val now: () -> Long, private val random: Secu
     private val attempts = mutableMapOf<String, MutableList<Long>>()
 
     @Synchronized fun quote(owner: String, generation: Long): String? {
+        if (closed) return null
         expire()
         val t = now()
         val budget = attempts.getOrPut(owner) { mutableListOf() }
@@ -29,11 +39,23 @@ internal class SaveStaging(private val now: () -> Long, private val random: Secu
     }
 
     @Synchronized fun admit(owner: String, id: String, password: ByteArray): Status {
+        if (closed) return Status.NOT_SAVED
         expire()
         val quote = quotes[id] ?: return Status.NOT_SAVED
         if (quote.owner != owner || candidates.size >= 4 || candidates.size + receipts.size >= 4) return Status.NOT_SAVED
         quotes.remove(id)
-        candidates[id] = Candidate(quote, password.copyOf(), minOf(quote.deadline, now() + 60_000L))
+        val deadline = minOf(quote.deadline, now() + 60_000L)
+        candidates[id] = Candidate(quote, password.copyOf(), deadline)
+        expiryScope.launch {
+            delay((deadline - now()).coerceAtLeast(0L))
+            synchronized(this@SaveStaging) {
+                val candidate = candidates[id]
+                if (candidate != null && candidate.deadline <= now()) {
+                    candidates.remove(id)
+                    candidate.password.fill(0)
+                }
+            }
+        }
         return Status.PENDING
     }
 
@@ -61,6 +83,16 @@ internal class SaveStaging(private val now: () -> Long, private val random: Secu
         candidates.entries.removeAll { if (it.value.quote.owner == owner) { it.value.password.fill(0); true } else false }
         receipts.entries.removeAll { it.value.first == owner }
         attempts.remove(owner)
+    }
+
+    @Synchronized override fun close() {
+        closed = true
+        expiryScope.cancel()
+        candidates.values.forEach { it.password.fill(0) }
+        candidates.clear()
+        quotes.clear()
+        receipts.clear()
+        attempts.clear()
     }
 
     private fun expire() {

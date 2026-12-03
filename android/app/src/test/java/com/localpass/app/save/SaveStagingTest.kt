@@ -17,6 +17,8 @@ class SaveStagingTest {
         assertEquals(SaveStaging.Status.NOT_SAVED, staging.cancel("a", id))
         time += 120_001
         assertEquals(SaveStaging.Status.UNKNOWN, staging.status("a", id))
+        staging.close()
+        assertNull(staging.quote("a", 0))
     }
 
     @Test fun quoteBudgetAndExpiry() {
@@ -29,5 +31,6 @@ class SaveStagingTest {
         assertNull(staging.quote("a", 1))
         time += 60_000
         assertNotNull(staging.quote("a", 1))
+        staging.close()
     }
 }
