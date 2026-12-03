@@ -27,6 +27,7 @@ object ProtocolFraming {
     const val MAX_FRAME_BYTES = 65536
     const val DEMUX_PAIRING: Byte = 0x01
     const val DEMUX_FILL: Byte = 0x02
+    const val DEMUX_SAVE: Byte = 0x03
 
     fun encodeFrame(payload: ByteArray): ByteArray {
         require(payload.isNotEmpty() && payload.size <= MAX_FRAME_BYTES) {

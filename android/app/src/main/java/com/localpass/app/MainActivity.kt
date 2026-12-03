@@ -383,7 +383,7 @@ class MainActivity : FragmentActivity() {
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
-        if (pendingApproval != null && event.flags and obscured != 0) return false
+        if (event.flags and obscured != 0) return false
         return super.dispatchTouchEvent(event)
     }
 

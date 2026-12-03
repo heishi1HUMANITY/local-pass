@@ -52,6 +52,8 @@ internal data class PendingApprovalSession(
     val deferred: CompletableDeferred<FillResponse> = CompletableDeferred()
 )
 
+internal enum class SessionTransport { LAN, BLE }
+
 internal class VaultUnlockSession
 
 internal data class VaultSessionState(
@@ -176,7 +178,9 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
             return
         }
         if (lan == null) {
-            val server = LanTcpServer(scope, ::handleIncomingSession)
+            val server = LanTcpServer(scope) { demux, transport ->
+                handleIncomingSession(SessionTransport.LAN, demux, transport)
+            }
             val port = runCatching { server.start() }.getOrElse { runCatching { server.start(0) }.getOrDefault(-1) }
             if (port > 0) {
                 lan = server
@@ -184,7 +188,9 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
             }
         }
         if (settings.value.experimentalBle && ble == null) {
-            val server = BleGattTransport(application, scope, ::handleIncomingSession)
+            val server = BleGattTransport(application, scope) { demux, transport ->
+                handleIncomingSession(SessionTransport.BLE, demux, transport)
+            }
             if (runCatching { server.start() }.getOrDefault(false)) {
                 ble = server
             } else {
@@ -197,10 +203,16 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     }
 
     private suspend fun handleIncomingSession(
+        source: SessionTransport,
         demux: Byte,
         transport: ReliableFrameTransport
     ) {
         try {
+            if (source == SessionTransport.BLE && demux == ProtocolFraming.DEMUX_SAVE) {
+                transport.close()
+                return
+            }
+            // Save sessions are rejected until their authenticated coordinator is installed.
             if (demux != ProtocolFraming.DEMUX_FILL) {
                 transport.close()
                 return

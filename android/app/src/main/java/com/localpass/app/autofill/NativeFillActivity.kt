@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.service.autofill.Dataset
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
@@ -83,6 +84,12 @@ class NativeFillActivity : FragmentActivity() {
         prompt.authenticate(BiometricPrompt.PromptInfo.Builder().setTitle("Unlock LocalPass")
             .setSubtitle("Fill in ${pending.form.packageName}").setNegativeButtonText("Cancel")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG).build(), BiometricPrompt.CryptoObject(cipher))
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val obscured = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+        if (event.flags and obscured != 0) return false
+        return super.dispatchTouchEvent(event)
     }
 
     private fun valid(pending: PendingNativeFill) = SystemClock.elapsedRealtime() <= pending.expires &&

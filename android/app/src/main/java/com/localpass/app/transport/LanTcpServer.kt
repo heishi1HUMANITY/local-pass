@@ -82,7 +82,8 @@ class LanTcpServer(
                 return
             }
             val demux = demuxFrame[0]
-            if (demux != ProtocolFraming.DEMUX_PAIRING && demux != ProtocolFraming.DEMUX_FILL) {
+            if (demux != ProtocolFraming.DEMUX_PAIRING && demux != ProtocolFraming.DEMUX_FILL &&
+                demux != ProtocolFraming.DEMUX_SAVE) {
                 transport.close()
                 return
             }
