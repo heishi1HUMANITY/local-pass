@@ -225,3 +225,241 @@ async fn preferences_are_protected_and_visible_to_a_new_native_process() {
         false
     );
 }
+
+#[tokio::test]
+async fn save_native_exits_on_eof_during_handshake() {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    let dir = TempDir::new().unwrap();
+    let svc =
+        PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let phone = StaticKeypair::generate().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    svc.store()
+        .lock()
+        .await
+        .upsert_device(localpass_pc_helper::keystore::PairedPhone::new(
+            "phone-save".into(),
+            "Phone".into(),
+            phone.public_bytes(),
+            Some(listener.local_addr().unwrap().to_string()),
+        ))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    write_native_frame(
+        &mut input,
+        br#"{"cmd":"save_quote","phone_id":"phone-save"}"#,
+    )
+    .unwrap();
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(input);
+    let exited = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(exited.success());
+    drop(socket);
+}
+
+#[tokio::test]
+async fn save_native_exits_when_quote_expires_with_stdin_open() {
+    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    let dir = TempDir::new().unwrap();
+    let svc =
+        PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let phone = StaticKeypair::generate().unwrap();
+    let pc_pub = *svc.store().lock().await.pc_pub();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    svc.store()
+        .lock()
+        .await
+        .upsert_device(localpass_pc_helper::keystore::PairedPhone::new(
+            "phone-save".into(),
+            "Phone".into(),
+            phone.public_bytes(),
+            Some(listener.local_addr().unwrap().to_string()),
+        ))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_native_frame(
+        &mut input,
+        br#"{"cmd":"save_quote","phone_id":"phone-save"}"#,
+    )
+    .unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut transport = TcpFrameTransport::from_stream(socket);
+    assert_eq!(transport.recv_demux().await.unwrap(), SessionKind::Save);
+    let mut hs = NoiseHandshake::new_save_responder(&phone, &pc_pub).unwrap();
+    hs.read_message(&transport.recv_frame().await.unwrap())
+        .unwrap();
+    transport
+        .send_frame(&hs.write_message(b"").unwrap())
+        .await
+        .unwrap();
+    let mut noise = hs.into_transport().unwrap();
+    let frame = transport.recv_frame().await.unwrap();
+    let request = SaveCommand::from_cbor(&noise.decrypt(&frame).unwrap()).unwrap();
+    let request_id = match &request {
+        SaveCommand::Quote { request_id, .. } => *request_id,
+        _ => panic!("expected quote"),
+    };
+    let reply = SaveReply::Quote {
+        request_id,
+        status: QuoteStatus::Ready,
+        operation_id: Some([1; 16]),
+        ttl_ms: Some(500),
+    };
+    transport
+        .send_frame(&noise.encrypt(&reply.to_cbor().unwrap()).unwrap())
+        .await
+        .unwrap();
+    let response =
+        tokio::task::spawn_blocking(move || read_native_frame(&mut output).unwrap().unwrap())
+            .await
+            .unwrap();
+    let parsed: NativeResponse = serde_json::from_slice(&response).unwrap();
+    assert_eq!(parsed.data["status"], "READY");
+    let exited = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(exited.success());
+    drop(input);
+}
+
+#[tokio::test]
+async fn save_native_hands_off_one_synthetic_candidate() {
+    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+    use std::process::{Command, Stdio};
+    let dir = TempDir::new().unwrap();
+    let svc =
+        PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let phone = StaticKeypair::generate().unwrap();
+    let pc_pub = *svc.store().lock().await.pc_pub();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    svc.store()
+        .lock()
+        .await
+        .upsert_device(localpass_pc_helper::keystore::PairedPhone::new(
+            "phone-save".into(),
+            "Phone".into(),
+            phone.public_bytes(),
+            Some(listener.local_addr().unwrap().to_string()),
+        ))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_native_frame(
+        &mut input,
+        br#"{"cmd":"save_quote","phone_id":"phone-save"}"#,
+    )
+    .unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut transport = TcpFrameTransport::from_stream(socket);
+    assert_eq!(transport.recv_demux().await.unwrap(), SessionKind::Save);
+    let mut hs = NoiseHandshake::new_save_responder(&phone, &pc_pub).unwrap();
+    hs.read_message(&transport.recv_frame().await.unwrap())
+        .unwrap();
+    transport
+        .send_frame(&hs.write_message(b"").unwrap())
+        .await
+        .unwrap();
+    let mut noise = hs.into_transport().unwrap();
+    let frame = transport.recv_frame().await.unwrap();
+    let request = SaveCommand::from_cbor(&noise.decrypt(&frame).unwrap()).unwrap();
+    let request_id = match &request {
+        SaveCommand::Quote { request_id, .. } => *request_id,
+        _ => panic!("expected quote"),
+    };
+    let reply = SaveReply::Quote {
+        request_id,
+        status: QuoteStatus::Ready,
+        operation_id: Some([1; 16]),
+        ttl_ms: Some(10_000),
+    };
+    transport
+        .send_frame(&noise.encrypt(&reply.to_cbor().unwrap()).unwrap())
+        .await
+        .unwrap();
+    let (mut output, response) = tokio::task::spawn_blocking(move || {
+        let frame = read_native_frame(&mut output).unwrap().unwrap();
+        (output, frame)
+    })
+    .await
+    .unwrap();
+    let parsed: NativeResponse = serde_json::from_slice(&response).unwrap();
+    assert_eq!(parsed.data["status"], "READY");
+    let candidate = serde_json::json!({"cmd":"save_password", "origin":"https://example.com", "top_level_origin":"https://example.com", "mode":"create", "username":"synthetic", "new_password":"synthetic-password", "deadline_ms":localpass_protocol::ReplayGuard::now_ms()+5000});
+    write_native_frame(&mut input, &serde_json::to_vec(&candidate).unwrap()).unwrap();
+    let frame = transport.recv_frame().await.unwrap();
+    let command = SaveCommand::from_cbor(&noise.decrypt(&frame).unwrap()).unwrap();
+    let request_id = match &command {
+        SaveCommand::Password {
+            request_id,
+            username,
+            new_password,
+            ..
+        } => {
+            assert_eq!(username, "synthetic");
+            assert_eq!(new_password, "synthetic-password");
+            *request_id
+        }
+        _ => panic!("expected candidate"),
+    };
+    let reply = SaveReply::Password {
+        request_id,
+        operation_id: [1; 16],
+        status: SaveStatus::Pending,
+    };
+    transport
+        .send_frame(&noise.encrypt(&reply.to_cbor().unwrap()).unwrap())
+        .await
+        .unwrap();
+    let response =
+        tokio::task::spawn_blocking(move || read_native_frame(&mut output).unwrap().unwrap())
+            .await
+            .unwrap();
+    let parsed: NativeResponse = serde_json::from_slice(&response).unwrap();
+    assert_eq!(parsed.data["status"], "PENDING");
+    assert!(tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    drop(input);
+}

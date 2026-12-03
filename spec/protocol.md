@@ -187,6 +187,8 @@ Uses standard Chrome/Edge Native Messaging framing on `stdin` / `stdout`:
 - `{"cmd":"remove_device","phone_id":string}`
 - `{"cmd":"fill","origin":string,"top_level_origin":string,"action":"login"|"totp","phone_id"?:string}`
 
+The dedicated save port accepts `{"cmd":"save_quote","phone_id":string}` and returns data `{ "status":"READY", "operation_id":string, "ttl_ms":number }`; operation IDs are unpadded base64url of the 16-byte capability. The next message is `{"cmd":"save_password","origin":string,"top_level_origin":string,"mode":"create"|"replace","username":string,"new_password":string,"deadline_ms":number}`. The deadline is UTC Unix milliseconds fixed at the first browser read plus 5000 ms; expired deadlines and those more than 5000 ms ahead are rejected. A successful handoff returns data `{ "status":string, "operation_id":string }`. `{"cmd":"save_cancel"}` cancels on the quote port. A new port may use `{"cmd":"save_status"|"save_cancel","phone_id":string,"operation_id":string}`, returning data `{ "status":string }`. Failures carry the generic error `save unavailable`.
+
 The dedicated save port uses `save_quote`, `save_password`, `save_status`, and `save_cancel`. The quote and candidate share an authenticated LAN save session; status and cancel may use a new save session authenticated as the same paired key. The helper keeps the quote session open only until its deadline or one candidate handoff, exits on native stdin EOF, cancellation, or idle/deadline expiry, and zeroizes owned candidate buffers. A lost receipt is queried using the previously obtained operation ID; a candidate is never resent. This save port is separate from one-shot fill messaging.
 
 ### Responses

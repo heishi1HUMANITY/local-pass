@@ -2,12 +2,14 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use localpass_pc_helper::keystore::default_data_dir;
 use localpass_pc_helper::native_messaging::build_native_manifest;
+use localpass_pc_helper::native_messaging::read_secure_native_frame;
 use localpass_pc_helper::native_messaging::NativeRequest;
 use localpass_pc_helper::service::{
     run_pair_worker, run_stdio_loop_with_io, PairingMode, PcHelperService,
 };
-use std::io::{stdin, stdout};
+use std::io::{stdin, stdout, Cursor, Read};
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -140,8 +142,36 @@ fn main() -> Result<()> {
             cli.allow_dev_localhost,
             PairingMode::DetachedWorker,
         )?;
+        let first = match read_secure_native_frame(&mut stdin().lock())? {
+            Some(frame) => frame,
+            None => return Ok(()),
+        };
+        #[derive(serde::Deserialize)]
+        struct CommandHeader {
+            cmd: String,
+        }
+        let command = serde_json::from_slice::<CommandHeader>(&first)
+            .ok()
+            .map(|header| header.cmd);
+        if command.as_deref().is_some_and(|cmd| {
+            matches!(
+                cmd,
+                "save_quote" | "save_status" | "save_cancel" | "save_password"
+            )
+        }) {
+            return localpass_pc_helper::save_native::run(&first, &service).await;
+        }
+        let mut framed = Zeroizing::new(Vec::with_capacity(first.len() + 4));
+        framed.extend_from_slice(&(first.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&first);
+        drop(first);
         let stdin_lock = stdin().lock();
         let stdout_lock = stdout().lock();
-        run_stdio_loop_with_io(service, stdin_lock, stdout_lock).await
+        run_stdio_loop_with_io(
+            service,
+            Cursor::new(&*framed).chain(stdin_lock),
+            stdout_lock,
+        )
+        .await
     })
 }
