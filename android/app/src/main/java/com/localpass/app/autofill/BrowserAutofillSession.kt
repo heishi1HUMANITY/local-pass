@@ -14,7 +14,7 @@ import java.security.MessageDigest
  * It must copy/take ownership synchronously and return only a private one-shot immutable review intent.
  */
 internal interface BrowserSaveAdmission {
-    fun generationIfEnabled(): Long?
+    fun authorizationIfEnabled(): BrowserSaveAuthorization?
     fun admit(candidate: BrowserSaveCandidate): IntentSender?
 }
 
@@ -30,8 +30,8 @@ internal object BrowserAutofillSession {
     fun prepare(structure: AssistStructure, packageManager: PackageManager, admission: BrowserSaveAdmission?): FillResponse? {
         if (admission == null || releaseRegistrations.isEmpty()) return null
         val identity = identity(structure, packageManager) ?: return null
-        val generation = admission.generationIfEnabled() ?: return null
-        val prepared = sessions.prepare(structure, identity, generation, true) ?: return null
+        val authorization = admission.authorizationIfEnabled() ?: return null
+        val prepared = sessions.prepare(structure, identity, authorization) ?: return null
         val required = arrayOf(prepared.account, prepared.newPassword)
         val saveInfo = SaveInfo.Builder(SaveInfo.SAVE_DATA_TYPE_USERNAME or SaveInfo.SAVE_DATA_TYPE_PASSWORD, required).apply {
             prepared.confirmation?.let { setOptionalIds(arrayOf(it)) }
@@ -44,8 +44,8 @@ internal object BrowserAutofillSession {
         if (admission == null || releaseRegistrations.isEmpty()) return null
         val token = state?.getString(TOKEN_KEY) ?: return null
         val identity = identity(structure, packageManager) ?: return null
-        val generation = admission.generationIfEnabled()
-        val candidate = sessions.take(structure, identity, token, generation) ?: return null
+        val authorization = admission.authorizationIfEnabled()
+        val candidate = sessions.take(structure, identity, token, authorization) ?: return null
         return try { admission.admit(candidate) } finally { candidate.close() }
     }
 

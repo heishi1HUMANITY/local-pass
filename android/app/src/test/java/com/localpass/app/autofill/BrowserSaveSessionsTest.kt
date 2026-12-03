@@ -24,18 +24,18 @@ class BrowserSaveSessionsTest {
 
     @Test fun verifiedSyntheticSessionReadsOnlyAfterRevalidationAndClearsOwnedBuffers() {
         val adapter = Adapter(); val sessions = engine(adapter); val structure = sample()
-        val prepared = sessions.prepare(structure, who, 42, true)!!
+        val prepared = sessions.prepare(structure, who, BrowserSaveAuthorization(42, 0))!!
         assertEquals(0, adapter.reads)
-        val result = sessions.take(structure, who, prepared.token, 42L)!!
+        val result = sessions.take(structure, who, prepared.token, BrowserSaveAuthorization(42L, 0))!!
         assertEquals(3, adapter.reads)
-        assertEquals(42, result.generation)
+        assertEquals(42, result.authorization.generation)
         assertEquals(61_000, result.deadlineElapsedMs)
         assertEquals("https://example.com", result.origin)
         assertEquals("synthetic-password", result.password.toString(Charsets.UTF_8))
         result.close()
         assertTrue(result.password.all { it == 0.toByte() })
         assertTrue(result.username.all { it == 0.toByte() })
-        assertNull(sessions.take(structure, who, prepared.token, 42L))
+        assertNull(sessions.take(structure, who, prepared.token, BrowserSaveAuthorization(42L, 0)))
     }
     @Test fun changedIdentityFieldFormOrAncestorFailsBeforeAnyRead() {
         val variants = listOf(
@@ -48,57 +48,57 @@ class BrowserSaveSessionsTest {
             evidence().copy(account = field("account").copy(ancestry = listOf(frame.copy(port = null)))),
         )
         for (variant in variants) {
-            val adapter = Adapter(); val sessions = engine(adapter); val prepared = sessions.prepare(sample(), who, 2, true)!!
-            assertNull(sessions.take(sample(variant), who, prepared.token, 2L))
+            val adapter = Adapter(); val sessions = engine(adapter); val prepared = sessions.prepare(sample(), who, BrowserSaveAuthorization(2, 0))!!
+            assertNull(sessions.take(sample(variant), who, prepared.token, BrowserSaveAuthorization(2L, 0)))
             assertEquals(0, adapter.reads)
         }
         for (identity in listOf(who.copy(signerSha256 = setOf("rotated")), who.copy(version = 10), who.copy(packageName = "other"))) {
-            val adapter = Adapter(); val sessions = engine(adapter); val prepared = sessions.prepare(sample(), who, 2, true)!!
-            assertNull(sessions.take(sample(), identity, prepared.token, 2L)); assertEquals(0, adapter.reads)
+            val adapter = Adapter(); val sessions = engine(adapter); val prepared = sessions.prepare(sample(), who, BrowserSaveAuthorization(2, 0))!!
+            assertNull(sessions.take(sample(), identity, prepared.token, BrowserSaveAuthorization(2L, 0))); assertEquals(0, adapter.reads)
         }
     }
     @Test fun expiryRevocationInvalidUtf8AndConfirmationMismatchFailClosed() {
         var time = 1_000L; val adapter = Adapter(); val sessions = engine(adapter) { time }
-        val expired = sessions.prepare(sample(), who, 2, true)!!; time += 60_000
-        assertNull(sessions.take(sample(), who, expired.token, 2L)); assertEquals(0, adapter.reads)
-        val disabled = sessions.prepare(sample(), who, 2, true)!!
+        val expired = sessions.prepare(sample(), who, BrowserSaveAuthorization(2, 0))!!; time += 60_000
+        assertNull(sessions.take(sample(), who, expired.token, BrowserSaveAuthorization(2L, 0))); assertEquals(0, adapter.reads)
+        val disabled = sessions.prepare(sample(), who, BrowserSaveAuthorization(2, 0))!!
         assertNull(sessions.take(sample(), who, disabled.token, null)); assertEquals(0, adapter.reads)
         val mismatch = sample().copy(values = mapOf("account" to "alice", "new" to "new", "confirm" to "different"))
-        assertNull(sessions.take(mismatch, who, sessions.prepare(mismatch, who, 2, true)!!.token, 2L))
+        assertNull(sessions.take(mismatch, who, sessions.prepare(mismatch, who, BrowserSaveAuthorization(2, 0))!!.token, BrowserSaveAuthorization(2L, 0)))
         val invalid = sample().copy(values = mapOf("account" to "alice", "new" to "\uD800", "confirm" to "\uD800"))
-        assertNull(sessions.take(invalid, who, sessions.prepare(invalid, who, 2, true)!!.token, 2L))
+        assertNull(sessions.take(invalid, who, sessions.prepare(invalid, who, BrowserSaveAuthorization(2, 0))!!.token, BrowserSaveAuthorization(2L, 0)))
     }
     @Test fun unregisteredReleaseIdentityCannotPrepare() {
         val adapter = Adapter(); val sessions = BrowserSaveSessions<Structure, String>(emptyList(), { 0L })
-        assertNull(sessions.prepare(sample(), who, 0, true)); assertEquals(0, adapter.reads)
+        assertNull(sessions.prepare(sample(), who, BrowserSaveAuthorization(0, 0))); assertEquals(0, adapter.reads)
     }
     @Test fun staleGenerationAndFullCapacityNeverReadOrEvictLiveTokens() {
         val adapter = Adapter(); val sessions = engine(adapter); val structure = sample()
-        val tokens = (1..16).map { sessions.prepare(structure, who, 7, true)!! }
-        assertNull(sessions.prepare(structure, who, 7, true))
+        val tokens = (1..16).map { sessions.prepare(structure, who, BrowserSaveAuthorization(7, 0))!! }
+        assertNull(sessions.prepare(structure, who, BrowserSaveAuthorization(7, 0)))
         assertEquals(0, adapter.reads)
-        assertNull(sessions.take(structure, who, tokens[0].token, 8))
+        assertNull(sessions.take(structure, who, tokens[0].token, BrowserSaveAuthorization(8, 0)))
         assertEquals(0, adapter.reads)
-        val remaining = sessions.take(structure, who, tokens[1].token, 7)!!
+        val remaining = sessions.take(structure, who, tokens[1].token, BrowserSaveAuthorization(7, 0))!!
         remaining.close()
     }
     @Test fun rejectsControlsBadUtf8AndEncodedLength() {
         for (account in listOf("bad\u202Ename", "bad\u0001name", "x".repeat(513))) {
             val adapter = Adapter(); val sessions = engine(adapter)
             val structure = sample().copy(values = mapOf("account" to account, "new" to "synthetic", "confirm" to "synthetic"))
-            val token = sessions.prepare(structure, who, 2, true)!!.token
-            assertNull(sessions.take(structure, who, token, 2))
+            val token = sessions.prepare(structure, who, BrowserSaveAuthorization(2, 0))!!.token
+            assertNull(sessions.take(structure, who, token, BrowserSaveAuthorization(2, 0)))
         }
         val adapter = Adapter(); val sessions = engine(adapter)
         val structure = sample().copy(values = mapOf("account" to "alice", "new" to "é".repeat(513), "confirm" to "é".repeat(513)))
-        assertNull(sessions.take(structure, who, sessions.prepare(structure, who, 2, true)!!.token, 2))
+        assertNull(sessions.take(structure, who, sessions.prepare(structure, who, BrowserSaveAuthorization(2, 0))!!.token, BrowserSaveAuthorization(2, 0)))
     }
     @Test fun replaceRequiresVerifiedExistingFieldAndNeverReadsIt() {
         val adapter = Adapter(); val sessions = engine(adapter)
-        assertNull(sessions.prepare(sample(evidence().copy(mode = BrowserSaveMode.REPLACE)), who, 2, true))
+        assertNull(sessions.prepare(sample(evidence().copy(mode = BrowserSaveMode.REPLACE)), who, BrowserSaveAuthorization(2, 0)))
         val form = evidence().copy(mode = BrowserSaveMode.REPLACE, existingPassword = field("old"))
         val structure = sample(form).copy(values = sample().values + ("old" to "do-not-read"))
-        val result = sessions.take(structure, who, sessions.prepare(structure, who, 2, true)!!.token, 2)!!
+        val result = sessions.take(structure, who, sessions.prepare(structure, who, BrowserSaveAuthorization(2, 0))!!.token, BrowserSaveAuthorization(2, 0))!!
         assertEquals(3, adapter.reads)
         assertEquals(BrowserSaveMode.REPLACE, result.mode)
         result.close()
@@ -119,10 +119,17 @@ class BrowserSaveSessionsTest {
         }
         val sessions = BrowserSaveSessions(listOf(BrowserAdapterRegistration(pin, adapter)), { time })
         val structure = sample()
-        val token = sessions.prepare(structure, who, 2, true)!!.token
-        assertNull(sessions.take(structure, who, token, 2))
+        val token = sessions.prepare(structure, who, BrowserSaveAuthorization(2, 0))!!.token
+        assertNull(sessions.take(structure, who, token, BrowserSaveAuthorization(2, 0)))
         assertEquals(1, reads)
         assertTrue(ownedAccount.all { it == '\u0000' })
+    }
+
+    @Test fun revocationAndReenableCannotReviveOldToken() {
+        val adapter = Adapter(); val sessions = engine(adapter); val structure = sample()
+        val token = sessions.prepare(structure, who, BrowserSaveAuthorization(2, 8))!!.token
+        assertNull(sessions.take(structure, who, token, BrowserSaveAuthorization(2, 10)))
+        assertEquals(0, adapter.reads)
     }
 
 }

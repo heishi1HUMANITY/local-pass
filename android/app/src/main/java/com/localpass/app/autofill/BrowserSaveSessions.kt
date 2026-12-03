@@ -32,12 +32,14 @@ internal interface BrowserSaveAdapter<S, I> {
     fun readValue(structure: S, field: I, maxChars: Int): CharArray?
 }
 internal data class BrowserAdapterRegistration<S, I>(val pin: BrowserPin, val adapter: BrowserSaveAdapter<S, I>)
+/** Epoch must change under writer authority on every browser-save policy transition. */
+internal data class BrowserSaveAuthorization(val generation: Long, val policyEpoch: Long)
 internal data class BrowserSavePreparation<I>(val token: String, val account: I, val newPassword: I, val confirmation: I?)
 
 /** Single-owner candidate; consumers must close it on every path. */
 internal class BrowserSaveCandidate(
     val identity: BrowserIdentity, val adapterId: String, val origin: String,
-    val mode: BrowserSaveMode, val generation: Long, val deadlineElapsedMs: Long,
+    val mode: BrowserSaveMode, val authorization: BrowserSaveAuthorization, val deadlineElapsedMs: Long,
     val username: ByteArray, val password: ByteArray,
 ) : Closeable {
     override fun close() { username.fill(0); password.fill(0) }
@@ -49,11 +51,11 @@ internal class BrowserSaveSessions<S, I>(
     private val now: () -> Long,
     private val random: SecureRandom = SecureRandom(),
 ) {
-    private data class Binding<I>(val evidence: BrowserFormEvidence<I>, val origin: String, val generation: Long, val deadline: Long)
+    private data class Binding<I>(val evidence: BrowserFormEvidence<I>, val origin: String, val authorization: BrowserSaveAuthorization, val deadline: Long)
     private val sessions = mutableMapOf<String, Binding<I>>()
 
-    @Synchronized fun prepare(structure: S, identity: BrowserIdentity, generation: Long, enabled: Boolean): BrowserSavePreparation<I>? {
-        if (!enabled) return null
+    @Synchronized fun prepare(structure: S, identity: BrowserIdentity, authorization: BrowserSaveAuthorization?): BrowserSavePreparation<I>? {
+        if (authorization == null) return null
         expire()
         if (sessions.size >= MAX_SESSIONS) return null
         val registration = registration(identity) ?: return null
@@ -62,15 +64,15 @@ internal class BrowserSaveSessions<S, I>(
         val tokenBytes = ByteArray(16).also(random::nextBytes)
         val token = try { Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes) } finally { tokenBytes.fill(0) }
         if (sessions.containsKey(token)) return null
-        sessions[token] = Binding(copyEvidence(evidence), origin, generation, now() + TTL_MS)
+        sessions[token] = Binding(copyEvidence(evidence), origin, authorization, now() + TTL_MS)
         return BrowserSavePreparation(token, evidence.account.id, evidence.newPassword.id, evidence.confirmation?.id)
     }
 
     /** Claims a token once; reinspection and pin checks happen before the first value read. */
-    @Synchronized fun take(structure: S, identity: BrowserIdentity, token: String, currentGeneration: Long?): BrowserSaveCandidate? {
+    @Synchronized fun take(structure: S, identity: BrowserIdentity, token: String, currentAuthorization: BrowserSaveAuthorization?): BrowserSaveCandidate? {
         expire()
         val binding = sessions.remove(token) ?: return null
-        if (currentGeneration == null || currentGeneration != binding.generation || now() >= binding.deadline) return null
+        if (currentAuthorization == null || currentAuthorization != binding.authorization || now() >= binding.deadline) return null
         val registration = registration(identity) ?: return null
         val fresh = registration.adapter.inspect(structure, identity) ?: return null
         if (validate(fresh, identity, registration) != binding.origin || fresh != binding.evidence) return null
@@ -93,7 +95,7 @@ internal class BrowserSaveSessions<S, I>(
             passwordBytes = encodeUtf8(password, 1024) ?: return null
             if (now() >= binding.deadline) return null
             return BrowserSaveCandidate(identity.copy(signerSha256 = identity.signerSha256.toSet()), fresh.adapterId, binding.origin,
-                fresh.mode, binding.generation, binding.deadline, accountBytes, passwordBytes).also { accountBytes = null; passwordBytes = null }
+                fresh.mode, binding.authorization, binding.deadline, accountBytes, passwordBytes).also { accountBytes = null; passwordBytes = null }
         } finally {
             account?.fill('\u0000'); password?.fill('\u0000'); confirmation?.fill('\u0000')
             accountBytes?.fill(0); passwordBytes?.fill(0)
