@@ -138,6 +138,7 @@ class VaultRepository internal constructor(
             checkGeneration(expectedGeneration)
             require(source.isNotEmpty() && operationId.isNotEmpty())
             require(password.size in 1..1024)
+            validateAutomaticDescriptor(origin, username, password)
             check(automaticChallenges.size < 4) { "Too many vault challenges" }
             val current = checkNotNull(readDeviceWrap())
             val wrapper = DeviceWrap(current.bytes.copyOf(), current.keyId)
@@ -149,6 +150,25 @@ class VaultRepository internal constructor(
         } finally {
             password.zeroize()
         }
+    }
+
+    private fun validateAutomaticDescriptor(origin: String, username: String, password: ByteArray) {
+        val canonical = requireCanonicalOrigin(origin, false)
+        require(canonical == origin && canonical.startsWith("https://"))
+        val encoded = Charsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(username))
+        try {
+            require(encoded.remaining() in 1..512)
+        } finally {
+            if (encoded.hasArray()) encoded.array().zeroize()
+        }
+        require(username.codePoints().noneMatch { code ->
+            Character.isISOControl(code) || code == 0x061c || code == 0x200e || code == 0x200f ||
+                code in 0x202a..0x202e || code in 0x2066..0x2069
+        })
+        val decoded = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(password))
+        if (decoded.hasArray()) decoded.array().zeroize()
     }
 
     /** Must be called only from the successful callback for the bound CryptoObject. */
@@ -170,15 +190,7 @@ class VaultRepository internal constructor(
             }
             dek = authenticatedCipher.doFinal(wrap.bytes, 12, wrap.bytes.size - 12)
             require(dek.size == VaultCrypto.KEY_SIZE_BYTES)
-            val canonical = requireCanonicalOrigin(snapshot.origin, false)
-            require(canonical == snapshot.origin && canonical.startsWith("https://"))
-            val usernameBytes = Charsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(snapshot.username))
-            require(usernameBytes.remaining() in 1..512)
-            require(snapshot.username.codePoints().noneMatch { code ->
-                Character.isISOControl(code) || code == 0x061c || code == 0x200e || code == 0x200f ||
-                    code in 0x202a..0x202e || code in 0x2066..0x2069
-            })
+            val canonical = snapshot.origin
             val password = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(snapshot.password)).toString()
             val entries = loadEntries(dek)

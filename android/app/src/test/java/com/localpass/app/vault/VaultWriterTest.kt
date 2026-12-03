@@ -205,4 +205,18 @@ class VaultWriterTest {
             pool.shutdownNow()
         }
     }
+    @Test fun invalidUtf8AndDirectionalAccountAreRejectedBeforeReview() {
+        val repository = repository()
+        val malformed = byteArrayOf(0xc3.toByte(), 0x28)
+        assertThrows(Exception::class.java) {
+            prepare(repository, VaultRepository.AutomaticWriteMode.CREATE, malformed, Any())
+        }
+        assertArrayEquals(byteArrayOf(0, 0), malformed)
+        val password = "valid".toByteArray()
+        assertThrows(IllegalArgumentException::class.java) {
+            repository.prepareAutomaticWrite("browser", "operation", "https://example.com", "a\u202eb",
+                VaultRepository.AutomaticWriteMode.CREATE, password, repository.currentGeneration(), Any(), ::unwrap)
+        }
+        assertArrayEquals(ByteArray(password.size), password)
+    }
 }
