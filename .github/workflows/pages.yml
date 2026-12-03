@@ -14,10 +14,16 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - name: Copy project artwork
+        run: |
+          mkdir -p site/assets
+          cp docs/design/localpass-launcher-icon.png site/assets/icon.png
+          cp docs/design/localpass-monochrome.png site/assets/mark.png
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
   deploy:
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:
