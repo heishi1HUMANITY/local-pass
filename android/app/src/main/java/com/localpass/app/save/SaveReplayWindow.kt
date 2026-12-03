@@ -20,6 +20,4 @@ internal class SaveReplayWindow(private val monotonicNow: () -> Long, private va
         return true
     }
 
-    @Synchronized fun revoke(owner: String) { entries.removeAll { it.owner == owner } }
-    @Synchronized fun clear() = entries.clear()
 }
