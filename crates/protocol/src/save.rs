@@ -122,8 +122,6 @@ impl SaveCommand {
                 || invalid_account
                 || new_password.is_empty()
                 || new_password.len() > MAX_SAVE_PASSWORD_BYTES
-                || origin.len() > 2048
-                || top_level_origin.len() > 2048
             {
                 return Err(ProtocolError::CborDecode("invalid save candidate".into()));
             }
@@ -151,7 +149,11 @@ pub enum SaveReply {
         status: QuoteStatus,
         #[serde(default, skip_serializing_if = "Option::is_none", with = "optional_id")]
         operation_id: Option<[u8; 16]>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "non_null_ttl"
+        )]
         ttl_ms: Option<u32>,
     },
     #[serde(rename = "save_res")]
@@ -199,6 +201,10 @@ mod optional_id {
         Wrapped::deserialize(d).map(|w| Some(w.0))
     }
 }
+fn non_null_ttl<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(d).map(Some)
+}
+
 impl SaveReply {
     fn validate(&self) -> Result<(), ProtocolError> {
         if let Self::Quote {
@@ -270,6 +276,18 @@ mod tests {
             ttl_ms: Some(0),
         };
         assert!(invalid.to_cbor().is_err());
+        let malformed = ciborium::value::Value::Map(vec![
+            ("type".into(), "save_quote_res".into()),
+            (
+                "request_id".into(),
+                ciborium::value::Value::Bytes(vec![1; 16]),
+            ),
+            ("status".into(), "NOT_SAVED".into()),
+            ("ttl_ms".into(), ciborium::value::Value::Null),
+        ]);
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&malformed, &mut encoded).unwrap();
+        assert!(SaveReply::from_cbor(&encoded).is_err());
     }
     #[test]
     fn candidate_bounds_and_bidi_are_rejected() {

@@ -366,6 +366,21 @@ mod tests {
     }
 
     #[test]
+    fn save_and_fill_prologues_are_separate() {
+        let pc = StaticKeypair::generate().unwrap();
+        let phone = StaticKeypair::generate().unwrap();
+        let mut save = NoiseHandshake::new_save_initiator(&pc, phone.public_bytes()).unwrap();
+        let first = save.write_message(b"").unwrap();
+        let mut fill = NoiseHandshake::new_session_responder(&phone, pc.public_bytes()).unwrap();
+        assert!(fill.read_message(&first).is_err());
+        let mut responder = NoiseHandshake::new_save_responder(&phone, pc.public_bytes()).unwrap();
+        responder.read_message(&first).unwrap();
+        let second = responder.write_message(b"").unwrap();
+        save.read_message(&second).unwrap();
+        assert!(save.is_handshake_finished());
+    }
+
+    #[test]
     fn noise_kk_session_roundtrip() {
         let pc_kp = StaticKeypair::generate().unwrap();
         let phone_kp = StaticKeypair::generate().unwrap();
