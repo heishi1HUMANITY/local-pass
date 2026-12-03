@@ -2,7 +2,7 @@
 
 ![LocalPass のタイポグラフィ](docs/design/localpass-readme-banner.png)
 
-[English](README.md) | 日本語
+[English](README.md) | 日本語 | [プロジェクトサイト](https://heishi1humanity.github.io/local-pass/)
 
 LocalPass は、スマートフォンを保管庫とするクラウド不要の認証情報管理・自動入力システムです。Android の暗号化された保管庫から、リクエストごとの承認を経て必要な認証情報をブラウザーに渡します。PC のヘルパーと拡張機能はパスワードや保管庫データを永続保存しません。開発時はデスクトップの `localpass-phone-sim` でも動作を確認できます。
 
@@ -219,3 +219,4 @@ npm.cmd test
 ## ライセンス
 
 LocalPass は [MIT License](LICENSE) の下で提供されます。サードパーティのコンポーネントにはそれぞれのライセンスが適用されます。特に [Public Suffix List](spec/public_suffix_list.dat) は同ファイルに記載の Mozilla Public License 2.0 の対象です。
+
