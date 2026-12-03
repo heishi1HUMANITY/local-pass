@@ -2,7 +2,7 @@
 
 ![LocalPass typography banner](docs/design/localpass-readme-banner.png)
 
-English | [日本語](README.ja.md)
+English | [日本語](README.ja.md) | [Project website](https://heishi1humanity.github.io/local-pass/)
 
 LocalPass is a **zero-cloud, phone-backed credential vault and browser autofill system**. All long-term secrets remain encrypted inside your phone's hardware-backed vault (`Android Keystore` StrongBox/TEE on Android, or `localpass-phone-sim` on desktop for local testing). Your PC never persists passwords or vault keys: it holds only an ephemeral-session X25519 identity protected by Windows DPAPI and requests a single credential over an authenticated Noise channel only after explicit per-request approval.
 
@@ -277,3 +277,4 @@ Only unambiguous native sign-in forms are supported. Web pages, WebViews, regist
 ## License
 
 LocalPass is licensed under the [MIT License](LICENSE). Third-party components retain their own licenses. In particular, the [Public Suffix List](spec/public_suffix_list.dat) is licensed under the Mozilla Public License 2.0, as stated in that file.
+
