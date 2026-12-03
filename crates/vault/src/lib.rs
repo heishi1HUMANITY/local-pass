@@ -18,4 +18,4 @@ pub use crypto::{
 };
 pub use error::VaultError;
 pub use totp::generate_totp_code;
-pub use vault::{NewVaultEntry, Vault, VaultEntry, VaultSnapshot};
+pub use vault::{BackupVaultEntry, NewVaultEntry, Vault, VaultEntry, VaultSnapshot};

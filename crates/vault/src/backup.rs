@@ -402,7 +402,7 @@ fn derive_backup_kek(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::VaultEntry;
+    use crate::vault::BackupVaultEntry;
 
     #[test]
     fn recovery_key_encoding_and_checksum_validation() {
@@ -433,7 +433,7 @@ mod tests {
         let snapshot = VaultSnapshot {
             v: 1,
             created_at: 1_700_000_000,
-            entries: vec![VaultEntry {
+            entries: vec![BackupVaultEntry {
                 entry_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
                 origin: "https://example.com".to_string(),
                 allow_subdomains: false,

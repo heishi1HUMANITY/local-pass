@@ -7,7 +7,7 @@ use localpass_protocol::{
 };
 use localpass_vault::{
     decrypt_entry_payload, derive_entry_key, encrypt_entry_payload, entry_aad, generate_totp_code,
-    OfflineBackup, RecoveryKey, VaultEntry, VaultSnapshot,
+    BackupVaultEntry, OfflineBackup, RecoveryKey, VaultSnapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,7 +267,7 @@ fn build_vectors() -> TestVectors {
     let snapshot = VaultSnapshot {
         v: 1,
         created_at: 1_796_194_800,
-        entries: vec![VaultEntry {
+        entries: vec![BackupVaultEntry {
             entry_id: entry_id.to_string(),
             origin: canonical_origin.to_string(),
             allow_subdomains: false,
