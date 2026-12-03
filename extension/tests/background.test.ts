@@ -88,9 +88,15 @@ test("manifest.json permissions are strictly nativeMessaging, activeTab, tabs", 
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
     manifest_version: number;
     permissions: string[];
+    optional_permissions?: string[];
+    host_permissions?: string[];
+    optional_host_permissions?: string[];
   };
   assert.equal(manifest.manifest_version, 3);
   assert.deepEqual(manifest.permissions, ["nativeMessaging", "activeTab", "tabs"]);
+  assert.deepEqual(manifest.optional_permissions, ["webNavigation"]);
+  assert.equal(manifest.host_permissions, undefined);
+  assert.equal(manifest.optional_host_permissions, undefined);
 });
 
 test("extension source code never references navigator.clipboard or chrome.storage", () => {
