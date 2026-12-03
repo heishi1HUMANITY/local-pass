@@ -264,3 +264,7 @@ npm.cmd test
 On Android 10 or newer, unlock the vault, choose **Choose Android app** on a saved login, and select an installed launcher app by name and package. In connection settings, use **Set up Android autofill** to select LocalPass as the system autofill service. Selecting the LocalPass suggestion requires a fresh strong biometric check, followed by a choice of login. The association is local to this device and is excluded from backups; changes to an app's signing certificate require rebinding.
 
 Only unambiguous native sign-in forms are supported. Web pages, WebViews, registration, password changes, one-time codes, saving credentials, and passkeys are not supported. Android 10 and 11 may reuse a credential already delivered within the same system autofill session; each new release from the vault requires biometric authentication.
+
+## License
+
+LocalPass is licensed under the [MIT License](LICENSE). Third-party components retain their own licenses. In particular, the [Public Suffix List](spec/public_suffix_list.dat) is licensed under the Mozilla Public License 2.0, as stated in that file.
