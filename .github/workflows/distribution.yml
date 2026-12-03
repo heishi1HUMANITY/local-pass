@@ -1,0 +1,107 @@
+name: Distribution
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --release -p localpass-pc-helper
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item target/release/localpass-pc-helper.exe, scripts/install-native-host.ps1, scripts/uninstall-native-host.ps1, LICENSE, docs/DISTRIBUTION.md package/
+          Copy-Item spec/public_suffix_list.dat package/
+          Compress-Archive -Path package/* -DestinationPath localpass-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localpass-windows-x64
+          path: localpass-windows-x64.zip
+          if-no-files-found: error
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: extension
+      - run: |
+          cp LICENSE docs/DISTRIBUTION.md spec/public_suffix_list.dat extension/dist/
+          cd extension/dist
+          zip -qr ../../localpass-chromium-unpacked.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localpass-chromium-unpacked
+          path: localpass-chromium-unpacked.zip
+          if-no-files-found: error
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle -p android assembleDebug --no-daemon
+      - run: |
+          mkdir package
+          cp android/app/build/outputs/apk/debug/app-debug.apk package/localpass-android-debug.apk
+          cp LICENSE docs/DISTRIBUTION.md spec/public_suffix_list.dat package/
+          cd package && zip -q ../localpass-android-preview.zip *
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localpass-android-preview
+          path: localpass-android-preview.zip
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push'
+    needs: [windows, extension, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      checks: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate tag and required checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "$SHA" origin/main
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" --jq '.check_runs[] | select(.status == "completed" and .conclusion == "success") | .name' > successful-checks.txt
+          for name in 'Layer 2 Guardrails (Arch / Security / Anti-Slop)' 'Rust QA (ubuntu-latest)' 'Rust QA (windows-latest)' 'MV3 Extension QA (Strict TS / Build / Tests)' 'Android Kotlin Unit Tests & Test Vector Alignment' 'TLA+ Formal Protocol Verification (TLC)'; do
+            grep -Fx -- "$name" successful-checks.txt
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish preview release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum *.zip > SHA256SUMS.txt
+          gh release create "$TAG" *.zip SHA256SUMS.txt --title "$TAG preview" --notes 'Preview builds for testing. The Android APK is debug-signed and is not a production release.' --prerelease
