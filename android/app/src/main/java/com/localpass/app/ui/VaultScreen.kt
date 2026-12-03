@@ -2,31 +2,37 @@ package com.localpass.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Fingerprint
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,8 +42,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.localpass.app.vault.VaultEntryMetadata
@@ -63,169 +69,132 @@ fun VaultScreen(
     onDeleteEntry: (entryId: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var showAddDialog by remember { mutableStateOf(false) }
+    var showAddDialog by remember(isUnlocked) { mutableStateOf(false) }
+    var settingsExpanded by remember(isUnlocked) { mutableStateOf(!isUnlocked) }
+    val hardwareLabel = if (isStrongBoxBacked) "StrongBox Keystore" else "TEE Keystore"
 
-    Scaffold(
+    LazyColumn(
         modifier = modifier.fillMaxSize(),
-        floatingActionButton = {
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
             if (isUnlocked) {
-                FloatingActionButton(onClick = { showAddDialog = true }) {
-                    Icon(Icons.Default.Add, contentDescription = "Add Credential")
-                }
-            }
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "LocalPass Vault",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = if (isStrongBoxBacked) "Hardware: StrongBox Keystore" else "Hardware: TEE Keystore",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (isUnlocked) {
-                    OutlinedButton(onClick = onLockVault) {
-                        Icon(Icons.Default.Lock, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Lock")
-                    }
-                }
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = backgroundListening, onCheckedChange = onSetBackgroundListening)
-                Text("Listen in background")
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = experimentalBle, onCheckedChange = onSetExperimentalBle)
-                Text("Enable experimental BLE")
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = allowDevLocalhost, onCheckedChange = onSetDevLocalhost)
-                Text("Allow HTTP localhost and 127.0.0.1 for this session")
-            }
-            if (allowDevLocalhost) {
-                Text("Development mode is active.", color = MaterialTheme.colorScheme.error)
-            }
-
-            if (statusMessage != null) {
-                Text(
-                    text = statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-
-            if (!isUnlocked) {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                Panel {
+                    Text("Your vault", style = MaterialTheme.typography.headlineMedium)
+                    Text(hardwareLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    LocalPassButton(
+                        onClick = { showAddDialog = true },
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = if (isInitialized) {
-                                "Vault is encrypted and locked. No origins, usernames, or passwords are readable until biometric unlock."
-                            } else {
-                                "Create your hardware-backed LocalPass Vault using Biometric authentication."
-                            },
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        Button(onClick = onUnlockVault, enabled = !vaultOperationInProgress) {
-                            Icon(Icons.Default.Fingerprint, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(if (isInitialized) "Unlock with Biometric" else "Initialize Vault")
-                        }
-                        if (onRecoverVault != null) {
-                            OutlinedButton(onClick = onRecoverVault, enabled = !vaultOperationInProgress) {
-                                Text("Recover from backup")
-                            }
-                        }
+                        Icon(Icons.Outlined.Add, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Add login")
                     }
-                }
-            } else if (entries.isEmpty()) {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(20.dp)) {
-                        Text(
-                            text = "No credentials stored yet. Tap + to add a login.",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
+                    OutlinedButton(
+                        shape = MaterialTheme.shapes.extraSmall,
+                        onClick = onLockVault,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.Lock, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Lock vault")
                     }
                 }
             } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxSize()
+                FeaturePanel(
+                    title = if (isInitialized) "Vault locked" else "Set up your vault",
+                    description = if (isInitialized) {
+                        "Unlock with biometrics to access the logins stored on this phone."
+                    } else {
+                        "Use biometrics to create an encrypted vault on this phone."
+                    },
+                    artwork = { FeatureMark(Modifier.requiredSize(107.dp)) },
+                    status = hardwareLabel.takeIf { isInitialized }
                 ) {
-                    items(entries, key = { it.entryId }) { entry ->
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Text(
-                                        text = entry.canonicalOrigin,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                    Text(
-                                        text = entry.username,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    val tags = buildList {
-                                        if (entry.allowSubdomains) add("Subdomains")
-                                        if (entry.hasTotp) add("TOTP")
-                                    }
-                                    if (tags.isNotEmpty()) {
-                                        Text(
-                                            text = tags.joinToString(" • "),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                }
-                                IconButton(onClick = { onDeleteEntry(entry.entryId) }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = "Delete Entry"
-                                    )
-                                }
-                            }
+                    LocalPassButton(
+                        onClick = onUnlockVault,
+                        enabled = !vaultOperationInProgress,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.Fingerprint, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (isInitialized) "Unlock with biometrics" else "Create vault")
+                    }
+                    if (onRecoverVault != null) {
+                        OutlinedButton(
+                            shape = MaterialTheme.shapes.extraSmall,
+                            onClick = onRecoverVault,
+                            enabled = !vaultOperationInProgress,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Recover from backup")
                         }
                     }
                 }
             }
         }
+
+        if (statusMessage != null) item { StatusNote(statusMessage) }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (isUnlocked) {
+                    OutlinedButton(
+                        shape = MaterialTheme.shapes.extraSmall,
+                        onClick = { settingsExpanded = !settingsExpanded },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Connection settings", modifier = Modifier.weight(1f))
+                        Icon(
+                            if (settingsExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (settingsExpanded) "Collapse" else "Expand"
+                        )
+                    }
+                } else {
+                    Text("Connection settings", style = MaterialTheme.typography.titleLarge)
+                }
+                if (settingsExpanded) Panel {
+                    SettingSwitch("Background listening", "Receive autofill requests in the background.", backgroundListening, onSetBackgroundListening)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SettingSwitch("Experimental Bluetooth", "Allow PC connections over BLE.", experimentalBle, onSetExperimentalBle)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SettingSwitch("Localhost development", "Allow HTTP localhost and 127.0.0.1 for this session.", allowDevLocalhost, onSetDevLocalhost)
+                    if (allowDevLocalhost) {
+                        Text("Development mode is active.", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
+
+        if (isUnlocked) {
+            item { Text("Saved logins", style = MaterialTheme.typography.titleLarge) }
+            if (entries.isEmpty()) item {
+                Panel { Text("No logins saved yet.", style = MaterialTheme.typography.bodyMedium) }
+            }
+            items(entries, key = { it.entryId }) { entry ->
+                Panel {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(Icons.Outlined.Language)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(entry.canonicalOrigin, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                            Text(entry.username, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            val tags = buildList {
+                                if (entry.allowSubdomains) add("Subdomains")
+                                if (entry.hasTotp) add("TOTP")
+                            }
+                            if (tags.isNotEmpty()) {
+                                Text(tags.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        IconButton(onClick = { onDeleteEntry(entry.entryId) }) {
+                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete login")
+                        }
+                    }
+                }
+            }
+        }
+
     }
 
     if (showAddDialog) {
@@ -236,6 +205,28 @@ fun VaultScreen(
                 showAddDialog = false
             }
         )
+    }
+}
+
+@Composable
+private fun SettingSwitch(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -254,7 +245,7 @@ private fun AddCredentialDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add Credential") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = origin,
                     onValueChange = { origin = it },
@@ -295,7 +286,7 @@ private fun AddCredentialDialog(
             }
         },
         confirmButton = {
-            Button(
+            LocalPassButton(
                 onClick = {
                     onSave(
                         origin.trim(),
