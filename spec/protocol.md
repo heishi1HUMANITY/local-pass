@@ -187,6 +187,8 @@ Uses standard Chrome/Edge Native Messaging framing on `stdin` / `stdout`:
 - `{"cmd":"remove_device","phone_id":string}`
 - `{"cmd":"fill","origin":string,"top_level_origin":string,"action":"login"|"totp","phone_id"?:string}`
 
+The dedicated save port uses `save_quote`, `save_password`, `save_status`, and `save_cancel`. The quote and candidate share an authenticated LAN save session; status and cancel may use a new save session authenticated as the same paired key. The helper keeps the quote session open only until its deadline or one candidate handoff, exits on native stdin EOF, cancellation, or idle/deadline expiry, and zeroizes owned candidate buffers. A lost receipt is queried using the previously obtained operation ID; a candidate is never resent. This save port is separate from one-shot fill messaging.
+
 ### Responses
 Always:
 ```json
