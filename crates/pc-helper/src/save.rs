@@ -78,21 +78,26 @@ impl SaveSession {
     /// Consumes the only candidate handoff even if the transport or acknowledgement fails.
     pub async fn send_candidate(
         &mut self,
-        command: SaveCommand,
+        mut command: SaveCommand,
         original_deadline: Instant,
     ) -> Result<SaveStatus> {
         if self.claimed {
             return Err(anyhow!("candidate already handed off"));
         }
         self.claimed = true;
-        let request_id = match &command {
+        let request_id = random_id();
+        match &mut command {
             SaveCommand::Password {
-                request_id,
+                request_id: id,
+                timestamp_ms,
                 operation_id,
                 ..
-            } if *operation_id == self.operation_id => *request_id,
+            } if *operation_id == self.operation_id => {
+                *id = request_id;
+                *timestamp_ms = ReplayGuard::now_ms();
+            }
             _ => return Err(anyhow!("candidate does not match quote")),
-        };
+        }
         self.healthy = false;
         let deadline = self
             .expires
