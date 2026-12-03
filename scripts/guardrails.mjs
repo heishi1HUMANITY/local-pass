@@ -117,9 +117,35 @@ function checkExtensionGuardrails() {
         );
       }
     }
+    for (const perm of manifest.optional_permissions ?? []) {
+      if (perm !== "webNavigation") {
+        addViolation(
+          "LP-SEC-001",
+          manifestPath,
+          1,
+          `Forbidden optional extension permission '${perm}' requested in manifest.json.`,
+          "Restrict optional_permissions to webNavigation for the opt-in password save flow."
+        );
+      }
+    }
+    for (const key of ["host_permissions", "optional_host_permissions"]) {
+      if (Object.hasOwn(manifest, key)) {
+        addViolation(
+          "LP-SEC-001",
+          manifestPath,
+          1,
+          `Forbidden host permission declaration '${key}' in manifest.json.`,
+          `Remove ${key}; keep URL access scoped to the existing content script matches.`
+        );
+      }
+    }
   }
 
   const extFiles = walkFiles(path.join(ROOT, "extension", "src"), [".ts"]);
+  const nativeMessagingPattern = {
+    regex: /\b(?:sendNativeMessage|connectNative)\b/,
+    message: "Only the extension background worker may communicate with the native host.",
+  };
   const secPatterns = [
     { regex: /\bnavigator\.clipboard\b/, message: "Clipboard access is prohibited; inject credentials directly into DOM inputs." },
     { regex: /\bexecCommand\b/, message: "document.execCommand is prohibited; use native HTMLInputElement value setter." },
@@ -151,7 +177,7 @@ function checkExtensionGuardrails() {
         text,
         [
           { regex: /from\s+["'][^"']*(background|popup)/, message: "Content scripts must not import background or popup modules." },
-          { regex: /\bsendNativeMessage\b/, message: "Content scripts must never call chrome.runtime.sendNativeMessage directly." },
+          nativeMessagingPattern,
           { regex: /\bchrome\.tabs\b/, message: "Content scripts must not access chrome.tabs; derive tab origin in background." },
         ],
         "LP-ARCH-002",
@@ -179,7 +205,7 @@ function checkExtensionGuardrails() {
         text,
         [
           { regex: /from\s+["'][^"']*content/, message: "Popup scripts must not import content script modules." },
-          { regex: /\bsendNativeMessage\b/, message: "Popup must communicate with native host via background.ts, not directly." },
+          nativeMessagingPattern,
         ],
         "LP-ARCH-002",
         "Send structured BackgroundRequest messages to background.ts."
