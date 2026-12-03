@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
@@ -236,51 +237,60 @@ private fun QrCameraPreview(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context) }
-    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
+    val latestOnCodeDetected by rememberUpdatedState(onCodeDetected)
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, previewView) {
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        val analyzerExecutor = Executors.newSingleThreadExecutor()
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         val reader = MultiFormatReader()
+        val preview = Preview.Builder().build().also {
+            it.surfaceProvider = previewView.surfaceProvider
+        }
+        @Suppress("DEPRECATION")
+        val analysis = ImageAnalysis.Builder()
+            .setTargetResolution(Size(1280, 720))
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+
+        var provider: ProcessCameraProvider? = null
+        var disposed = false
         var dispatched = false
 
-        cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
-            val preview = Preview.Builder().build().also {
-                it.surfaceProvider = previewView.surfaceProvider
-            }
-
-            @Suppress("DEPRECATION")
-            val analysis = ImageAnalysis.Builder()
-                .setTargetResolution(Size(1280, 720))
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-                .also { imageAnalysis ->
-                    imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
-                        if (!dispatched) {
-                            decodeQrFromImageProxy(reader, imageProxy)?.let { qr ->
-                                dispatched = true
-                                ContextCompat.getMainExecutor(context).execute {
-                                    onCodeDetected(qr)
-                                }
-                            }
+        analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
+            try {
+                if (!dispatched) {
+                    decodeQrFromImageProxy(reader, imageProxy)?.let { qr ->
+                        dispatched = true
+                        mainExecutor.execute {
+                            if (!disposed) latestOnCodeDetected(qr)
                         }
-                        imageProxy.close()
                     }
                 }
-
-            runCatching {
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(
-                    lifecycleOwner,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    preview,
-                    analysis
-                )
+            } finally {
+                imageProxy.close()
             }
-        }, ContextCompat.getMainExecutor(context))
+        }
+
+        cameraProviderFuture.addListener({
+            if (!disposed) {
+                runCatching {
+                    val cameraProvider = cameraProviderFuture.get()
+                    provider = cameraProvider
+                    cameraProvider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        analysis
+                    )
+                }
+            }
+        }, mainExecutor)
 
         onDispose {
-            runCatching { cameraProviderFuture.get().unbindAll() }
+            disposed = true
+            analysis.clearAnalyzer()
+            runCatching { provider?.unbind(preview, analysis) }
             analyzerExecutor.shutdown()
         }
     }
