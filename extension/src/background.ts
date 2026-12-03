@@ -1,3 +1,5 @@
+import { SaveBroker } from "./background-save.js";
+import type { SaveMessage } from "./shared/save-protocol.js";
 import { BackgroundController } from "./background-core.js";
 import type {
   BackgroundRequest,
@@ -53,11 +55,64 @@ const controller = new BackgroundController({
     }),
 });
 
+const saveBroker = new SaveBroker();
+let beforeNavigation: typeof chrome.webNavigation.onBeforeNavigate | null = null;
+let committedNavigation: typeof chrome.webNavigation.onCommitted | null = null;
+let historyNavigation: typeof chrome.webNavigation.onHistoryStateUpdated | null = null;
+let fragmentNavigation: typeof chrome.webNavigation.onReferenceFragmentUpdated | null = null;
+const onBeforeNavigate = ({ tabId, frameId, url }: chrome.webNavigation.WebNavigationFramedCallbackDetails) => {
+  if (frameId === 0) saveBroker.beforeNavigate(tabId, url);
+};
+const onCommitted = ({ tabId, frameId, documentId, url }: chrome.webNavigation.WebNavigationTransitionCallbackDetails) => {
+  if (frameId === 0) saveBroker.committed(tabId, documentId, url);
+};
+const onSameDocumentNavigation = ({ tabId, frameId }: chrome.webNavigation.WebNavigationTransitionCallbackDetails) => {
+  if (frameId === 0) saveBroker.sameDocumentNavigation(tabId);
+};
+function installNavigationListener(): void {
+  if (beforeNavigation || !chrome.webNavigation?.onBeforeNavigate) return;
+  beforeNavigation = chrome.webNavigation.onBeforeNavigate;
+  committedNavigation = chrome.webNavigation.onCommitted;
+  historyNavigation = chrome.webNavigation.onHistoryStateUpdated;
+  fragmentNavigation = chrome.webNavigation.onReferenceFragmentUpdated;
+  beforeNavigation.addListener(onBeforeNavigate);
+  committedNavigation.addListener(onCommitted);
+  historyNavigation.addListener(onSameDocumentNavigation);
+  fragmentNavigation.addListener(onSameDocumentNavigation);
+}
+function removeNavigationListener(): void {
+  beforeNavigation?.removeListener(onBeforeNavigate);
+  committedNavigation?.removeListener(onCommitted);
+  historyNavigation?.removeListener(onSameDocumentNavigation);
+  fragmentNavigation?.removeListener(onSameDocumentNavigation);
+  beforeNavigation = null;
+  committedNavigation = null;
+  historyNavigation = null;
+  fragmentNavigation = null;
+}
+chrome.permissions.onRemoved.addListener((permissions) => {
+  if (permissions.permissions?.includes("webNavigation")) { saveBroker.invalidate(true); removeNavigationListener(); }
+});
+chrome.tabs.onRemoved.addListener((tabId) => saveBroker.invalidateTab(tabId));
+chrome.tabs.onActivated.addListener(({ tabId }) => saveBroker.activateTab(tabId));
+chrome.windows.onFocusChanged.addListener((windowId) => saveBroker.focusWindow(windowId));
+chrome.permissions.onAdded.addListener((permissions) => {
+  if (permissions.permissions?.includes("webNavigation")) installNavigationListener();
+});
+installNavigationListener();
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object" || typeof (message as { type?: unknown }).type !== "string") {
     return false;
   }
 
+  const type = (message as { type: string }).type;
+  if (type === "LOCALPASS_SAVE_PREPARE" || type === "LOCALPASS_SAVE_CANDIDATE" ||
+      type === "LOCALPASS_SAVE_CANCEL" || type === "LOCALPASS_SAVE_STATUS" || type === "LOCALPASS_SAVE_DISMISS" ||
+      type === "LOCALPASS_SAVE_VIEW" || type === "LOCALPASS_SAVE_ABORT") {
+    void saveBroker.handle(message as SaveMessage, sender).then(sendResponse)
+      .catch(() => sendResponse({ ok: false, error: "Save unavailable." }));
+    return true;
+  }
   const req = message as BackgroundRequest;
   if (!req.type.startsWith("LOCALPASS_")) {
     return false;

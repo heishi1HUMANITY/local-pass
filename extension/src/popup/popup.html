@@ -40,6 +40,21 @@
       <p id="fill-status" class="feedback hidden" role="status"></p>
     </section>
 
+    <section class="card">
+      <h2>Save a password</h2>
+      <p class="sub">Preparing permits sending the next eligible password to the selected phone. Check the result at the service, then approve on your phone.</p>
+      <div class="actions-row"><button id="save-enable" class="btn" type="button">Enable save</button>
+        <button id="save-disable" class="btn" type="button">Disable save</button></div>
+      <label>Phone <select id="save-phone-id"></select></label>
+      <label>Operation <select id="save-mode"><option value="create">Create login</option><option value="replace">Replace password</option></select></label>
+      <label id="save-account-label" class="hidden">Exact account <input id="save-account" type="text" autocomplete="off" /></label>
+      <div class="actions-row"><button id="save-prepare" class="btn btn-primary" type="button">Prepare next submission</button>
+        <button id="save-cancel" class="btn" type="button">Cancel</button></div>
+      <div class="actions-row"><button id="save-status-btn" class="btn" type="button">Check status</button>
+        <button id="save-dismiss" class="btn" type="button">Dismiss result</button></div>
+      <p id="save-feedback" class="feedback" role="status"></p>
+    </section>
+
     <section class="card toggle-card">
       <label class="toggle-row" for="dev-localhost-toggle">
         <span>

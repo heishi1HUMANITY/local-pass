@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { permitsSaveSubmission, type SubmissionAttributes } from "../src/content-save-policy.js";
+import { permitsGesture, permitsSaveSubmission, type SubmissionAttributes } from "../src/content-save-policy.js";
 
 const safe: SubmissionAttributes = {
   documentUrl: "https://example.com/signup", baseUrl: "https://example.com/base/",
@@ -27,4 +27,15 @@ test("rejects get, dialog and inherited or overridden non-self targets", () => {
   assert.equal(permitsSaveSubmission({ ...safe, formTarget: " _self " }), false);
   assert.equal(permitsSaveSubmission({ ...safe, baseTarget: "_blank" }), false);
   assert.equal(permitsSaveSubmission({ ...safe, formTarget: "_self", submitterTarget: "named" }), false);
+});
+
+test("trusted submit needs a matching recent trusted user gesture", () => {
+  const proof = { trustedSubmit: true, active: true, sameForm: true, matchingSubmitter: true, gestureAt: 100, now: 500 };
+  assert.equal(permitsGesture(proof), true);
+  assert.equal(permitsGesture({ ...proof, trustedSubmit: false }), false);
+  assert.equal(permitsGesture({ ...proof, active: false }), false);
+  assert.equal(permitsGesture({ ...proof, sameForm: false }), false);
+  assert.equal(permitsGesture({ ...proof, matchingSubmitter: false }), false);
+  assert.equal(permitsGesture({ ...proof, now: 2000 }), false);
+  assert.equal(permitsGesture({ ...proof, now: 0 }), false);
 });
