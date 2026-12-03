@@ -1,24 +1,22 @@
 # LocalPass
 
-![LocalPass のタイポグラフィ](docs/design/localpass-readme-banner.png)
+![LocalPass typography banner](docs/design/localpass-readme-banner.png)
 
-LocalPass は、スマートフォンを保管庫とするクラウド不要の認証情報管理・自動入力システムです。Android の暗号化された保管庫から、リクエストごとの承認を経て必要な認証情報をブラウザーに渡します。PC のヘルパーと拡張機能はパスワードや保管庫データを永続保存しません。開発時はデスクトップの `localpass-phone-sim` でも動作を確認できます。
+English | [日本語](README.ja.md)
 
-PC とスマートフォンの接続には TCP と mDNS を使用します。BLE GATT は実験的な機能で、既定では無効です。Android の保管庫設定から有効にできます。
+LocalPass is a **zero-cloud, phone-backed credential vault and browser autofill system**. All long-term secrets remain encrypted inside your phone's hardware-backed vault (`Android Keystore` StrongBox/TEE on Android, or `localpass-phone-sim` on desktop for local testing). Your PC never persists passwords or vault keys: it holds only an ephemeral-session X25519 identity protected by Windows DPAPI and requests a single credential over an authenticated Noise channel only after explicit per-request approval.
 
-## 入手とインストール
+---
 
-[配布・インストール手順](docs/DISTRIBUTION.md)では、[GitHub Actions](https://github.com/heishi1HUMANITY/local-pass/actions) のプレビュー成果物や [Releases](https://github.com/heishi1HUMANITY/local-pass/releases) の配布方法を説明しています。Android のプレビュー APK はデバッグ用であり、実運用の保管庫には使用しないでください。ソースから試す場合は以下のクイックスタートを参照してください。
+TCP with mDNS is the supported PC-to-phone transport. BLE GATT is experimental, disabled by default, and currently implements the Android peripheral. Enable it from the Vault settings on Android.
 
-## 主な機能
+## Distribution and installation
 
-- QR コードと 6 桁の SAS による PC とスマートフォンのペアリング。
-- 承認と生体認証を伴うブラウザーへの自動入力。1 回の応答で渡す認証情報は最大 1 件、有効期間は最大 5 秒です。
-- Android 10 以降の対応するネイティブアプリへの自動入力。アプリとの関連付けは端末内に保存され、バックアップには含まれません。曖昧でないログインフォームに対応し、WebView、登録・パスワード変更、ワンタイムコード、パスキーなどには対応しません。Android 10・11 では同一のシステム自動入力セッション内で一度渡した認証情報が再利用されることがあります。
-- 対応するブラウザーからのパスワード保存・更新。スマートフォン側の設定、PC ごとの許可、確認が必要で、PC からの保存は LAN TCP を使用します。詳細は[仕様](spec/protocol.md)と[機能マップ](docs/FEATURE_MAP.md)を参照してください。
-- 暗号化されたオフラインバックアップ `LPBK` とリカバリーキー。
+See the [distribution guide](docs/DISTRIBUTION.md) for preview artifacts from [GitHub Actions](https://github.com/heishi1HUMANITY/local-pass/actions) and the [Releases](https://github.com/heishi1HUMANITY/local-pass/releases) process. The Android preview APK is a debug build for testing, not a production password vault.
 
-## 構成
+Password save and update are supported with phone-side settings, per-PC authorization, and review; remote saves use LAN TCP. See the [feature map](docs/FEATURE_MAP.md) and [protocol specification](spec/protocol.md) for details.
+
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -32,7 +30,7 @@ flowchart LR
     Phone -->|Offline Export / Restore| Backup["LPBK Encrypted Backup + 256-bit Recovery Key"]
 ```
 
-### ペアリングと自動入力の流れ
+### Pairing & Autofill Flow
 
 ```mermaid
 sequenceDiagram
@@ -57,31 +55,76 @@ sequenceDiagram
     Ext->>Ext: Re-verify active tab URL & inject directly into DOM inputs
 ```
 
-## セキュリティと前提
+---
 
-- **PC での秘密情報の永続保存なし**: パスワードや TOTP シードを PC に保存しません。PC の静的 X25519 鍵とペアリング済み端末の公開メタデータは Windows DPAPI で保護されます。
-- **相互認証**: ペアリングは QR の公開鍵とトークン、6 桁の SAS を使う `Noise_IK`、自動入力は既知の静的公開鍵を使う `Noise_KK` を使用します。
-- **保管庫**: インデックスと各秘密情報は HKDF-SHA256 で導出した鍵と AES-256-GCM で暗号化されます。Android では StrongBox 優先、TEE フォールバックの Keystore 鍵で DEK を保護し、認証情報の提供には `BiometricPrompt.CryptoObject` による強い生体認証を要求します。シミュレーターはソフトウェア鍵を使用します。
-- **フィッシングとリプレイへの対策**: 原則 HTTPS を要求し、異なるオリジンの iframe を拒否します。IDN の Punycode を承認画面で警告し、時刻差とリクエスト ID を検証します。開発用 localhost の HTTP は明示的に有効化した場合のみ許可します。
-- **バックアップ**: `LPBK` はリカバリーキーと任意のパスフレーズから鍵を導出し、AES-256-GCM で暗号化・認証します。リカバリーキーは安全な場所に保管してください。
+## Security Guarantees & Threat Model
 
-通信の盗聴や改ざん、ロックされた保管庫のオフライン解析などを想定しています。一方、侵害された PC の OS や悪意あるブラウザー拡張は、自動入力時のページ上の値を読み取れる可能性があります。正確な境界と暗号仕様は[プロトコル仕様](spec/protocol.md)を参照してください。
+### Core Guarantees
 
-## クイックスタート（Windows、シミュレーター）
+- **Zero-Cloud & Zero-PC Secret Persistence**: Passwords and TOTP seeds never touch cloud servers and are never written to disk by `localpass-pc-helper` or the browser extension. The PC stores only its static X25519 identity and paired phone public metadata wrapped with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
+- **Mutual Cryptographic Authentication**:
+  - **Pairing (`0x01`)**: `Noise_IK_25519_ChaChaPoly_BLAKE2s` (prologue `localpass-v1-pair`) authenticated out-of-band by QR `pc_pub`, 128-bit pairing token, and 6-digit BLAKE2s Short Authentication String (`SAS`).
+  - **Autofill (`0x02`)**: `Noise_KK_25519_ChaChaPoly_BLAKE2s` (prologue `localpass-v1-sess`); unpaired peers fail handshake authentication immediately.
+- **Zero-Knowledge Locked Vault**: On disk, the entire serialized vault index (`origin`, `username`, metadata) is encrypted under `HKDF-SHA256(DEK, "localpass-vault-v1", "__index__")` with `AES-256-GCM` (`AAD = "localpass-vault-index-v1"`), and each secret payload is encrypted under `HKDF-SHA256(DEK, "localpass-vault-v1", entry_id)` with `AAD = "{entry_id}|{canonical_origin}|v1"`. While locked, zero plaintext origins, domains, usernames, or passwords appear on disk.
+- **Hardware-Backed Biometric Approval (Android)**: The 256-bit DEK is wrapped by an Android Keystore AES-256-GCM Device KEK (StrongBox preferred, TEE fallback) configured with `setUserAuthenticationRequired(true)` and `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)`, requiring `BiometricPrompt.CryptoObject` authentication for every credential release.
+- **Single-Credential Ephemeral Release**: Each approved `FillResponse` releases at most one credential with `max_use_ttl_ms <= 5000`. The extension enforces `max_use_ttl_ms <= 5000`, re-checks the active tab URL before injection, uses the native `HTMLInputElement.prototype.value` setter, and never touches `navigator.clipboard` or `chrome.storage` (`manifest.json` requests only `nativeMessaging`, `activeTab`, `tabs`).
+- **Anti-Phishing & Replay Protection**:
+  - Canonical origin parsing requires `https://` (unless explicit dev-localhost mode permits `http://localhost` / `http://127.0.0.1` only).
+  - Cross-origin iframes (`origin != top_level_origin`) are rejected with `ORIGIN_MISMATCH`.
+  - Punycode/IDN hosts (`xn--`) trigger an explicit `idn_warning` banner displaying the raw ASCII Punycode host in the approval UI.
+  - Subdomain matching (`allow_subdomains`) refuses bare public suffixes (e.g., `co.uk`).
+  - `ReplayGuard` enforces `±30,000 ms` clock skew and deduplicates 16-byte `request_id` values for `>= 60,000 ms`.
+- **Tamper-Evident Offline Backups (`LPBK`)**: Encrypted with `AES-256-GCM` using `HKDF-SHA256(recovery_key || argon2id(passphrase), salt, "localpass-backup-v1")` and authenticated `AAD = magic || header_len || header_cbor`. Recovery Keys are 256-bit secrets formatted as 56 Base32 characters (`XXXX-XXXX-...`) including a 20-bit BLAKE2s typo-detection checksum.
 
-Rust、Node.js 20 以降、Chrome または Edge が必要です。デモページの配信には Python 3 を使用します。PowerShell で Cargo の PATH を設定し、実行ポリシーの問題を避けるため `npm.cmd` を使用します。
+### Threat Model Boundaries
+
+- **Protected against**: Passive/active LAN sniffing or MITM (`Noise_KK` + SAS), offline extraction of a locked phone vault or backup file, rogue cross-origin iframes, lookalike HTTP or typo-domain phishing, replay attacks, and PC-disk forensic recovery of user passwords.
+- **Out of scope / residual risk**: A compromised host OS kernel or malicious browser extension running in the same user session as the active browser tab can inspect DOM inputs at the instant credentials are injected.
+
+---
+
+## Directory Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| [spec/protocol.md](spec/protocol.md) | Canonical wire protocol, Noise parameters, CBOR keys, origin rules, vault crypto, and `LPBK` spec |
+| [spec/test-vectors.json](spec/test-vectors.json) | Deterministic cross-language test vectors shared by Rust and Android |
+| [crates/protocol/](crates/protocol) | `localpass-protocol`: Noise IK/KK, SAS, TCP framing, BLE chunking, mDNS, CBOR messages, `OriginValidator`, `ReplayGuard` |
+| [crates/vault/](crates/vault) | `localpass-vault`: zero-knowledge vault storage, HKDF/AES-GCM, `DeviceKeyWrapper`, `LPBK` offline backup & Recovery Key |
+| [crates/pc-helper/](crates/pc-helper) | `localpass-pc-helper`: Chrome/Edge Native Messaging host, Windows DPAPI keystore, pairing server, `Noise_KK` fill client |
+| [crates/phone-sim/](crates/phone-sim) | `localpass-phone-sim`: CLI & local Approval Gate HTTP UI mirroring Android vault, pairing, fill, and backup workflows |
+| [crates/e2e-tests/](crates/e2e-tests) | `localpass-e2e-tests`: workspace E2E, negative security, `LPBK` tamper, and Native Messaging binary tests |
+| [extension/](extension) | Manifest V3 TypeScript browser extension (`esbuild` bundle into `extension/dist/`) + unit tests |
+| [demo/login-test.html](demo/login-test.html) | Local HTML harness for standard forms, React-style controlled inputs, and sandboxed cross-origin iframes |
+| [scripts/](scripts) | Windows PowerShell scripts for Native Messaging registration and E2E verification |
+| [android/](android) | Kotlin + Jetpack Compose Android app (`minSdk = 29`, `targetSdk = 35`) + JUnit test suite |
+
+---
+
+## Quickstart (Windows)
+
+### Prerequisites
+
+- **Rust toolchain** (`cargo` in `%USERPROFILE%\.cargo\bin`)
+- **Node.js 20+** (`npm.cmd`)
+- **Google Chrome or Microsoft Edge** (for the MV3 extension)
+- **Python 3** (optional, to serve `demo/` over `http://localhost:8080`)
+
+In Windows PowerShell, ensure Cargo is on `PATH` and use `npm.cmd` (avoiding `npm.ps1` execution policy blocks):
 
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 ```
 
-### 1. ビルドと拡張機能の読み込み
+### 1. Build the Rust Binaries
 
 ```powershell
 cargo build --workspace
 ```
 
-`target\debug\localpass-pc-helper.exe` と `localpass-phone-sim.exe` が生成されます。
+This builds `target\debug\localpass-pc-helper.exe` and `target\debug\localpass-phone-sim.exe`.
+
+### 2. Build & Load the Browser Extension
 
 ```powershell
 Set-Location extension
@@ -89,23 +132,27 @@ npm.cmd install
 npm.cmd run build
 ```
 
-Chrome の `chrome://extensions` または Edge の `edge://extensions` で開発者モードを有効にし、「パッケージ化されていない拡張機能を読み込む」から `extension\dist\` を選択します。表示された 32 文字の拡張機能 ID を控えてください。以降のコマンドはリポジトリのルートで実行します。
+1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
+2. Click **Load unpacked** and select `extension\dist\`.
+3. Copy the 32-character **Extension ID** shown on the card.
 
-### 2. Native Messaging ホストの登録
+### 3. Install the Native Messaging Host
+
+Register `com.localpass.helper` in `HKCU` for Chrome and Edge:
 
 ```powershell
 .\scripts\install-native-host.ps1 -ExtensionId "<YOUR_32_CHAR_EXTENSION_ID>"
 ```
 
-登録の解除:
+To remove the host registration later:
 
 ```powershell
 .\scripts\uninstall-native-host.ps1
 ```
 
-### 3. シミュレーターとデモ
+### 4. Run Phone Simulator + Extension Demo (`demo/login-test.html`)
 
-シミュレーターを初期化し、デモ用の認証情報を追加します。
+**Terminal 1 — Initialize `phone-sim`, add a demo credential, and pair:**
 
 ```powershell
 # Initialize phone-sim identity and zero-knowledge vault
@@ -118,13 +165,18 @@ cargo run -p localpass-phone-sim -- vault add `
   --secret "DemoPass!2026"
 ```
 
-拡張機能のポップアップで **Pair New Phone** を選び、QR JSON をコピーして次のコマンドに渡します。CLI テストでは `localpass-pc-helper.exe --pair-test` も使用できます。
+**Browser — Start pairing from the extension popup:**
+
+1. Click the **LocalPass** extension icon in the toolbar and click **Pair New Phone**.
+2. Copy the QR JSON or use `localpass-pc-helper.exe --pair-test` for CLI testing, then pair `phone-sim`:
 
 ```powershell
 cargo run -p localpass-phone-sim -- pair '<PASTE_QR_JSON_HERE>'
 ```
 
-シミュレーターとポップアップに表示される 6 桁の SAS が一致することを確認します。次に承認 UI を起動します。
+Verify the 6-digit SAS printed by `phone-sim` matches the SAS displayed in the extension popup.
+
+**Terminal 1 — Start the `phone-sim` server with the Approval Gate UI:**
 
 ```powershell
 cargo run -p localpass-phone-sim -- serve `
@@ -133,19 +185,21 @@ cargo run -p localpass-phone-sim -- serve `
   --allow-dev-localhost
 ```
 
-別のターミナルでデモを配信します。
+**Terminal 2 — Serve `demo/login-test.html`:**
 
 ```powershell
 Set-Location demo
 python -m http.server 8080
 ```
 
-1. `http://localhost:8080/login-test.html` を開きます。
-2. 拡張機能のポップアップで **Dev Localhost Mode** を有効にし、**Fill Active Tab** またはパスワード欄の LocalPass ボタンを選びます。この設定はメモリー上のみです。
-3. `http://127.0.0.1:8765/` の承認 UI で PC 名と対象オリジンを確認し、**Approve** を選びます。
-4. 通常フォームと JS 制御フォームへの入力と `input` / `change` イベント、およびクロスオリジン iframe の拒否を確認します。
+**Test Autofill in Browser:**
 
-### 4. オフラインバックアップと復元
+1. Open `http://localhost:8080/login-test.html`.
+2. Open the LocalPass popup, enable **Dev Localhost Mode** (in-memory only), and click **Fill Active Tab** (or click the inline LocalPass button inside a password field).
+3. Open `http://127.0.0.1:8765/` to inspect the **Approval Gate UI** (showing PC name, target origin, and any Punycode `xn--` warning) and click **Approve**.
+4. Confirm the standard and JS-controlled forms fill and dispatch `input`/`change` events, while the sandboxed cross-origin `<iframe>` is rejected.
+
+### 5. Offline Backup & Restore (`LPBK`)
 
 ```powershell
 # Export encrypted LPBK backup (prints 56-char Recovery Key with BLAKE2s checksum)
@@ -158,50 +212,50 @@ cargo run -p localpass-phone-sim -- --data-dir .\restored-phone backup restore `
   --passphrase "optional-passphrase"
 ```
 
-## Android のビルド
+---
 
-[android/](android/) は Kotlin と Jetpack Compose を使用し、Android 10（API 29）以降に対応します。Android Studio でディレクトリを開いて Gradle を同期するか、Android SDK と JDK 17 を設定してください。
+## Android Studio Build & Test Guide
 
-JVM テスト:
+The Android companion app lives in [android/](android) (`minSdk = 29`, `targetSdk = 35`, Java 17, Jetpack Compose).
+
+1. Open the `android/` directory in **Android Studio** (or configure the Android SDK + JDK 17 on a build host).
+2. Sync Gradle (`settings.gradle.kts` / `app/build.gradle.kts`).
+3. Run the JVM unit test suite (including `TestVectorsTest`, which validates `spec/test-vectors.json` compatibility for Noise SAS, HKDF, AES-GCM, CBOR, `LPBK`, Recovery Key checksum, and `OriginMatcher`):
 
 ```bash
 cd android
 ./gradlew testDebugUnitTest
 ```
 
-デバッグビルド:
+4. Build and install on a physical Android 10+ (API 29+) device with enrolled Strong Biometrics (recommended for StrongBox/TEE `BiometricPrompt.CryptoObject` verification):
 
 ```bash
 ./gradlew assembleDebug
 ```
 
-強い生体認証を登録した実機で Keystore と認証を確認してください。Android の自動入力は、保管庫のログインに対象アプリを関連付け、接続設定から LocalPass をシステムの自動入力サービスに選択して使用します。
+---
 
-## リポジトリ
+## Development Flow & Quality Assurance
 
-| パス | 内容 |
-| :--- | :--- |
-| [spec/protocol.md](spec/protocol.md) / [test-vectors.json](spec/test-vectors.json) | 通信・暗号仕様と共通テストベクトル |
-| [crates/protocol/](crates/protocol/) | 通信、Noise、オリジン検証、リプレイ防止 |
-| [crates/vault/](crates/vault/) | 保管庫の暗号化とバックアップ |
-| [crates/pc-helper/](crates/pc-helper/) | Windows Native Messaging ホスト |
-| [crates/phone-sim/](crates/phone-sim/) | 開発用シミュレーターと承認 UI |
-| [crates/e2e-tests/](crates/e2e-tests/) | E2E・セキュリティテスト |
-| [extension/](extension/) | Manifest V3 ブラウザー拡張 |
-| [android/](android/) | Android アプリ |
-| [demo/](demo/) / [scripts/](scripts/) | デモと Windows 用スクリプト |
+LocalPass uses an **Inverted Pyramid** quality architecture prioritizing deterministic constraints, automated guardrails, property-based testing, and formal state-machine verification:
 
-## 開発と検証
+- **Agent & Developer Contract**: [AGENTS.md](AGENTS.md) and [docs/DEVELOPMENT_FLOW.md](docs/DEVELOPMENT_FLOW.md)
+- **Feature Map**: [docs/FEATURE_MAP.md](docs/FEATURE_MAP.md) (`FEAT-01` .. `FEAT-08`)
+- **Custom Guardrails**: [scripts/guardrails.mjs](scripts/guardrails.mjs) (`LP-ARCH-001/002`, `LP-SEC-001/002`, `LP-SLOP-001`, `LP-SPEC-001`)
+- **Formal & Model Verification**: [formal/LocalPassProtocol.tla](formal/LocalPassProtocol.tla), [crates/e2e-tests/tests/state_machine_model.rs](crates/e2e-tests/tests/state_machine_model.rs), and [docs/verification/state-chart.md](docs/verification/state-chart.md)
+- **Latest Verification Report**: [docs/verification/latest-report.md](docs/verification/latest-report.md)
 
-[開発フロー](docs/DEVELOPMENT_FLOW.md)は型と決定的な制約、ガードレール、プロパティテスト、形式検証を優先する Inverted Pyramid を採用しています。[機能マップ](docs/FEATURE_MAP.md)、[ガードレール](scripts/guardrails.mjs)、[形式モデル](formal/LocalPassProtocol.tla)、[状態図](docs/verification/state-chart.md)と[最新の検証レポート](docs/verification/latest-report.md)も参照してください。
+---
 
-Windows で全検証を実行します。
+## Verification & Test Commands
+
+Run the full Inverted-Pyramid quality gate (guardrails + `cargo fmt` + `cargo clippy -D warnings` + all Rust unit/property/state-machine/E2E tests + extension typecheck/build/tests + QA report generation):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1
+.\scripts\verify-all.ps1
 ```
 
-個別の Rust と拡張機能のテスト:
+Or run the E2E test suite alone (`.\scripts\verify-e2e.ps1`) or each suite individually:
 
 ```powershell
 # All Rust unit, integration, test-vector, and E2E security tests
@@ -215,6 +269,12 @@ npm.cmd run build
 npm.cmd test
 ```
 
-## ライセンス
+### Android app autofill
 
-LocalPass は [MIT License](LICENSE) の下で提供されます。サードパーティのコンポーネントにはそれぞれのライセンスが適用されます。特に [Public Suffix List](spec/public_suffix_list.dat) は同ファイルに記載の Mozilla Public License 2.0 の対象です。
+On Android 10 or newer, unlock the vault, choose **Choose Android app** on a saved login, and select an installed launcher app by name and package. In connection settings, use **Set up Android autofill** to select LocalPass as the system autofill service. Selecting the LocalPass suggestion requires a fresh strong biometric check, followed by a choice of login. The association is local to this device and is excluded from backups; changes to an app's signing certificate require rebinding.
+
+Only unambiguous native sign-in forms are supported. Web pages, WebViews, registration, password changes, one-time codes, saving credentials, and passkeys are not supported. Android 10 and 11 may reuse a credential already delivered within the same system autofill session; each new release from the vault requires biometric authentication.
+
+## License
+
+LocalPass is licensed under the [MIT License](LICENSE). Third-party components retain their own licenses. In particular, the [Public Suffix List](spec/public_suffix_list.dat) is licensed under the Mozilla Public License 2.0, as stated in that file.
