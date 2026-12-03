@@ -25,6 +25,8 @@ Immediately after opening a transport stream, the TCP/transport connector MUST s
   - Role: **PC = Initiator**, **Phone = Responder**
   - Both static public keys (`pc_pub`, `phone_pub`) are known from prior pairing. Unrecognized static keys MUST abort the handshake immediately.
 
+- `0x03`: **Authenticated Password Save Session**, LAN TCP only, using `Noise_KK_25519_ChaChaPoly_BLAKE2s` with prologue `b"localpass-v1-save"` and PC as initiator. BLE rejects this demux before handshake. The phone checks its device switch and authenticated PC grant before reading a save frame.
+
 ### 1.3 Noise Handshake & Transport Messages
 - Each Noise handshake message (`-> e, es, s, ss`, `<- e, ee, se`, etc.) is sent as a single framed payload (`[u32 BE len][handshake_msg]`).
 - Once `is_handshake_finished()` is true, each application payload is a CBOR-encoded message encrypted via Noise `write_message` (ChaCha20-Poly1305 AEAD, 16-byte tag) and sent as a single frame (`[u32 BE len][ciphertext_with_tag]`).
@@ -132,6 +134,39 @@ The PC commits the phone key only after explicit approval by both sides. The pho
 ```
 
 For a TOTP request, the approved credential contains only a six-digit RFC 6238 code (HMAC-SHA1, 30-second step) as its secret and an empty username. The Base32 seed stays on the phone.
+
+---
+
+### 3.5 Password Save Messages
+
+All keys are text. A phone-generated random 16-byte `operation_id` is a single-use quote capability. Each command has an independent random request ID and UTC timestamp; replies echo the command ID.
+
+```cddl
+id = bytes .size 16
+request-fields = (request_id: id, timestamp_ms: uint)
+save-quote = {type: "save_quote_req", request-fields}
+save-quote-reply = save-quote-ready / {
+  type: "save_quote_res", request_id: id, status: "NOT_SAVED"
+}
+save-quote-ready = {
+  type: "save_quote_res", request_id: id, status: "READY",
+  operation_id: id, ttl_ms: 1..120000
+}
+save-password = {
+  type: "save_req", request-fields, operation_id: id,
+  origin: tstr, top_level_origin: tstr,
+  mode: "create" / "replace", username: tstr, new_password: tstr
+}
+save-status = {type: "save_status_req", request-fields, operation_id: id}
+save-cancel = {type: "save_cancel_req", request-fields, operation_id: id}
+save-receipt = {
+  type: "save_res" / "save_status_res" / "save_cancel_res",
+  request_id: id, operation_id: id,
+  status: "PENDING" / "DONE" / "NOT_SAVED" / "UNKNOWN"
+}
+```
+
+Username is 1–512 UTF-8 bytes without C0/C1 or Unicode Bidi_Control characters. Password is 1–1024 UTF-8 bytes. Both origins must be the same exact canonical HTTPS origin. Quotes expire on the phone monotonic clock within 120 seconds; candidates expire by the quote deadline and within 60 seconds of intake. A duplicate save request must not mutate an existing candidate or receipt. DONE requires an approved resolution; missing, expired or foreign receipts yield UNKNOWN. Status and cancellation require the authenticated owner. After an acknowledgement loss, query the operation ID; never resend the password.
 
 ---
 
