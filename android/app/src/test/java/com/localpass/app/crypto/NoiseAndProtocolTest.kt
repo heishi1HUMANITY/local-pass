@@ -18,6 +18,24 @@ import org.junit.Test
 class NoiseAndProtocolTest {
 
     @Test
+    fun saveHandshakeUsesSeparatePrologue() {
+        val pc = NoiseCrypto.generateX25519KeyPair()
+        val phone = NoiseCrypto.generateX25519KeyPair()
+        val initiator = NoiseSession.createSaveSession(NoiseRole.INITIATOR, pc, phone.publicKey)
+        val saveResponder = NoiseSession.createSaveSession(NoiseRole.RESPONDER, phone, pc.publicKey)
+        val fillResponder = NoiseSession.createAuthenticatedSession(NoiseRole.RESPONDER, phone, pc.publicKey)
+        val first = initiator.writeMessage()
+        assertTrue(runCatching { fillResponder.readMessage(first) }.isFailure)
+        saveResponder.readMessage(first)
+        initiator.readMessage(saveResponder.writeMessage())
+        val sent = initiator.intoTransport()
+        val received = saveResponder.intoTransport()
+        assertArrayEquals(byteArrayOf(1, 2), received.decrypt(sent.encrypt(byteArrayOf(1, 2))))
+        sent.zeroize()
+        received.zeroize()
+    }
+
+    @Test
     fun noiseIkPairingHandshakeAndSasMatch() {
         val phoneStatic = NoiseCrypto.generateX25519KeyPair()
         val pcStatic = NoiseCrypto.generateX25519KeyPair()
