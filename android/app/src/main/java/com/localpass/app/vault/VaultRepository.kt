@@ -28,6 +28,13 @@ import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+data class NativeAppBinding(val packageName: String, val signerSha256: Set<String>) {
+    init {
+        require(packageName.isNotBlank())
+        require(signerSha256.isNotEmpty() && signerSha256.all { it.matches(Regex("[0-9a-f]{64}")) })
+    }
+}
+
 data class VaultEntryMetadata(
     val entryId: String,
     val canonicalOrigin: String,
@@ -35,8 +42,11 @@ data class VaultEntryMetadata(
     val username: String,
     val hasTotp: Boolean,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val nativeAppBinding: NativeAppBinding? = null
 )
+
+data class NativeFillCredential(val username: String, val password: String)
 
 data class VaultEntrySecret(
     val username: String,
@@ -125,7 +135,8 @@ class VaultRepository(private val vaultDir: File) {
         val existing = unlockedEntries.firstOrNull { it.metadata.entryId == entryId }
         val metadata = VaultEntryMetadata(
             entryId, canonical, allowSubdomains, username, totpSecret != null,
-            existing?.metadata?.createdAt ?: nowEpochSec, nowEpochSec
+            existing?.metadata?.createdAt ?: nowEpochSec, nowEpochSec,
+            existing?.metadata?.nativeAppBinding?.takeIf { existing.metadata.canonicalOrigin == canonical }
         )
         val entry = encryptEntry(dek, metadata, VaultEntrySecret(username, secret, totpSecret))
         val updated = if (existing == null) unlockedEntries + entry else
@@ -133,6 +144,24 @@ class VaultRepository(private val vaultDir: File) {
         persistEntries(dek, updated)
         return metadata
     }
+
+    @Synchronized
+    fun setNativeAppBinding(entryId: String, binding: NativeAppBinding?) {
+        val dek = unlockedDek ?: error("Vault is locked")
+        require(unlockedEntries.any { it.metadata.entryId == entryId }) { "Unknown vault entry" }
+        persistEntries(dek, unlockedEntries.map {
+            if (it.metadata.entryId == entryId) it.copy(metadata = it.metadata.copy(nativeAppBinding = binding)) else it
+        })
+    }
+
+    @Synchronized
+    fun findNativeAppEntries(dek: ByteArray, binding: NativeAppBinding): List<VaultEntryMetadata> =
+        loadEntriesForNativeFill(dek).filter { it.metadata.nativeAppBinding == binding }.map(StoredEntry::metadata)
+
+    @Synchronized
+    fun releaseNativeAppCredential(dek: ByteArray, binding: NativeAppBinding, entryId: String): NativeFillCredential? =
+        loadEntriesForNativeFill(dek).firstOrNull { it.metadata.entryId == entryId && it.metadata.nativeAppBinding == binding }
+            ?.let { decryptEntry(dek, it) }?.let { NativeFillCredential(it.username, it.secret) }
 
     @Synchronized
     fun deleteEntry(entryId: String): Boolean {
@@ -280,6 +309,12 @@ class VaultRepository(private val vaultDir: File) {
             is OriginValidationResult.Rejected -> throw IllegalArgumentException(result.reason)
         }
 
+    private fun loadEntriesForNativeFill(dek: ByteArray): List<StoredEntry> = when {
+        vaultFile.exists() -> decryptIndex(dek, readEncryptedIndex(), legacy = false)
+        legacyIndex.exists() -> decryptIndex(dek, legacyIndex.readBytes(), legacy = true)
+        else -> emptyList()
+    }
+
     private fun loadEntries(dek: ByteArray): List<StoredEntry> {
         if (vaultFile.exists()) {
             val entries = decryptIndex(dek, readEncryptedIndex(), legacy = false)
@@ -384,6 +419,12 @@ class VaultRepository(private val vaultDir: File) {
                 )
                 put(UnicodeString("created_at"), UnsignedInteger(m.createdAt))
                 put(UnicodeString("updated_at"), UnsignedInteger(m.updatedAt))
+                m.nativeAppBinding?.let { binding ->
+                    put(UnicodeString("native_package"), UnicodeString(binding.packageName))
+                    val signers = CborArray()
+                    binding.signerSha256.sorted().forEach { signers.add(UnicodeString(it)) }
+                    put(UnicodeString("native_signers"), signers)
+                }
                 put(UnicodeString("encrypted_secret"), ByteString(entry.ciphertext))
             }
             arr.add(map)
@@ -408,7 +449,11 @@ class VaultRepository(private val vaultDir: File) {
                 hasTotp = (m.get(UnicodeString("has_totp")) as? SimpleValue)
                     ?.simpleValueType == SimpleValueType.TRUE,
                 createdAt = (m.get(UnicodeString("created_at")) as UnsignedInteger).value.toLong(),
-                updatedAt = (m.get(UnicodeString("updated_at")) as UnsignedInteger).value.toLong()
+                updatedAt = (m.get(UnicodeString("updated_at")) as UnsignedInteger).value.toLong(),
+                nativeAppBinding = (m.get(UnicodeString("native_package")) as? UnicodeString)?.let { pkg ->
+                    val signers = m.get(UnicodeString("native_signers")) as CborArray
+                    NativeAppBinding(pkg.string, signers.dataItems.map { (it as UnicodeString).string }.toSet())
+                }
             )
             validateEntryId(metadata.entryId)
             val ciphertext = if (dekForLegacyMigration != null) {

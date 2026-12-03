@@ -69,6 +69,8 @@ fun VaultScreen(
     onLockVault: () -> Unit,
     onAddEntry: (origin: String, username: String, password: String, totpSecret: String?, allowSubdomains: Boolean) -> Unit,
     onDeleteEntry: (entryId: String) -> Unit,
+    onBindEntry: (entryId: String) -> Unit,
+    onEnableAutofill: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAddDialog by remember(isUnlocked) { mutableStateOf(false) }
@@ -151,6 +153,7 @@ fun VaultScreen(
                         Text("Connection settings", style = MaterialTheme.typography.titleLarge)
                     }
                     if (settingsExpanded) Panel {
+                        OutlinedButton(onClick = onEnableAutofill, modifier = Modifier.fillMaxWidth()) { Text("Set up Android autofill") }
                         SettingSwitch("Background listening", "Receive autofill requests in the background.", backgroundListening, onSetBackgroundListening)
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         SettingSwitch("Experimental Bluetooth", "Allow PC connections over BLE.", experimentalBle, onSetExperimentalBle)
@@ -175,6 +178,8 @@ fun VaultScreen(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(entry.canonicalOrigin, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
                                 Text(entry.username, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                entry.nativeAppBinding?.let { Text("App: ${it.packageName}", style = MaterialTheme.typography.bodySmall) }
+                                TextButton(onClick = { onBindEntry(entry.entryId) }) { Text("Choose Android app") }
                                 val tags = buildList {
                                     if (entry.allowSubdomains) add("Subdomains")
                                     if (entry.hasTotp) add("TOTP")

@@ -191,6 +191,8 @@ class MainActivity : FragmentActivity() {
                                 onSetBackgroundListening = ::setBackgroundListening,
                                 onSetExperimentalBle = ::setExperimentalBle,
                                 onSetDevLocalhost = runtime::setDevLocalhost,
+                                onEnableAutofill = ::enableNativeAutofill,
+                                onBindEntry = ::chooseNativeApp,
                                 onDeleteEntry = { entryId ->
                                     vaultRepository.deleteEntry(entryId)
                                     runtime.refreshVault()
@@ -538,6 +540,49 @@ class MainActivity : FragmentActivity() {
 
         prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
         return prompt
+    }
+
+    private fun enableNativeAutofill() {
+        val request = android.content.Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
+            android.net.Uri.parse("package:$packageName"))
+        runCatching { startActivity(request) }.onFailure {
+            runCatching { startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS)) }
+        }
+    }
+
+    private fun chooseNativeApp(entryId: String) {
+        val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        val apps = packageManager.queryIntentActivities(intent, 0).distinctBy { it.activityInfo.packageName }
+            .filter { it.activityInfo.packageName != packageName }.mapNotNull { app ->
+                val binding = com.localpass.app.autofill.installedAppBinding(packageManager, app.activityInfo.packageName)
+                    ?: return@mapNotNull null
+                val label = app.loadLabel(packageManager).toString().filter {
+                    !it.isISOControl() && Character.getType(it) != Character.FORMAT.toInt()
+                }
+                label to binding
+            }.sortedBy { it.first.lowercase() }
+        val labels = listOf("Remove association") + apps.map { "${it.first}\n${it.second.packageName}" }
+        val dialog = android.app.AlertDialog.Builder(this).setTitle("Choose an Android app")
+            .setItems(labels.toTypedArray()) { _, index ->
+                val binding = if (index == 0) null else apps[index - 1].second
+                if (binding != null && com.localpass.app.autofill.installedAppBinding(packageManager, binding.packageName) != binding) {
+                    statusMessage = "The app changed; choose it again."
+                } else {
+                    runCatching { vaultRepository.setNativeAppBinding(entryId, binding) }
+                        .onFailure { statusMessage = "Could not update app association." }
+                    runtime.refreshVault()
+                }
+            }.setNegativeButton("Cancel", null).create()
+        dialog.window?.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        if (android.os.Build.VERSION.SDK_INT >= 31) dialog.window?.setHideOverlayWindows(true)
+        dialog.setOnShowListener {
+            dialog.listView.setOnTouchListener { _, event ->
+                event.flags and (android.view.MotionEvent.FLAG_WINDOW_IS_OBSCURED or
+                    android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0
+            }
+        }
+        dialog.show()
     }
 
     private fun startQrPairing(qrJson: String) {
