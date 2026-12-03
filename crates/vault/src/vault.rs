@@ -136,7 +136,19 @@ pub struct BackupVaultEntry {
 
 impl std::fmt::Debug for BackupVaultEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        VaultEntry::from(self).fmt(f)
+        f.debug_struct("BackupVaultEntry")
+            .field("entry_id", &self.entry_id)
+            .field("origin", &self.origin)
+            .field("allow_subdomains", &self.allow_subdomains)
+            .field("username", &self.username)
+            .field("secret", &"[REDACTED]")
+            .field(
+                "totp_secret",
+                &self.totp_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
     }
 }
 
