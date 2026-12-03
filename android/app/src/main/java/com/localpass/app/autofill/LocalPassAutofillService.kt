@@ -31,7 +31,14 @@ internal object PendingNativeFills {
 
 class LocalPassAutofillService : AutofillService() {
     override fun onFillRequest(request: FillRequest, cancellationSignal: CancellationSignal, callback: FillCallback) {
-        val form = runCatching { NativeFormParser.parse(request.fillContexts.last().structure) }.getOrNull()
+        val structure = request.fillContexts.lastOrNull()?.structure
+        val browserResponse = structure?.let {
+            runCatching { BrowserAutofillSession.prepare(it, packageManager, BrowserAutofillSession.admission) }.getOrNull()
+        }
+        if (browserResponse != null && !cancellationSignal.isCanceled) {
+            callback.onSuccess(browserResponse); return
+        }
+        val form = structure?.let { runCatching { NativeFormParser.parse(it) }.getOrNull() }
         val binding = form?.let { installedAppBinding(packageManager, it.packageName) }
         if (form == null || form.packageName == packageName || binding == null || cancellationSignal.isCanceled) {
             callback.onSuccess(null); return
@@ -51,5 +58,11 @@ class LocalPassAutofillService : AutofillService() {
         }.build()
         callback.onSuccess(FillResponse.Builder().addDataset(dataset).build())
     }
-    override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) { callback.onFailure("Saving is not supported") }
+    override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
+        val structure = request.fillContexts.lastOrNull()?.structure
+        val review = structure?.let {
+            runCatching { BrowserAutofillSession.admit(it, request.clientState, packageManager, BrowserAutofillSession.admission) }.getOrNull()
+        }
+        if (review == null) callback.onFailure("Saving is not supported") else callback.onSuccess(review)
+    }
 }
