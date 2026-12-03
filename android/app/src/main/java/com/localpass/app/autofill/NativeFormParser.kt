@@ -17,10 +17,11 @@ internal object NativeFormParser {
         val usernames = mutableListOf<AutofillId>()
         val passwords = mutableListOf<AutofillId>()
         fun visit(node: AssistStructure.ViewNode, depth: Int) {
+            if (rejected) return
             if (++nodeCount > 2000 || depth > 100) { rejected = true; return }
             if (node.webDomain != null || node.htmlInfo != null || node.className == "android.webkit.WebView") rejected = true
             val hints = node.autofillHints?.map { it.lowercase() }.orEmpty()
-            if (hints.any { it.contains("newusername") || it.contains("newpassword") || it.contains("new_password") || it.contains("otp") || it.contains("onetime") }) rejected = true
+            if (hints.any { it.contains("newusername") || it.contains("newpassword") || it.contains("confirmpassword") || it.contains("confirm_password") || it.contains("new_password") || it.contains("otp") || it.contains("onetime") }) rejected = true
             val id = node.autofillId
             if (id != null && node.isFocused) { if (focused != null) rejected = true; focused = id }
             if (id != null && node.autofillType == android.view.View.AUTOFILL_TYPE_TEXT) {
