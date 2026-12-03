@@ -52,14 +52,20 @@ impl SaveSession {
                 status: QuoteStatus::Ready,
                 operation_id: Some(operation_id),
                 ttl_ms: Some(ttl_ms),
-            } if echoed == request_id => Ok(Self {
-                transport,
-                noise,
-                operation_id,
-                expires: quote_started + Duration::from_millis(u64::from(ttl_ms)),
-                claimed: false,
-                healthy: true,
-            }),
+            } if echoed == request_id => {
+                let expires = quote_started + Duration::from_millis(u64::from(ttl_ms));
+                if Instant::now() >= expires {
+                    return Err(anyhow!("save quote expired"));
+                }
+                Ok(Self {
+                    transport,
+                    noise,
+                    operation_id,
+                    expires,
+                    claimed: false,
+                    healthy: true,
+                })
+            }
             _ => Err(anyhow!("save quote was not granted")),
         }
     }
