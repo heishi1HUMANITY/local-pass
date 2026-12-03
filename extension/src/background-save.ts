@@ -91,8 +91,8 @@ export class SaveBroker {
       if (this.openingToken !== token || tab?.id === undefined || !origin) return { ok: false, error: "Save requires an HTTPS page." };
       this.openingTab = tab.id;
       this.openingWindow = tab.windowId;
-      const window = await chrome.windows.get(tab.windowId);
-      if (!window.focused || this.openingToken !== token) return { ok: false, error: "Page changed." };
+      const browserWindow = await chrome.windows.get(tab.windowId);
+      if (!browserWindow.focused || this.openingToken !== token) return { ok: false, error: "Page changed." };
       frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
       if (this.openingToken !== token || !frame?.documentId || httpsOrigin(frame.url) !== origin) return { ok: false, error: "Page changed." };
       ready = true;
