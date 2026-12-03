@@ -13,20 +13,10 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Backup
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,6 +42,8 @@ import com.localpass.app.protocol.FillResponse
 import com.localpass.app.protocol.FillStatus
 import com.localpass.app.ui.ApprovalGateScreen
 import com.localpass.app.ui.BackupRestoreScreen
+import com.localpass.app.ui.LocalPassScaffold
+import com.localpass.app.ui.LocalPassTheme
 import com.localpass.app.ui.QrPairingScreen
 import com.localpass.app.ui.VaultRecoveryDialog
 import com.localpass.app.ui.VaultScreen
@@ -126,7 +118,7 @@ class MainActivity : FragmentActivity() {
         pairedPcs = pairingStore.listPairedPcs()
 
         setContent {
-            MaterialTheme {
+            LocalPassTheme {
                 val approval by model.pendingApproval.collectAsStateWithLifecycle()
                 val vault by model.vault.collectAsStateWithLifecycle()
                 val settings by model.settings.collectAsStateWithLifecycle()
@@ -159,30 +151,7 @@ class MainActivity : FragmentActivity() {
                         )
                     }
                 } else {
-                    Scaffold(
-                        bottomBar = {
-                            NavigationBar {
-                                NavigationBarItem(
-                                    selected = activeTab == 0,
-                                    onClick = { activeTab = 0 },
-                                    icon = { Icon(Icons.Default.Lock, contentDescription = null) },
-                                    label = { Text("Vault") }
-                                )
-                                NavigationBarItem(
-                                    selected = activeTab == 1,
-                                    onClick = { activeTab = 1 },
-                                    icon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null) },
-                                    label = { Text("Pair PC") }
-                                )
-                                NavigationBarItem(
-                                    selected = activeTab == 2,
-                                    onClick = { activeTab = 2 },
-                                    icon = { Icon(Icons.Default.Backup, contentDescription = null) },
-                                    label = { Text("Backup") }
-                                )
-                            }
-                        }
-                    ) { innerPadding ->
+                    LocalPassScaffold(activeTab, onSelectTab = { activeTab = it }) {
                         when (activeTab) {
                             0 -> VaultScreen(
                                 isInitialized = vault.initialized,
@@ -225,8 +194,7 @@ class MainActivity : FragmentActivity() {
                                 onDeleteEntry = { entryId ->
                                     vaultRepository.deleteEntry(entryId)
                                     runtime.refreshVault()
-                                },
-                                modifier = Modifier.padding(innerPadding)
+                                }
                             )
 
                             1 -> QrPairingScreen(
@@ -239,8 +207,7 @@ class MainActivity : FragmentActivity() {
                                 onRemovePc = { pcId ->
                                     pairingStore.removePairedPc(pcId)
                                     pairedPcs = pairingStore.listPairedPcs()
-                                },
-                                modifier = Modifier.padding(innerPadding)
+                                }
                             )
 
                             2 -> BackupRestoreScreen(
@@ -260,8 +227,7 @@ class MainActivity : FragmentActivity() {
                                     runtime.refreshVault()
                                     count
                                 },
-                                onStatusMessage = { msg -> statusMessage = msg },
-                                modifier = Modifier.padding(innerPadding)
+                                onStatusMessage = { msg -> statusMessage = msg }
                             )
                         }
                     }
