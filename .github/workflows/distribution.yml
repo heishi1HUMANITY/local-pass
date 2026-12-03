@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --locked --release -p localpass-pc-helper
+      - run: cargo build --release -p localpass-pc-helper
       - shell: pwsh
         run: |
           New-Item -ItemType Directory package | Out-Null
@@ -89,7 +89,7 @@ jobs:
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git merge-base --is-ancestor "$SHA" origin/main
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" --jq '.check_runs[] | select(.status == "completed" and .conclusion == "success") | .name' > successful-checks.txt
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" --jq '.check_runs[] | select(.status == "completed" and .conclusion == "success" and .app.id == 15368) | .name' > successful-checks.txt
           for name in 'Layer 2 Guardrails (Arch / Security / Anti-Slop)' 'Rust QA (ubuntu-latest)' 'Rust QA (windows-latest)' 'MV3 Extension QA (Strict TS / Build / Tests)' 'Android Kotlin Unit Tests & Test Vector Alignment' 'TLA+ Formal Protocol Verification (TLC)'; do
             grep -Fx -- "$name" successful-checks.txt
           done
@@ -104,4 +104,4 @@ jobs:
         run: |
           cd artifacts
           sha256sum *.zip > SHA256SUMS.txt
-          gh release create "$TAG" *.zip SHA256SUMS.txt --title "$TAG preview" --notes 'Preview builds for testing. The Android APK is debug-signed and is not a production release.' --prerelease
+          gh release create "$TAG" --verify-tag *.zip SHA256SUMS.txt --title "$TAG preview" --notes 'Preview builds for testing. The Android APK is debug-signed and is not a production release.' --prerelease

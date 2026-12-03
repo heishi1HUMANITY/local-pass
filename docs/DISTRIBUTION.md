@@ -1,6 +1,6 @@
 # Distribution and installation
 
-Distribution workflow artifacts are preview builds. Download the three named ZIPs from a successful Actions run. Releases are prereleases created only for deliberately pushed `vMAJOR.MINOR.PATCH` tags whose commit is on main and has passed all six quality checks. ZIP hashes accompany a release. No release key or production signing process is configured.
+Distribution workflow artifacts are preview builds. Download the three named ZIPs from a successful Actions run. GitHub Actions may wrap each named ZIP in an additional artifact ZIP; extract that outer archive first. Releases are prereleases created only for deliberately pushed `vMAJOR.MINOR.PATCH` tags whose commit is on main and has passed all six quality checks. ZIP hashes accompany a release. No release key or production signing process is configured.
 
 ## Chromium extension and Windows helper
 
