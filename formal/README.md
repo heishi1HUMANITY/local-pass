@@ -11,7 +11,8 @@
 
 ## Running Locally with TLC
 ```bash
-curl -sSL -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+curl -sSL -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar && \
+printf '%s  %s\n' '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' tla2tools.jar | sha256sum --check && \
 java -cp tla2tools.jar tlc2.TLC -deadlock -config formal/LocalPassProtocol.cfg formal/LocalPassProtocol.tla
 ```
 

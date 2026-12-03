@@ -18,7 +18,6 @@ jobs:
         run: |
           mkdir -p site/assets
           cp docs/design/localpass-launcher-icon.png site/assets/icon.png
-          cp docs/design/localpass-monochrome.png site/assets/mark.png
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
