@@ -22,10 +22,12 @@ internal class RemoteSaveCoordinator(
     private val wall: () -> Long,
     private val onResolution: (Status) -> Unit,
     private val onReviewClosed: (String) -> Unit,
+    private val onPendingChanged: () -> Unit,
     private val random: SecureRandom = SecureRandom()
 ) : Closeable {
     internal enum class Status { PENDING, DONE, NOT_SAVED, UNKNOWN }
     internal data class QuoteReply(val operationId: ByteArray, val ttlMs: Long)
+    internal data class PendingSummary(val operationId: ByteArray, val peer: ByteArray, val source: String)
     private data class Quote(val owner: String, val session: Any, val generation: Long, val deadline: Long)
     private class Pending(val quote: Quote, val origin: String, val username: String,
                           val mode: VaultRepository.AutomaticWriteMode, var password: ByteArray?,
@@ -50,6 +52,10 @@ internal class RemoteSaveCoordinator(
         val policy = pairings.savePolicy()
         return policy.pcEnabled && owner(key) in policy.peerKeys
     }
+    fun isAuthorized(key: ByteArray): Boolean = vault.withWriterAuthority { authorized(key) }
+    fun endSession(session: Any) = vault.withWriterAuthority {
+        quotes.entries.removeAll { it.value.session === session }
+    }
     private fun plus(now: Long, duration: Long) = if (now > Long.MAX_VALUE - duration) Long.MAX_VALUE else now + duration
     private fun budget(table: MutableMap<String, MutableList<Long>>, owner: String, limit: Int): Boolean {
         val now = elapsed()
@@ -71,6 +77,7 @@ internal class RemoteSaveCoordinator(
             value.clear()
             receipts[operation] = Receipt(value.quote.owner, Status.NOT_SAVED, plus(now, 120_000))
         }
+        if (expired.isNotEmpty()) onPendingChanged()
         receipts.entries.removeAll { it.value.expires <= now }
     }
     private fun scheduleExpiry(deadline: Long) {
@@ -119,7 +126,18 @@ internal class RemoteSaveCoordinator(
         val mode = if (request.mode == "create") VaultRepository.AutomaticWriteMode.CREATE else VaultRepository.AutomaticWriteMode.REPLACE
         pending[operation] = Pending(quote, request.origin, request.username, mode, request.password.copyOf(), deadline)
         scheduleExpiry(deadline)
+        onPendingChanged()
         Status.PENDING
+    }
+
+    fun pendingSummaries(): List<PendingSummary> = vault.withWriterAuthority {
+        expire()
+        pending.mapNotNull { (operation, entry) ->
+            val peer = runCatching { Base64.getDecoder().decode(entry.quote.owner) }.getOrNull() ?: return@mapNotNull null
+            val pc = pairings.findByPublicKey(peer) ?: return@mapNotNull null
+            val id = ByteArray(16) { i -> operation.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            PendingSummary(id, peer, pc.pcName)
+        }
     }
 
     /** Returns the frozen review challenge without decrypting the vault index. */
@@ -141,6 +159,7 @@ internal class RemoteSaveCoordinator(
             pending.remove(operation)
             entry.clear()
             receipts[operation] = Receipt(entry.quote.owner, Status.NOT_SAVED, plus(elapsed(), 120_000))
+            onPendingChanged()
             null
         }
     }
@@ -164,8 +183,9 @@ internal class RemoteSaveCoordinator(
             VaultRepository.AutomaticWriteResult.UNKNOWN -> Status.UNKNOWN
         }
         if (status == Status.UNKNOWN) quotes.clear()
-        if (status == Status.DONE || status == Status.UNKNOWN) onResolution(status)
         receipts[operation] = Receipt(entry.quote.owner, status, plus(elapsed(), 120_000))
+        onPendingChanged()
+        if (status == Status.DONE || status == Status.UNKNOWN) onResolution(status)
         status
     }
 
@@ -191,11 +211,24 @@ internal class RemoteSaveCoordinator(
             if (entry.challenge != null) runCatching { onReviewClosed(operation) }
             entry.clear()
             receipts[operation] = Receipt(owner, Status.NOT_SAVED, plus(elapsed(), 120_000))
+            onPendingChanged()
             Status.NOT_SAVED
         } else {
             if (quotes[operation]?.owner == owner) quotes.remove(operation)
             receipts[operation]?.takeIf { it.owner == owner }?.status ?: Status.UNKNOWN
         }
+    }
+
+    fun cancelLocally(peer: ByteArray, operationId: ByteArray) = vault.withWriterAuthority {
+        expire()
+        val operation = id(operationId)
+        val entry = pending[operation] ?: return@withWriterAuthority
+        if (entry.quote.owner != owner(peer)) return@withWriterAuthority
+        pending.remove(operation)
+        if (entry.challenge != null) runCatching { onReviewClosed(operation) }
+        entry.clear()
+        receipts[operation] = Receipt(entry.quote.owner, Status.NOT_SAVED, plus(elapsed(), 120_000))
+        onPendingChanged()
     }
 
     /** Must run inside the same writer authority as policy revocation/unpair. */
@@ -209,6 +242,7 @@ internal class RemoteSaveCoordinator(
             } else false
         }
         receipts.entries.removeAll { it.value.owner == owner }
+        onPendingChanged()
     }
 
     override fun close() = vault.withWriterAuthority {
@@ -219,5 +253,6 @@ internal class RemoteSaveCoordinator(
             entry.clear()
         }
         pending.clear(); quotes.clear(); receipts.clear()
+        onPendingChanged()
     }
 }

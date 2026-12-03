@@ -1,6 +1,7 @@
 package com.localpass.app
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import com.localpass.app.crypto.KeystoreManager
 import com.localpass.app.crypto.NoiseRole
@@ -15,6 +16,9 @@ import com.localpass.app.protocol.OriginMatcher
 import com.localpass.app.protocol.OriginValidationResult
 import com.localpass.app.protocol.ReplayCheckResult
 import com.localpass.app.protocol.ReplayGuard
+import com.localpass.app.protocol.SaveCommand
+import com.localpass.app.protocol.SaveWire
+import com.localpass.app.save.RemoteSaveCoordinator
 import com.localpass.app.transport.BleGattTransport
 import com.localpass.app.transport.LanTcpServer
 import com.localpass.app.transport.NsdAdvertiser
@@ -40,6 +44,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.Base64
 
 class LocalPassApplication : Application() {
     internal val runtime by lazy { LocalPassRuntime(this) }
@@ -86,6 +91,13 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     val pairingStore = PairingStore(File(application.filesDir, "pairing"), keystore.pairingKeyWrapper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val replayGuard = ReplayGuard()
+    private val saveSessions = mutableMapOf<String, MutableSet<ReliableFrameTransport>>()
+    private val saveCoordinator = RemoteSaveCoordinator(
+        vaultRepository, pairingStore, SystemClock::elapsedRealtime, System::currentTimeMillis,
+        onResolution = { _vault.value = readVaultState() },
+        onReviewClosed = { },
+        onPendingChanged = { }
+    )
     private val approvalMutex = Mutex()
     private val _pendingApproval = MutableStateFlow<PendingApprovalSession?>(null)
     val pendingApproval = _pendingApproval.asStateFlow()
@@ -157,9 +169,13 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     }
 
     fun removePairedPc(pcId: String) {
+        val publicKey = pairingStore.findById(pcId)?.pcPub?.copyOf()
         pairingStore.removePairedPc(vaultRepository, pcId) { _, _ ->
-            lan?.close()
-            lan = null
+            if (publicKey != null) {
+                saveCoordinator.revoke(publicKey)
+                val key = Base64.getEncoder().encodeToString(publicKey)
+                saveSessions.remove(key)?.forEach { runCatching { it.close() } }
+            }
         }
         updateListeners()
     }
@@ -218,6 +234,10 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         transport: ReliableFrameTransport
     ) {
         try {
+            if (source == SessionTransport.LAN && demux == ProtocolFraming.DEMUX_SAVE && SAVE_RUNTIME_ENABLED) {
+                handleSaveSession(transport)
+                return
+            }
             if (source == SessionTransport.BLE && demux == ProtocolFraming.DEMUX_SAVE) {
                 transport.close()
                 return
@@ -288,6 +308,108 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         } finally {
             transport.close()
         }
+    }
+
+    /** LAN-only save protocol. It remains disabled until protected review integration is complete. */
+    private suspend fun handleSaveSession(transport: ReliableFrameTransport) {
+        val first = transport.readFrame()
+        var peer: PairedPcRecord? = null
+        var handshake: NoiseSession? = null
+        for (pc in pairingStore.listPairedPcs()) {
+            val candidate = NoiseSession.createSaveSession(NoiseRole.RESPONDER, pairingStore.getPhoneKeyPair(), pc.pcPub)
+            if (runCatching { candidate.readMessage(first) }.isSuccess) {
+                peer = pc
+                handshake = candidate
+                break
+            }
+        }
+        val matched = peer ?: return
+        val authenticated = handshake ?: return
+        transport.writeFrame(authenticated.writeMessage(ByteArray(0)))
+        val noise = authenticated.intoTransport()
+        val sessionIdentity = Any()
+        val owner = Base64.getEncoder().encodeToString(matched.pcPub)
+        var registered = false
+        try {
+            registered = vaultRepository.withWriterAuthority {
+                if (!saveCoordinator.isAuthorized(matched.pcPub)) false
+                else { saveSessions.getOrPut(owner) { mutableSetOf() }.add(transport); true }
+            }
+            if (!registered) return
+            val frame = transport.readFrame()
+            if (!saveCoordinator.isAuthorized(matched.pcPub)) return
+            val plain = noise.decrypt(frame)
+            val command = try { SaveWire.decode(plain) } finally { plain.zeroize() }
+            command.use {
+                when (command) {
+                    is SaveCommand.Quote -> {
+                        val started = SystemClock.elapsedRealtime()
+                        val quote = saveCoordinator.quote(matched.pcPub, sessionIdentity, command.requestId, command.timestampMs)
+                        val reply = SaveWire.encodeQuote(command.requestId, quote?.operationId, quote?.ttlMs)
+                        try { transport.writeFrame(noise.encrypt(reply)) } finally { reply.zeroize() }
+                        if (quote == null) return
+                        val deadline = started + quote.ttlMs
+                        val remaining = deadline - SystemClock.elapsedRealtime()
+                        if (remaining <= 0) return
+                        transport.setReadTimeoutMs(remaining.coerceAtMost(120_000).toInt())
+                        val expiry = scope.launch(Dispatchers.IO) {
+                            delay(remaining)
+                            transport.close()
+                        }
+                        try {
+                            val nextFrame = transport.readFrame()
+                            if (!saveCoordinator.isAuthorized(matched.pcPub)) return
+                            val nextPlain = noise.decrypt(nextFrame)
+                            val next = try { SaveWire.decode(nextPlain) } finally { nextPlain.zeroize() }
+                            next.use {
+                                when (next) {
+                                    is SaveCommand.Password -> {
+                                        val status = if (next.operationId.contentEquals(quote.operationId))
+                                            saveCoordinator.admit(matched.pcPub, sessionIdentity, next)
+                                        else RemoteSaveCoordinator.Status.NOT_SAVED
+                                        val receipt = SaveWire.encodeReceipt("save_res", next.requestId, next.operationId, status.name)
+                                        try { transport.writeFrame(noise.encrypt(receipt)) } finally { receipt.zeroize() }
+                                    }
+                                    is SaveCommand.Control -> if (next.cancel && next.operationId.contentEquals(quote.operationId)) {
+                                        val status = saveCoordinator.cancel(matched.pcPub, next.requestId, next.timestampMs, next.operationId)
+                                        val receipt = SaveWire.encodeReceipt("save_cancel_res", next.requestId, next.operationId, status.name)
+                                        try { transport.writeFrame(noise.encrypt(receipt)) } finally { receipt.zeroize() }
+                                    }
+                                    is SaveCommand.Quote -> Unit
+                                }
+                            }
+                        } finally {
+                            expiry.cancel()
+                        }
+                    }
+                    is SaveCommand.Control -> {
+                        val status = if (command.cancel) saveCoordinator.cancel(matched.pcPub, command.requestId, command.timestampMs, command.operationId)
+                            else saveCoordinator.status(matched.pcPub, command.requestId, command.timestampMs, command.operationId)
+                        val type = if (command.cancel) "save_cancel_res" else "save_status_res"
+                        val receipt = SaveWire.encodeReceipt(type, command.requestId, command.operationId, status.name)
+                        try { transport.writeFrame(noise.encrypt(receipt)) } finally { receipt.zeroize() }
+                    }
+                    is SaveCommand.Password -> {
+                        val receipt = SaveWire.encodeReceipt("save_res", command.requestId, command.operationId, "NOT_SAVED")
+                        try { transport.writeFrame(noise.encrypt(receipt)) } finally { receipt.zeroize() }
+                    }
+                }
+            }
+        } finally {
+            saveCoordinator.endSession(sessionIdentity)
+            if (registered) vaultRepository.withWriterAuthority {
+                saveSessions[owner]?.let { sessions ->
+                    sessions.remove(transport)
+                    if (sessions.isEmpty()) saveSessions.remove(owner)
+                }
+            }
+            noise.zeroize()
+        }
+    }
+
+    companion object {
+        // Release activation requires the complete protected review and verified device evidence.
+        private const val SAVE_RUNTIME_ENABLED = false
     }
 
     private suspend fun processFillRequest(

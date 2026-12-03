@@ -21,6 +21,7 @@ interface ReliableFrameTransport : Closeable {
     suspend fun readFrame(): ByteArray
     suspend fun writeFrame(payload: ByteArray)
     fun awaitingApproval(active: Boolean) {}
+    fun setReadTimeoutMs(timeoutMs: Int) {}
 }
 
 object ProtocolFraming {
@@ -56,7 +57,8 @@ class FramedStreamTransport(
     private val input: InputStream,
     private val output: OutputStream,
     private val closeable: Closeable? = null,
-    private val onApprovalWait: (Boolean) -> Unit = {}
+    private val onApprovalWait: (Boolean) -> Unit = {},
+    private val onReadTimeout: (Int) -> Unit = {}
 ) : ReliableFrameTransport {
     private val dataInput = DataInputStream(input)
     private val readMutex = Mutex()
@@ -91,6 +93,7 @@ class FramedStreamTransport(
     }
 
     override fun awaitingApproval(active: Boolean) = onApprovalWait(active)
+    override fun setReadTimeoutMs(timeoutMs: Int) = onReadTimeout(timeoutMs)
 
     override fun close() {
         runCatching { closeable?.close() }

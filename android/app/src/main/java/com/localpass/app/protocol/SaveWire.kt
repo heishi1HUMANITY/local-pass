@@ -1,11 +1,14 @@
 package com.localpass.app.protocol
 
 import co.nstant.`in`.cbor.CborDecoder
+import co.nstant.`in`.cbor.CborEncoder
 import co.nstant.`in`.cbor.model.ByteString
+import co.nstant.`in`.cbor.model.DataItem
 import co.nstant.`in`.cbor.model.Map as CborMap
 import co.nstant.`in`.cbor.model.UnicodeString
 import co.nstant.`in`.cbor.model.UnsignedInteger
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -26,6 +29,34 @@ internal sealed class SaveCommand : Closeable {
 }
 
 internal object SaveWire {
+    fun encodeQuote(requestId: ByteArray, operationId: ByteArray?, ttlMs: Long?): ByteArray {
+        require(requestId.size == 16)
+        val ready = operationId != null
+        require(if (ready) operationId!!.size == 16 && ttlMs != null && ttlMs in 1..120_000 else ttlMs == null)
+        val map = CborMap().apply {
+            put(UnicodeString("type"), UnicodeString("save_quote_res"))
+            put(UnicodeString("request_id"), ByteString(requestId))
+            put(UnicodeString("status"), UnicodeString(if (ready) "READY" else "NOT_SAVED"))
+            if (ready) {
+                put(UnicodeString("operation_id"), ByteString(operationId!!))
+                put(UnicodeString("ttl_ms"), UnsignedInteger(ttlMs!!))
+            }
+        }
+        return ByteArrayOutputStream().also { CborEncoder(it).nonCanonical().encode(listOf<DataItem>(map)) }.toByteArray()
+    }
+
+    fun encodeReceipt(type: String, requestId: ByteArray, operationId: ByteArray, status: String): ByteArray {
+        require(type in setOf("save_res", "save_status_res", "save_cancel_res"))
+        require(requestId.size == 16 && operationId.size == 16)
+        require(status in setOf("PENDING", "DONE", "NOT_SAVED", "UNKNOWN"))
+        val map = CborMap().apply {
+            put(UnicodeString("type"), UnicodeString(type))
+            put(UnicodeString("request_id"), ByteString(requestId))
+            put(UnicodeString("operation_id"), ByteString(operationId))
+            put(UnicodeString("status"), UnicodeString(status))
+        }
+        return ByteArrayOutputStream().also { CborEncoder(it).nonCanonical().encode(listOf<DataItem>(map)) }.toByteArray()
+    }
     /** Reject malformed UTF-8 and unsupported CBOR before the library constructs Strings. */
     private fun validateFlatFrame(bytes: ByteArray) {
         var at = 0

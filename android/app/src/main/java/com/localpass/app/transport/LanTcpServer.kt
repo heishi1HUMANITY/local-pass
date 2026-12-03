@@ -74,7 +74,8 @@ class LanTcpServer(
             input = socket.getInputStream(),
             output = socket.getOutputStream(),
             closeable = socket,
-            onApprovalWait = { socket.soTimeout = if (it) 65_000 else 10_000 }
+            onApprovalWait = { socket.soTimeout = if (it) 65_000 else 10_000 },
+            onReadTimeout = { socket.soTimeout = it.coerceIn(1, 120_000) }
         )
         try {
             socket.tcpNoDelay = true

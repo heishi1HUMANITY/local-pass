@@ -42,7 +42,7 @@ class RemoteSaveCoordinatorTest {
         val store = PairingStore(temp.newFolder(), wrapper)
         store.savePairedPc(PairedPcRecord("pc", "Laptop", peer, 0, null))
         store.updateSavePolicy(vault, true, false, setOf(Base64.getEncoder().encodeToString(peer))) { _, _ -> }
-        return Triple(vault, store, RemoteSaveCoordinator(vault, store, { now }, { now }, { }, { }))
+        return Triple(vault, store, RemoteSaveCoordinator(vault, store, { now }, { now }, { }, { }, { }))
     }
     private fun nonce(i: Int) = ByteArray(16) { i.toByte() }
     private fun unwrap(wrap: VaultRepository.DeviceWrap): Cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
