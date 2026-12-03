@@ -463,3 +463,125 @@ async fn save_native_hands_off_one_synthetic_candidate() {
         .success());
     drop(input);
 }
+
+#[tokio::test]
+async fn save_native_eof_during_handoff_sends_authenticated_cancel() {
+    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+    use std::{
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    let dir = TempDir::new().unwrap();
+    let svc =
+        PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let phone = StaticKeypair::generate().unwrap();
+    let pc_pub = *svc.store().lock().await.pc_pub();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    svc.store()
+        .lock()
+        .await
+        .upsert_device(localpass_pc_helper::keystore::PairedPhone::new(
+            "phone-save".into(),
+            "Phone".into(),
+            phone.public_bytes(),
+            Some(listener.local_addr().unwrap().to_string()),
+        ))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    write_native_frame(
+        &mut input,
+        br#"{"cmd":"save_quote","phone_id":"phone-save"}"#,
+    )
+    .unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut transport = TcpFrameTransport::from_stream(socket);
+    assert_eq!(transport.recv_demux().await.unwrap(), SessionKind::Save);
+    let mut hs = NoiseHandshake::new_save_responder(&phone, &pc_pub).unwrap();
+    hs.read_message(&transport.recv_frame().await.unwrap())
+        .unwrap();
+    transport
+        .send_frame(&hs.write_message(b"").unwrap())
+        .await
+        .unwrap();
+    let mut noise = hs.into_transport().unwrap();
+    let frame = transport.recv_frame().await.unwrap();
+    let quote = SaveCommand::from_cbor(&noise.decrypt(&frame).unwrap()).unwrap();
+    let request_id = match &quote {
+        SaveCommand::Quote { request_id, .. } => *request_id,
+        _ => panic!("expected quote"),
+    };
+    let ready = SaveReply::Quote {
+        request_id,
+        status: QuoteStatus::Ready,
+        operation_id: Some([1; 16]),
+        ttl_ms: Some(10_000),
+    };
+    transport
+        .send_frame(&noise.encrypt(&ready.to_cbor().unwrap()).unwrap())
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || read_native_frame(&mut output).unwrap().unwrap())
+        .await
+        .unwrap();
+    let candidate = serde_json::json!({"cmd":"save_password", "origin":"https://example.com", "top_level_origin":"https://example.com", "mode":"create", "username":"synthetic", "new_password":"synthetic-password", "deadline_ms":localpass_protocol::ReplayGuard::now_ms()+5000});
+    write_native_frame(&mut input, &serde_json::to_vec(&candidate).unwrap()).unwrap();
+    let frame = transport.recv_frame().await.unwrap();
+    assert!(matches!(
+        SaveCommand::from_cbor(&noise.decrypt(&frame).unwrap()).unwrap(),
+        SaveCommand::Password { .. }
+    ));
+    drop(input);
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut cancel_transport = TcpFrameTransport::from_stream(socket);
+    assert_eq!(
+        cancel_transport.recv_demux().await.unwrap(),
+        SessionKind::Save
+    );
+    let mut hs = NoiseHandshake::new_save_responder(&phone, &pc_pub).unwrap();
+    hs.read_message(&cancel_transport.recv_frame().await.unwrap())
+        .unwrap();
+    cancel_transport
+        .send_frame(&hs.write_message(b"").unwrap())
+        .await
+        .unwrap();
+    let mut cancel_noise = hs.into_transport().unwrap();
+    let frame = cancel_transport.recv_frame().await.unwrap();
+    let cancel = SaveCommand::from_cbor(&cancel_noise.decrypt(&frame).unwrap()).unwrap();
+    let request_id = match &cancel {
+        SaveCommand::Cancel {
+            request_id,
+            operation_id,
+            ..
+        } if *operation_id == [1; 16] => *request_id,
+        _ => panic!("expected cancel"),
+    };
+    let response = SaveReply::Cancel {
+        request_id,
+        operation_id: [1; 16],
+        status: SaveStatus::NotSaved,
+    };
+    cancel_transport
+        .send_frame(&cancel_noise.encrypt(&response.to_cbor().unwrap()).unwrap())
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || child.wait())
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap()
+    .success());
+}
