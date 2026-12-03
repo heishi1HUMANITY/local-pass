@@ -1,0 +1,70 @@
+package com.localpass.app.protocol
+
+import co.nstant.`in`.cbor.CborDecoder
+import co.nstant.`in`.cbor.model.ByteString
+import co.nstant.`in`.cbor.model.Map as CborMap
+import co.nstant.`in`.cbor.model.UnicodeString
+import co.nstant.`in`.cbor.model.UnsignedInteger
+import java.io.ByteArrayInputStream
+import java.io.Closeable
+
+/** Strict input for the dedicated save session; never used by the fill decoder. */
+internal sealed class SaveCommand : Closeable {
+    abstract val requestId: ByteArray
+    abstract val timestampMs: Long
+    override fun close() = Unit
+    class Quote(override val requestId: ByteArray, override val timestampMs: Long) : SaveCommand()
+    class Control(override val requestId: ByteArray, override val timestampMs: Long,
+                  val operationId: ByteArray, val cancel: Boolean) : SaveCommand()
+    class Password(override val requestId: ByteArray, override val timestampMs: Long,
+                   val operationId: ByteArray, val origin: String, val username: String,
+                   val mode: String, val password: ByteArray) : SaveCommand() {
+        override fun close() = password.fill(0)
+    }
+}
+
+internal object SaveWire {
+    fun decode(bytes: ByteArray): SaveCommand {
+        require(bytes.size in 1..65536)
+        val decoder = CborDecoder(ByteArrayInputStream(bytes)).apply {
+            setRejectDuplicateKeys(true)
+            setMaxPreallocationSize(65536)
+        }
+        val items = decoder.decode()
+        require(items.size == 1 && items[0] is CborMap)
+        val map = items[0] as CborMap
+        fun text(key: String): String = (map.get(UnicodeString(key)) as? UnicodeString)?.string
+            ?: throw IllegalArgumentException("invalid $key")
+        fun id(key: String): ByteArray = ((map.get(UnicodeString(key)) as? ByteString)?.bytes
+            ?: throw IllegalArgumentException("invalid $key")).also { require(it.size == 16) }.copyOf()
+        val type = text("type")
+        val expected = when (type) {
+            "save_quote_req" -> setOf("type", "request_id", "timestamp_ms")
+            "save_status_req", "save_cancel_req" -> setOf("type", "request_id", "timestamp_ms", "operation_id")
+            "save_req" -> setOf("type", "request_id", "timestamp_ms", "operation_id", "origin", "top_level_origin", "mode", "username", "new_password")
+            else -> throw IllegalArgumentException("invalid save command")
+        }
+        require(map.keys.map { (it as? UnicodeString)?.string }.toSet() == expected)
+        val request = id("request_id")
+        val timestamp = (map.get(UnicodeString("timestamp_ms")) as? UnsignedInteger)?.value
+            ?: throw IllegalArgumentException("invalid timestamp")
+        require(timestamp.bitLength() <= 63)
+        val time = timestamp.toLong()
+        if (type == "save_quote_req") return SaveCommand.Quote(request, time)
+        val operation = id("operation_id")
+        if (type != "save_req") return SaveCommand.Control(request, time, operation, type == "save_cancel_req")
+        val origin = text("origin")
+        val top = text("top_level_origin")
+        val validation = OriginMatcher.validateRequestOrigins(origin, top, false)
+        require(validation is OriginValidationResult.Valid && validation.origin.canonicalString == origin && top == origin)
+        val mode = text("mode")
+        require(mode == "create" || mode == "replace")
+        val username = text("username")
+        require(username.toByteArray(Charsets.UTF_8).size in 1..512 && username.none {
+            it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' || it in "\u061c\u200e\u200f"
+        })
+        val password = text("new_password").toByteArray(Charsets.UTF_8)
+        if (password.size !in 1..1024) { password.fill(0); throw IllegalArgumentException("invalid password") }
+        return SaveCommand.Password(request, time, operation, origin, username, mode, password)
+    }
+}

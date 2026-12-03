@@ -26,8 +26,10 @@ internal class SaveStaging(private val now: () -> Long, private val random: Secu
         if (closed) return null
         expire()
         val t = now()
+        attempts.values.forEach { times -> times.removeAll { t - it >= 60_000L } }
+        attempts.entries.removeAll { it.value.isEmpty() }
+        if (owner !in attempts && attempts.size >= 64) return null
         val budget = attempts.getOrPut(owner) { mutableListOf() }
-        budget.removeAll { t - it >= 60_000L }
         if (budget.size >= 3) return null
         budget.add(t)
         if (quotes.values.any { it.owner == owner } ||
@@ -47,13 +49,18 @@ internal class SaveStaging(private val now: () -> Long, private val random: Secu
         val deadline = minOf(quote.deadline, now() + 60_000L)
         candidates[id] = Candidate(quote, password.copyOf(), deadline)
         expiryScope.launch {
-            delay((deadline - now()).coerceAtLeast(0L))
-            synchronized(this@SaveStaging) {
-                val candidate = candidates[id]
-                if (candidate != null && candidate.deadline <= now()) {
-                    candidates.remove(id)
-                    candidate.password.fill(0)
+            while (true) {
+                delay((deadline - now()).coerceAtLeast(1L))
+                val finished = synchronized(this@SaveStaging) {
+                    val candidate = candidates[id]
+                    if (candidate == null) true
+                    else if (candidate.deadline <= now()) {
+                        candidates.remove(id)
+                        candidate.password.fill(0)
+                        true
+                    } else false
                 }
+                if (finished) break
             }
         }
         return Status.PENDING

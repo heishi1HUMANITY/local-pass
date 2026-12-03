@@ -33,4 +33,20 @@ class SaveStagingTest {
         assertNotNull(staging.quote("a", 1))
         staging.close()
     }
+    @Test fun completionSlotsAreReserved() {
+        val staging = SaveStaging({ 1L })
+        repeat(3) { n ->
+            val owner = "owner$n"
+            val id = requireNotNull(staging.quote(owner, 0))
+            assertEquals(SaveStaging.Status.PENDING, staging.admit(owner, id, byteArrayOf(1)))
+            assertEquals(SaveStaging.Status.NOT_SAVED, staging.cancel(owner, id))
+        }
+        val fourth = requireNotNull(staging.quote("fourth", 0))
+        assertEquals(SaveStaging.Status.PENDING, staging.admit("fourth", fourth, byteArrayOf(1)))
+        val fifth = requireNotNull(staging.quote("fifth", 0))
+        assertEquals(SaveStaging.Status.NOT_SAVED, staging.admit("fifth", fifth, byteArrayOf(2)))
+        assertEquals(SaveStaging.Status.PENDING, staging.status("fourth", fourth))
+        staging.close()
+    }
+
 }
