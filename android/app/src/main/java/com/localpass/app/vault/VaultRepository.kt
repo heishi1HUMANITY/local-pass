@@ -21,10 +21,15 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.channels.FileChannel
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.UUID
+import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -58,7 +63,16 @@ data class VaultEntrySecret(
  * Stores the hardware-wrapped DEK and encrypted index together in vault.enc.
  * The index contains independently encrypted per-entry payloads.
  */
-class VaultRepository(private val vaultDir: File) {
+class VaultRepository internal constructor(
+    private val vaultDir: File,
+    private val moveVault: (File, File) -> Unit
+) {
+    constructor(vaultDir: File) : this(vaultDir, { source, target ->
+        Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING)
+        Unit
+    })
+
     data class DeviceWrap(val bytes: ByteArray, val keyId: UUID? = null)
     private val vaultFile = File(vaultDir, "vault.enc")
     private val legacyEntriesDir = File(vaultDir, "entries")
@@ -79,10 +93,235 @@ class VaultRepository(private val vaultDir: File) {
 
     /** Source cancellation and revocation must take this authority before changing their state. */
     @Synchronized
-    fun <T> withWriterAuthority(action: () -> T): T = action()
+    internal fun <T> withWriterAuthority(action: () -> T): T = action()
 
     private fun checkGeneration(expected: Long) {
         check(expected == generation) { "Vault draft is stale" }
+    }
+
+    internal enum class AutomaticWriteMode { CREATE, REPLACE }
+    internal enum class AutomaticWriteResult { DONE, NOT_SAVED, UNKNOWN }
+    internal data class AutomaticReview(
+        val source: String, val operationId: String, val origin: String,
+        val username: String, val mode: AutomaticWriteMode
+    )
+
+    private data class AutomaticSnapshot(
+        val source: String, val operationId: String, val origin: String, val username: String,
+        val mode: AutomaticWriteMode, val expectedGeneration: Long, val wrapper: DeviceWrap,
+        val promptIdentity: Any, val password: ByteArray
+    )
+    private val automaticChallenges = IdentityHashMap<AutomaticWriteChallenge, AutomaticSnapshot>()
+
+    internal inner class AutomaticWriteChallenge internal constructor(val cipher: Cipher) : AutoCloseable {
+        override fun close() = synchronized(this@VaultRepository) {
+            automaticChallenges.remove(this)?.password?.zeroize()
+            Unit
+        }
+        fun review(): AutomaticReview = synchronized(this@VaultRepository) {
+            val snapshot = checkNotNull(automaticChallenges[this])
+            AutomaticReview(snapshot.source, snapshot.operationId, snapshot.origin, snapshot.username, snapshot.mode)
+        }
+        fun <T> reviewValue(block: (ByteArray) -> T): T = synchronized(this@VaultRepository) {
+            val copy = checkNotNull(automaticChallenges[this]).password.copyOf()
+            try { block(copy) } finally { copy.zeroize() }
+        }
+    }
+
+    @Synchronized
+    internal fun prepareAutomaticWrite(
+        source: String, operationId: String, origin: String, username: String,
+        mode: AutomaticWriteMode, password: ByteArray, expectedGeneration: Long,
+        promptIdentity: Any, createCipher: (DeviceWrap) -> Cipher
+    ): AutomaticWriteChallenge {
+        try {
+            checkGeneration(expectedGeneration)
+            require(source.isNotEmpty() && operationId.isNotEmpty())
+            require(password.size in 1..1024)
+            check(automaticChallenges.size < 4) { "Too many vault challenges" }
+            val current = checkNotNull(readDeviceWrap())
+            val wrapper = DeviceWrap(current.bytes.copyOf(), current.keyId)
+            val cipher = createCipher(DeviceWrap(wrapper.bytes.copyOf(), wrapper.keyId))
+            val challenge = AutomaticWriteChallenge(cipher)
+            automaticChallenges[challenge] = AutomaticSnapshot(source, operationId, origin, username, mode,
+                expectedGeneration, wrapper, promptIdentity, password.copyOf())
+            return challenge
+        } finally {
+            password.zeroize()
+        }
+    }
+
+    /** Must be called only from the successful callback for the bound CryptoObject. */
+    @Synchronized
+    internal fun finishAutomaticWrite(
+        challenge: AutomaticWriteChallenge, promptIdentity: Any, authenticatedCipher: Cipher,
+        sourceStillValid: (String, String) -> Boolean,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+    ): AutomaticWriteResult {
+        val snapshot = automaticChallenges.remove(challenge) ?: return AutomaticWriteResult.NOT_SAVED
+        var dek: ByteArray? = null
+        try {
+            if (snapshot.promptIdentity !== promptIdentity || challenge.cipher !== authenticatedCipher ||
+                snapshot.expectedGeneration != generation || !sourceStillValid(snapshot.source, snapshot.operationId)
+            ) return AutomaticWriteResult.NOT_SAVED
+            val wrap = readDeviceWrap() ?: return AutomaticWriteResult.NOT_SAVED
+            if (wrap.keyId != snapshot.wrapper.keyId || !wrap.bytes.contentEquals(snapshot.wrapper.bytes)) {
+                return AutomaticWriteResult.NOT_SAVED
+            }
+            dek = authenticatedCipher.doFinal(wrap.bytes, 12, wrap.bytes.size - 12)
+            require(dek.size == VaultCrypto.KEY_SIZE_BYTES)
+            val canonical = requireCanonicalOrigin(snapshot.origin, false)
+            require(canonical == snapshot.origin && canonical.startsWith("https://"))
+            val usernameBytes = Charsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(snapshot.username))
+            require(usernameBytes.remaining() in 1..512)
+            require(snapshot.username.codePoints().noneMatch { code ->
+                Character.isISOControl(code) || code == 0x061c || code == 0x200e || code == 0x200f ||
+                    code in 0x202a..0x202e || code in 0x2066..0x2069
+            })
+            val password = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(snapshot.password)).toString()
+            val entries = loadEntries(dek)
+            val matches = entries.filter { it.metadata.canonicalOrigin == canonical && it.metadata.username == snapshot.username }
+            if ((snapshot.mode == AutomaticWriteMode.CREATE && matches.isNotEmpty()) ||
+                (snapshot.mode == AutomaticWriteMode.REPLACE && matches.size != 1)
+            ) return AutomaticWriteResult.NOT_SAVED
+            val existing = matches.singleOrNull()
+            if (existing != null) {
+                val previous = decryptStoredSecret(dek, existing)
+                if (previous.credential.secret == password) {
+                    if (!sourceStillValid(snapshot.source, snapshot.operationId)) return AutomaticWriteResult.NOT_SAVED
+                    generation++
+                    lock()
+                    return AutomaticWriteResult.DONE
+                }
+                val history = previous.history.displace(previous.credential.secret, password, nowEpochSec)
+                val metadata = existing.metadata.copy(updatedAt = nowEpochSec)
+                val replacement = encryptEntry(dek, metadata, previous.credential.copy(secret = password), history)
+                writeVault(dek, wrap, entries.map { if (it === existing) replacement else it }) {
+                    sourceStillValid(snapshot.source, snapshot.operationId)
+                }
+            } else {
+                val metadata = VaultEntryMetadata(UUID.randomUUID().toString(), canonical, false,
+                    snapshot.username, false, nowEpochSec, nowEpochSec)
+                val entry = encryptEntry(dek, metadata, VaultEntrySecret(snapshot.username, password))
+                writeVault(dek, wrap, entries + entry) {
+                    sourceStillValid(snapshot.source, snapshot.operationId)
+                }
+            }
+            generation++
+            lock()
+            return AutomaticWriteResult.DONE
+        } catch (_: UncertainVaultWriteException) {
+            generation++
+            lock()
+            return AutomaticWriteResult.UNKNOWN
+        } catch (_: Exception) {
+            return AutomaticWriteResult.NOT_SAVED
+        } finally {
+            dek?.zeroize()
+            snapshot.password.zeroize()
+        }
+    }
+
+    internal sealed class RecoveryAction {
+        data object ListHistory : RecoveryAction()
+        data object ResetHistory : RecoveryAction()
+        data object RestorePinned : RecoveryAction()
+        data class RestoreRecent(val index: Int) : RecoveryAction()
+    }
+    internal data class HistoryOption(val pinned: Boolean, val recentIndex: Int?, val replacedAt: Long)
+    internal sealed class RecoveryResult {
+        data class History(val options: List<HistoryOption>) : RecoveryResult()
+        data object Done : RecoveryResult()
+        data object NotSaved : RecoveryResult()
+        data object Unknown : RecoveryResult()
+    }
+    private data class RecoverySnapshot(
+        val entryId: String, val action: RecoveryAction, val expectedGeneration: Long,
+        val wrapper: DeviceWrap, val promptIdentity: Any
+    )
+    private val recoveryChallenges = IdentityHashMap<RecoveryChallenge, RecoverySnapshot>()
+    internal inner class RecoveryChallenge internal constructor(val cipher: Cipher) : AutoCloseable {
+        override fun close() = synchronized(this@VaultRepository) { recoveryChallenges.remove(this); Unit }
+    }
+
+    @Synchronized
+    internal fun prepareRecovery(
+        entryId: String, action: RecoveryAction, expectedGeneration: Long, promptIdentity: Any,
+        createCipher: (DeviceWrap) -> Cipher
+    ): RecoveryChallenge {
+        checkGeneration(expectedGeneration)
+        validateEntryId(entryId)
+        require(action !is RecoveryAction.RestoreRecent || action.index in 0..1)
+        check(recoveryChallenges.size < 4)
+        val current = checkNotNull(readDeviceWrap())
+        val wrap = DeviceWrap(current.bytes.copyOf(), current.keyId)
+        val challenge = RecoveryChallenge(createCipher(DeviceWrap(wrap.bytes.copyOf(), wrap.keyId)))
+        recoveryChallenges[challenge] = RecoverySnapshot(entryId, action, expectedGeneration, wrap, promptIdentity)
+        return challenge
+    }
+
+    @Synchronized
+    internal fun finishRecovery(
+        challenge: RecoveryChallenge, promptIdentity: Any, authenticatedCipher: Cipher,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+    ): RecoveryResult {
+        val snapshot = recoveryChallenges.remove(challenge) ?: return RecoveryResult.NotSaved
+        var dek: ByteArray? = null
+        try {
+            if (snapshot.promptIdentity !== promptIdentity || challenge.cipher !== authenticatedCipher ||
+                snapshot.expectedGeneration != generation) return RecoveryResult.NotSaved
+            val wrap = readDeviceWrap() ?: return RecoveryResult.NotSaved
+            if (wrap.keyId != snapshot.wrapper.keyId || !wrap.bytes.contentEquals(snapshot.wrapper.bytes)) {
+                return RecoveryResult.NotSaved
+            }
+            dek = authenticatedCipher.doFinal(wrap.bytes, 12, wrap.bytes.size - 12)
+            require(dek.size == VaultCrypto.KEY_SIZE_BYTES)
+            val entries = loadEntries(dek)
+            val entry = entries.singleOrNull { it.metadata.entryId == snapshot.entryId } ?: return RecoveryResult.NotSaved
+            val stored = decryptStoredSecret(dek, entry)
+            val history = stored.history
+            if (snapshot.action == RecoveryAction.ListHistory) {
+                val options = buildList {
+                    history.pinned?.let { add(HistoryOption(true, null, it.replacedAt)) }
+                    history.recent.forEachIndexed { index, value -> add(HistoryOption(false, index, value.replacedAt)) }
+                }
+                return RecoveryResult.History(options)
+            }
+            val next = when (val action = snapshot.action) {
+                RecoveryAction.ResetHistory -> stored.copy(history = PasswordHistory())
+                RecoveryAction.RestorePinned, is RecoveryAction.RestoreRecent -> {
+                    val selected = when (action) {
+                        RecoveryAction.RestorePinned -> history.pinned
+                        is RecoveryAction.RestoreRecent -> history.recent.getOrNull(action.index)
+                        else -> null
+                    } ?: return RecoveryResult.NotSaved
+                    if (stored.credential.secret == selected.password) stored else {
+                        val baseHistory = history.copy(recent = history.recent.filterNot { it.password == selected.password })
+                        val nextHistory = baseHistory.displace(stored.credential.secret, selected.password, nowEpochSec)
+                        stored.copy(credential = stored.credential.copy(secret = selected.password), history = nextHistory)
+                    }
+                }
+                RecoveryAction.ListHistory -> return RecoveryResult.NotSaved
+            }
+            if (next != stored) {
+                val metadata = entry.metadata.copy(updatedAt = nowEpochSec)
+                val replacement = encryptEntry(dek, metadata, next.credential, next.history)
+                writeVault(dek, wrap, entries.map { if (it === entry) replacement else it })
+            }
+            generation++
+            lock()
+            return RecoveryResult.Done
+        } catch (_: UncertainVaultWriteException) {
+            generation++
+            lock()
+            return RecoveryResult.Unknown
+        } catch (_: Exception) {
+            return RecoveryResult.NotSaved
+        } finally {
+            dek?.zeroize()
+        }
     }
 
     @Synchronized
@@ -120,6 +359,9 @@ class VaultRepository(private val vaultDir: File) {
 
     @Synchronized
     fun lock() {
+        automaticChallenges.values.forEach { it.password.zeroize() }
+        automaticChallenges.clear()
+        recoveryChallenges.clear()
         unlockedDek?.zeroize()
         unlockedDek = null
         unlockedEntries = emptyList()
@@ -233,13 +475,13 @@ class VaultRepository(private val vaultDir: File) {
     private data class StoredSecret(val credential: VaultEntrySecret, val history: PasswordHistory)
 
     private fun decryptEntry(dek: ByteArray, entry: StoredEntry): VaultEntrySecret =
-        decryptStoredSecret(dek, entry).credential
+        decryptStoredSecret(dek, entry, includeHistory = false).credential
 
-    private fun decryptStoredSecret(dek: ByteArray, entry: StoredEntry): StoredSecret {
+    private fun decryptStoredSecret(dek: ByteArray, entry: StoredEntry, includeHistory: Boolean = true): StoredSecret {
         val metadata = entry.metadata
         val plain = VaultCrypto.decryptEntry(dek, metadata.entryId, metadata.canonicalOrigin, entry.ciphertext)
         return try {
-            decodeEntrySecretCbor(plain)
+            decodeEntrySecretCbor(plain, includeHistory)
         } finally {
             plain.zeroize()
         }
@@ -306,7 +548,13 @@ class VaultRepository(private val vaultDir: File) {
         val imported = encryptSnapshot(dek, snapshot)
         val replacement = wrapDek(dek)
         require(replacement.keyId != null && replacement.keyId != current.keyId) { "Recovery requires a fresh key" }
-        writeVault(dek, replacement, imported.values.toList())
+        try {
+            writeVault(dek, replacement, imported.values.toList())
+        } catch (error: UncertainVaultWriteException) {
+            generation++
+            lock()
+            throw error
+        }
         generation++
         lock()
         return imported.size
@@ -397,12 +645,22 @@ class VaultRepository(private val vaultDir: File) {
         }
 
     private fun persistEntries(dek: ByteArray, entries: List<StoredEntry>) {
-        writeVault(dek, checkNotNull(readDeviceWrap()), entries)
+        try {
+            writeVault(dek, checkNotNull(readDeviceWrap()), entries)
+        } catch (error: UncertainVaultWriteException) {
+            generation++
+            lock()
+            throw error
+        }
         unlockedEntries = entries
         generation++
     }
 
-    private fun writeVault(dek: ByteArray, wrap: DeviceWrap, entries: List<StoredEntry>) {
+    class UncertainVaultWriteException(cause: Throwable) : Exception(cause)
+
+    private fun writeVault(
+        dek: ByteArray, wrap: DeviceWrap, entries: List<StoredEntry>, beforeCommit: () -> Boolean = { true }
+    ) {
         require(wrap.bytes.size == WRAPPED_KEY_BYTES) { "Invalid wrapped vault key" }
         val plain = encodeIndexCbor(entries)
         val encrypted = try {
@@ -425,8 +683,15 @@ class VaultRepository(private val vaultDir: File) {
                 it.write(encrypted)
                 it.fd.sync()
             }
-            Files.move(temp.toPath(), vaultFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING)
+            if (!beforeCommit()) throw IllegalStateException("Vault authorization expired")
+            try {
+                moveVault(temp, vaultFile)
+                if (!System.getProperty("os.name", "").orEmpty().startsWith("Windows", ignoreCase = true)) {
+                    FileChannel.open(vaultDir.toPath(), StandardOpenOption.READ).use { it.force(true) }
+                }
+            } catch (error: Exception) {
+                throw UncertainVaultWriteException(error)
+            }
         } finally {
             temp.delete()
         }
@@ -502,22 +767,29 @@ class VaultRepository(private val vaultDir: File) {
     }
 
     private fun encodeEntrySecretCbor(sec: VaultEntrySecret, history: PasswordHistory): ByteArray {
+        val historyBytes = if (history.pinned != null || history.recent.isNotEmpty()) history.encode() else null
+        try {
         val map = CborMap().apply {
             put(UnicodeString("username"), UnicodeString(sec.username))
             put(UnicodeString("secret"), UnicodeString(sec.secret))
-            if (history.pinned != null || history.recent.isNotEmpty()) {
-                put(UnicodeString("password_history"), ByteString(history.encode()))
-            }
+            historyBytes?.let { put(UnicodeString("password_history"), ByteString(it)) }
             if (sec.totpSecret != null) {
                 put(UnicodeString("totp_secret"), UnicodeString(sec.totpSecret))
             }
         }
-        val baos = ByteArrayOutputStream()
-        CborEncoder(baos).encode(listOf<DataItem>(map))
-        return baos.toByteArray()
+        val baos = ZeroizingByteArrayOutputStream()
+        return try {
+            CborEncoder(baos).encode(listOf<DataItem>(map))
+            baos.toByteArray()
+        } finally {
+            baos.clear()
+        }
+        } finally {
+            historyBytes?.zeroize()
+        }
     }
 
-    private fun decodeEntrySecretCbor(bytes: ByteArray): StoredSecret {
+    private fun decodeEntrySecretCbor(bytes: ByteArray, includeHistory: Boolean): StoredSecret {
         val items = CborDecoder.decode(bytes)
         require(items.size == 1 && items[0] is CborMap) { "Invalid entry secret CBOR" }
         val map = items[0] as CborMap
@@ -528,8 +800,8 @@ class VaultRepository(private val vaultDir: File) {
                 secret = (map.get(UnicodeString("secret")) as UnicodeString).string,
                 totpSecret = totpItem?.string
             ),
-            (map.get(UnicodeString("password_history")) as? ByteString)?.bytes?.let(PasswordHistory::decode)
-                ?: PasswordHistory()
+            if (includeHistory) (map.get(UnicodeString("password_history")) as? ByteString)?.bytes
+                ?.let(PasswordHistory::decode) ?: PasswordHistory() else PasswordHistory()
         )
     }
 

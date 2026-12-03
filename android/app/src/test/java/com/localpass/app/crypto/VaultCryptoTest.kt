@@ -62,7 +62,8 @@ class VaultCryptoTest {
                 username = "alice.wonderland",
                 secret = "hunter2-super-secret",
                 totpSecret = "JBSWY3DPEHPK3PXP",
-                allowSubdomains = false
+                allowSubdomains = false,
+                expectedGeneration = repo.currentGeneration()
             )
             repo.lock()
             assertEquals(listOf("vault.enc"), tempDir.list()?.toList())
