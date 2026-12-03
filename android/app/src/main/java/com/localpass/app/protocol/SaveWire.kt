@@ -7,6 +7,8 @@ import co.nstant.`in`.cbor.model.UnicodeString
 import co.nstant.`in`.cbor.model.UnsignedInteger
 import java.io.ByteArrayInputStream
 import java.io.Closeable
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 
 /** Strict input for the dedicated save session; never used by the fill decoder. */
 internal sealed class SaveCommand : Closeable {
@@ -24,8 +26,47 @@ internal sealed class SaveCommand : Closeable {
 }
 
 internal object SaveWire {
+    /** Reject malformed UTF-8 and unsupported CBOR before the library constructs Strings. */
+    private fun validateFlatFrame(bytes: ByteArray) {
+        var at = 0
+        fun header(): Pair<Int, Long> {
+            require(at < bytes.size)
+            val first = bytes[at++].toInt() and 255
+            val major = first ushr 5
+            val additional = first and 31
+            val width = when (additional) { in 0..23 -> 0; 24 -> 1; 25 -> 2; 26 -> 4; 27 -> 8; else -> throw IllegalArgumentException("indefinite CBOR") }
+            require(at + width <= bytes.size)
+            var value = if (width == 0) additional.toLong() else 0L
+            repeat(width) {
+                require(value <= (Long.MAX_VALUE ushr 8))
+                value = (value shl 8) or (bytes[at++].toLong() and 255)
+            }
+            return major to value
+        }
+        val (mapType, count) = header()
+        require(mapType == 5 && count in 1..16)
+        repeat(count.toInt() * 2) { index ->
+            val (type, length) = header()
+            require(if (index % 2 == 0) type == 3 else type in setOf(0, 2, 3))
+            if (type == 2 || type == 3) {
+                require(length <= bytes.size - at)
+                val size = length.toInt()
+                if (type == 3) {
+                    val decoded = Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(bytes, at, size))
+                    if (decoded.hasArray()) decoded.array().fill(0.toChar())
+                }
+                at += size
+            }
+        }
+        require(at == bytes.size)
+    }
+
     fun decode(bytes: ByteArray): SaveCommand {
         require(bytes.size in 1..65536)
+        validateFlatFrame(bytes)
         val decoder = CborDecoder(ByteArrayInputStream(bytes)).apply {
             setRejectDuplicateKeys(true)
             setMaxPreallocationSize(65536)

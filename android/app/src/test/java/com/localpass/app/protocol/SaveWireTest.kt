@@ -29,6 +29,28 @@ class SaveWireTest {
         assertTrue(runCatching { SaveWire.decode(encode(bad)) }.isFailure)
         assertTrue(runCatching { SaveWire.decode(bytes + byteArrayOf(0)) }.isFailure)
     }
+    @Test fun malformedUtf8IsRejectedButReplacementCharacterIsValid() {
+        val valid = quote().apply {
+            put(UnicodeString("type"), UnicodeString("save_req"))
+            put(UnicodeString("operation_id"), ByteString(ByteArray(16) { 2 }))
+            put(UnicodeString("origin"), UnicodeString("https://example.com"))
+            put(UnicodeString("top_level_origin"), UnicodeString("https://example.com"))
+            put(UnicodeString("mode"), UnicodeString("create"))
+            put(UnicodeString("username"), UnicodeString("alice"))
+            put(UnicodeString("new_password"), UnicodeString("�"))
+        }
+        val encoded = encode(valid)
+        val good = SaveWire.decode(encoded) as SaveCommand.Password
+        assertArrayEquals("�".toByteArray(Charsets.UTF_8), good.password)
+        good.close()
+        val malformed = encoded.copyOf()
+        val marker = "alice".toByteArray()
+        val start = malformed.indices.first { i -> i + marker.size <= malformed.size &&
+            marker.indices.all { j -> malformed[i + j] == marker[j] } }
+        malformed[start] = 0xff.toByte()
+        assertTrue(runCatching { SaveWire.decode(malformed) }.isFailure)
+    }
+
     @Test fun duplicateMapKeysAreRejected() {
         val encoded = encode(quote())
         // Append a second encoded `type` pair to the definite-length map.
