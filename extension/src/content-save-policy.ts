@@ -9,15 +9,16 @@ export interface SubmissionAttributes {
   formTarget: string | null;
   submitterTarget: string | null;
   baseTarget: string | null;
+  nativeDefaultPrevented: boolean;
 }
 
 export function permitsSaveSubmission(input: SubmissionAttributes): boolean {
   try {
     const documentUrl = new URL(input.documentUrl);
     if (documentUrl.protocol !== "https:" || documentUrl.username || documentUrl.password || documentUrl.origin === "null") return false;
-    const method = (input.submitterMethod ?? input.formMethod)?.trim().toLowerCase();
-    if (method !== undefined && method !== "post") return false;
-    const target = (input.submitterTarget ?? input.formTarget ?? input.baseTarget ?? "").trim().toLowerCase();
+    const method = (input.submitterMethod ?? input.formMethod)?.toLowerCase();
+    if (method === undefined ? !input.nativeDefaultPrevented : method !== "post") return false;
+    const target = (input.submitterTarget ?? input.formTarget ?? input.baseTarget ?? "").toLowerCase();
     if (target !== "" && target !== "_self") return false;
     const action = input.submitterAction ?? input.formAction;
     const destination = action === null || action === "" ? new URL(documentUrl.href) : new URL(action, input.baseUrl);
