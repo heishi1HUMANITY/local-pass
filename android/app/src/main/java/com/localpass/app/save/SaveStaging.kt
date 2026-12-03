@@ -18,9 +18,10 @@ internal class SaveStaging(private val now: () -> Long, private val random: Secu
         val t = now()
         val budget = attempts.getOrPut(owner) { mutableListOf() }
         budget.removeAll { t - it >= 60_000L }
-        if (budget.size >= 3 || quotes.values.any { it.owner == owner } ||
-            candidates.values.any { it.quote.owner == owner } || quotes.size >= 4) return null
+        if (budget.size >= 3) return null
         budget.add(t)
+        if (quotes.values.any { it.owner == owner } ||
+            candidates.values.any { it.quote.owner == owner } || quotes.size >= 4) return null
         val id = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
         if (id in quotes || id in candidates || id in receipts) return null
         quotes[id] = Quote(owner, generation, t + 120_000L)
@@ -30,7 +31,7 @@ internal class SaveStaging(private val now: () -> Long, private val random: Secu
     @Synchronized fun admit(owner: String, id: String, password: ByteArray): Status {
         expire()
         val quote = quotes[id] ?: return Status.NOT_SAVED
-        if (quote.owner != owner || candidates.size >= 4 || receipts.size >= 4) return Status.NOT_SAVED
+        if (quote.owner != owner || candidates.size >= 4 || candidates.size + receipts.size >= 4) return Status.NOT_SAVED
         quotes.remove(id)
         candidates[id] = Candidate(quote, password.copyOf(), minOf(quote.deadline, now() + 60_000L))
         return Status.PENDING
