@@ -65,13 +65,16 @@ data class VaultEntrySecret(
  */
 class VaultRepository internal constructor(
     private val vaultDir: File,
-    private val moveVault: (File, File) -> Unit
+    private val moveVault: (File, File) -> Unit,
+    private val beforeIndexDecrypt: () -> Unit
 ) {
     constructor(vaultDir: File) : this(vaultDir, { source, target ->
         Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
             StandardCopyOption.REPLACE_EXISTING)
         Unit
-    })
+    }, {})
+
+    internal constructor(vaultDir: File, moveVault: (File, File) -> Unit) : this(vaultDir, moveVault, {})
 
     data class DeviceWrap(val bytes: ByteArray, val keyId: UUID? = null)
     private val vaultFile = File(vaultDir, "vault.enc")
@@ -627,6 +630,7 @@ class VaultRepository internal constructor(
     }
 
     private fun decryptIndex(dek: ByteArray, encrypted: ByteArray, legacy: Boolean): List<StoredEntry> {
+        beforeIndexDecrypt()
         val plain = VaultCrypto.decryptIndex(dek, encrypted)
         return try {
             decodeIndexCbor(plain, if (legacy) dek else null)

@@ -219,4 +219,52 @@ class VaultWriterTest {
         }
         assertArrayEquals(ByteArray(password.size), password)
     }
+    @Test fun uncertainMoveCanHaveCommittedAndCannotBeRetried() {
+        var failAfterMove = false
+        val directory = temp.newFolder()
+        val repository = VaultRepository(directory) { source, target ->
+            java.nio.file.Files.move(source.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            if (failAfterMove) throw java.io.IOException("directory sync failed")
+        }
+        val wrap = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
+        repository.initializeNewVault(dek, wrap.iv + wrap.doFinal(dek))
+        repository.addOrUpdateEntry("https://example.com", "alice", "old", entryId = "a",
+            expectedGeneration = repository.currentGeneration())
+        val prompt = Any()
+        val challenge = prepare(repository, VaultRepository.AutomaticWriteMode.REPLACE, "new".toByteArray(), prompt)
+        failAfterMove = true
+        assertEquals(VaultRepository.AutomaticWriteResult.UNKNOWN,
+            repository.finishAutomaticWrite(challenge, prompt, challenge.cipher, { _, _ -> true }))
+        assertEquals(VaultRepository.AutomaticWriteResult.NOT_SAVED,
+            repository.finishAutomaticWrite(challenge, prompt, challenge.cipher, { _, _ -> true }))
+        repository.unlockWithDek(dek)
+        assertEquals("new", repository.exportSnapshot().entries.single().secret)
+    }
+    @Test fun vaultIndexIsNeverDecryptedBeforeBoundAuthorization() {
+        var indexReads = 0
+        val directory = temp.newFolder()
+        val repository = VaultRepository(directory, { source, target ->
+            java.nio.file.Files.move(source.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            Unit
+        }, { indexReads++ })
+        val wrap = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
+        repository.initializeNewVault(dek, wrap.iv + wrap.doFinal(dek))
+        val prompt = Any()
+        val wrongPrompt = prepare(repository, VaultRepository.AutomaticWriteMode.CREATE, "one".toByteArray(), prompt)
+        assertEquals(VaultRepository.AutomaticWriteResult.NOT_SAVED,
+            repository.finishAutomaticWrite(wrongPrompt, Any(), wrongPrompt.cipher, { _, _ -> true }))
+        val revoked = prepare(repository, VaultRepository.AutomaticWriteMode.CREATE, "two".toByteArray(), prompt)
+        assertEquals(VaultRepository.AutomaticWriteResult.NOT_SAVED,
+            repository.finishAutomaticWrite(revoked, prompt, revoked.cipher, { _, _ -> false }))
+        val wrongCipher = prepare(repository, VaultRepository.AutomaticWriteMode.CREATE, "three".toByteArray(), prompt)
+        val another = prepare(repository, VaultRepository.AutomaticWriteMode.CREATE, "four".toByteArray(), prompt)
+        assertEquals(VaultRepository.AutomaticWriteResult.NOT_SAVED,
+            repository.finishAutomaticWrite(wrongCipher, prompt, another.cipher, { _, _ -> true }))
+        assertEquals(0, indexReads)
+        assertEquals(VaultRepository.AutomaticWriteResult.DONE,
+            repository.finishAutomaticWrite(another, prompt, another.cipher, { _, _ -> true }))
+        assertEquals(1, indexReads)
+    }
 }
