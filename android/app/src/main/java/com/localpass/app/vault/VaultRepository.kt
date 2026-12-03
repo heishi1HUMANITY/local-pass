@@ -66,11 +66,23 @@ class VaultRepository(private val vaultDir: File) {
     private val legacyIndex = File(vaultDir, "vault_index.enc")
 
     private data class StoredEntry(val metadata: VaultEntryMetadata, val ciphertext: ByteArray)
+    private var generation = 0L
     private var unlockedDek: ByteArray? = null
     private var unlockedEntries = emptyList<StoredEntry>()
 
     init {
         require(vaultDir.isDirectory || vaultDir.mkdirs()) { "Unable to create vault directory" }
+    }
+
+    @Synchronized
+    fun currentGeneration(): Long = generation
+
+    /** Source cancellation and revocation must take this authority before changing their state. */
+    @Synchronized
+    fun <T> withWriterAuthority(action: () -> T): T = action()
+
+    private fun checkGeneration(expected: Long) {
+        check(expected == generation) { "Vault draft is stale" }
     }
 
     @Synchronized
@@ -91,6 +103,7 @@ class VaultRepository(private val vaultDir: File) {
         require(dek.size == VaultCrypto.KEY_SIZE_BYTES) { "Invalid DEK size" }
         check(!isInitialized()) { "Vault already initialized" }
         writeVault(dek, DeviceWrap(wrappedDek), emptyList())
+        generation++
         lock()
         unlockedDek = dek.copyOf()
     }
@@ -127,8 +140,10 @@ class VaultRepository(private val vaultDir: File) {
         allowSubdomains: Boolean = false,
         allowDevLocalhost: Boolean = false,
         entryId: String = UUID.randomUUID().toString(),
-        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        expectedGeneration: Long
     ): VaultEntryMetadata {
+        checkGeneration(expectedGeneration)
         val dek = unlockedDek ?: error("Vault is locked")
         validateEntryId(entryId)
         val canonical = requireCanonicalOrigin(rawOrigin, allowDevLocalhost)
@@ -138,7 +153,11 @@ class VaultRepository(private val vaultDir: File) {
             existing?.metadata?.createdAt ?: nowEpochSec, nowEpochSec,
             existing?.metadata?.nativeAppBinding?.takeIf { existing.metadata.canonicalOrigin == canonical }
         )
-        val entry = encryptEntry(dek, metadata, VaultEntrySecret(username, secret, totpSecret))
+        val previous = existing?.let { decryptStoredSecret(dek, it) }
+        val history = previous?.takeIf {
+            existing.metadata.canonicalOrigin == canonical && it.credential.username == username && it.credential.secret == secret
+        }?.history ?: PasswordHistory()
+        val entry = encryptEntry(dek, metadata, VaultEntrySecret(username, secret, totpSecret), history)
         val updated = if (existing == null) unlockedEntries + entry else
             unlockedEntries.map { if (it.metadata.entryId == entryId) entry else it }
         persistEntries(dek, updated)
@@ -146,7 +165,8 @@ class VaultRepository(private val vaultDir: File) {
     }
 
     @Synchronized
-    fun setNativeAppBinding(entryId: String, binding: NativeAppBinding?) {
+    fun setNativeAppBinding(entryId: String, binding: NativeAppBinding?, expectedGeneration: Long) {
+        checkGeneration(expectedGeneration)
         val dek = unlockedDek ?: error("Vault is locked")
         require(unlockedEntries.any { it.metadata.entryId == entryId }) { "Unknown vault entry" }
         persistEntries(dek, unlockedEntries.map {
@@ -164,7 +184,8 @@ class VaultRepository(private val vaultDir: File) {
             ?.let { decryptEntry(dek, it) }?.let { NativeFillCredential(it.username, it.secret) }
 
     @Synchronized
-    fun deleteEntry(entryId: String): Boolean {
+    fun deleteEntry(entryId: String, expectedGeneration: Long): Boolean {
+        checkGeneration(expectedGeneration)
         val dek = unlockedDek ?: error("Vault is locked")
         val updated = unlockedEntries.filterNot { it.metadata.entryId == entryId }
         if (updated.size == unlockedEntries.size) return false
@@ -209,7 +230,12 @@ class VaultRepository(private val vaultDir: File) {
         }.sortedBy { it.metadata.canonicalOrigin != requestOrigin.canonicalString }
     }
 
-    private fun decryptEntry(dek: ByteArray, entry: StoredEntry): VaultEntrySecret {
+    private data class StoredSecret(val credential: VaultEntrySecret, val history: PasswordHistory)
+
+    private fun decryptEntry(dek: ByteArray, entry: StoredEntry): VaultEntrySecret =
+        decryptStoredSecret(dek, entry).credential
+
+    private fun decryptStoredSecret(dek: ByteArray, entry: StoredEntry): StoredSecret {
         val metadata = entry.metadata
         val plain = VaultCrypto.decryptEntry(dek, metadata.entryId, metadata.canonicalOrigin, entry.ciphertext)
         return try {
@@ -219,9 +245,9 @@ class VaultRepository(private val vaultDir: File) {
         }
     }
 
-    private fun encryptEntry(dek: ByteArray, meta: VaultEntryMetadata, secret: VaultEntrySecret): StoredEntry {
+    private fun encryptEntry(dek: ByteArray, meta: VaultEntryMetadata, secret: VaultEntrySecret, history: PasswordHistory = PasswordHistory()): StoredEntry {
         secret.totpSecret?.let { decodeBase32(it).zeroize() }
-        val plain = encodeEntrySecretCbor(secret)
+        val plain = encodeEntrySecretCbor(secret, history)
         return try {
             StoredEntry(meta, VaultCrypto.encryptEntry(dek, meta.entryId, meta.canonicalOrigin, plain))
         } finally {
@@ -246,7 +272,8 @@ class VaultRepository(private val vaultDir: File) {
     }
 
     @Synchronized
-    fun importSnapshot(snapshot: BackupVaultSnapshot, merge: Boolean = false): Int {
+    fun importSnapshot(snapshot: BackupVaultSnapshot, merge: Boolean = false, expectedGeneration: Long): Int {
+        checkGeneration(expectedGeneration)
         val dek = unlockedDek ?: error("Vault must be unlocked to import backup")
         val imported = encryptSnapshot(dek, snapshot)
         val updated = if (merge) {
@@ -267,8 +294,10 @@ class VaultRepository(private val vaultDir: File) {
         expectedWrap: DeviceWrap,
         snapshot: BackupVaultSnapshot,
         dek: ByteArray,
+        expectedGeneration: Long,
         wrapDek: (ByteArray) -> DeviceWrap
     ): Int {
+        checkGeneration(expectedGeneration)
         require(dek.size == VaultCrypto.KEY_SIZE_BYTES) { "Invalid DEK size" }
         val current = checkNotNull(readDeviceWrap())
         check(current.keyId == expectedWrap.keyId && current.bytes.contentEquals(expectedWrap.bytes)) {
@@ -278,6 +307,7 @@ class VaultRepository(private val vaultDir: File) {
         val replacement = wrapDek(dek)
         require(replacement.keyId != null && replacement.keyId != current.keyId) { "Recovery requires a fresh key" }
         writeVault(dek, replacement, imported.values.toList())
+        generation++
         lock()
         return imported.size
     }
@@ -369,6 +399,7 @@ class VaultRepository(private val vaultDir: File) {
     private fun persistEntries(dek: ByteArray, entries: List<StoredEntry>) {
         writeVault(dek, checkNotNull(readDeviceWrap()), entries)
         unlockedEntries = entries
+        generation++
     }
 
     private fun writeVault(dek: ByteArray, wrap: DeviceWrap, entries: List<StoredEntry>) {
@@ -470,10 +501,13 @@ class VaultRepository(private val vaultDir: File) {
         }.also { entries -> require(entries.map { it.metadata.entryId }.toSet().size == entries.size) { "Duplicate vault entry ID" } }
     }
 
-    private fun encodeEntrySecretCbor(sec: VaultEntrySecret): ByteArray {
+    private fun encodeEntrySecretCbor(sec: VaultEntrySecret, history: PasswordHistory): ByteArray {
         val map = CborMap().apply {
             put(UnicodeString("username"), UnicodeString(sec.username))
             put(UnicodeString("secret"), UnicodeString(sec.secret))
+            if (history.pinned != null || history.recent.isNotEmpty()) {
+                put(UnicodeString("password_history"), ByteString(history.encode()))
+            }
             if (sec.totpSecret != null) {
                 put(UnicodeString("totp_secret"), UnicodeString(sec.totpSecret))
             }
@@ -483,15 +517,19 @@ class VaultRepository(private val vaultDir: File) {
         return baos.toByteArray()
     }
 
-    private fun decodeEntrySecretCbor(bytes: ByteArray): VaultEntrySecret {
+    private fun decodeEntrySecretCbor(bytes: ByteArray): StoredSecret {
         val items = CborDecoder.decode(bytes)
         require(items.size == 1 && items[0] is CborMap) { "Invalid entry secret CBOR" }
         val map = items[0] as CborMap
         val totpItem = map.get(UnicodeString("totp_secret")) as? UnicodeString
-        return VaultEntrySecret(
-            username = (map.get(UnicodeString("username")) as UnicodeString).string,
-            secret = (map.get(UnicodeString("secret")) as UnicodeString).string,
-            totpSecret = totpItem?.string
+        return StoredSecret(
+            VaultEntrySecret(
+                username = (map.get(UnicodeString("username")) as UnicodeString).string,
+                secret = (map.get(UnicodeString("secret")) as UnicodeString).string,
+                totpSecret = totpItem?.string
+            ),
+            (map.get(UnicodeString("password_history")) as? ByteString)?.bytes?.let(PasswordHistory::decode)
+                ?: PasswordHistory()
         )
     }
 
