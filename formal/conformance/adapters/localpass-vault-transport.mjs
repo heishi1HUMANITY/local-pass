@@ -11,7 +11,7 @@ function tlaBool(val) {
   return val ? "TRUE" : "FALSE";
 }
 
-function buildSpec({ model, moduleId, invariants = ["TypeOK"], steps }) {
+function buildSpec({ model, moduleId, constants = [], invariants = ["TypeOK"], steps }) {
   const n = steps.length;
   const stepBlocks = steps.map((s) => s.block);
   const stepDescriptions = steps.map((s) => s.desc);
@@ -40,9 +40,14 @@ ${nextCases}
 ====
 `;
 
+  const constantsBlock =
+    constants.length > 0
+      ? `CONSTANTS\n${constants.map((c) => `    ${c}`).join("\n")}\n`
+      : "";
+
   const cfgContent = `INIT TraceInit
 NEXT TraceNext
-INVARIANTS
+${constantsBlock}INVARIANTS
 ${invariants.map((inv) => `    ${inv}`).join("\n")}
 `;
 
@@ -103,7 +108,13 @@ export const localPassVaultAdapter = {
         .join("\n");
       return { block: `Step_${idx} ==\n${body}`, desc: `${ev.action} (${ev.decision})` };
     });
-    return buildSpec({ model: this.model, moduleId, invariants: this.invariants, steps });
+    return buildSpec({
+      model: this.model,
+      moduleId,
+      constants: ['Values = {"v1", "v2"}', 'Keys = {"k1", "k2"}', "MaxClock = 3", "MaxGen = 3"],
+      invariants: this.invariants,
+      steps,
+    });
   },
 };
 
@@ -146,7 +157,13 @@ export const localPassBackupAdapter = {
         .join("\n");
       return { block: `Step_${idx} ==\n${body}`, desc: `${ev.action} (${ev.decision})` };
     });
-    return buildSpec({ model: this.model, moduleId, invariants: this.invariants, steps });
+    return buildSpec({
+      model: this.model,
+      moduleId,
+      constants: ['BackupValues = {"b1", "b2"}', "MaxEpoch = 3", "MaxGen = 3"],
+      invariants: this.invariants,
+      steps,
+    });
   },
 };
 
@@ -159,13 +176,13 @@ export const localPassTransportAdapter = {
       const clauses = [];
       switch (ev.action) {
         case "MdnsDiscover":
-          clauses.push(`MdnsDiscover(${tlaStr(params.endpoint ?? "ep1")})`);
+          clauses.push(`MdnsDiscover(${tlaStr(params.endpoint ?? "lan_local")})`);
           break;
         case "SelectEndpoint":
-          clauses.push(`SelectEndpoint(${tlaStr(params.endpoint ?? "ep1")})`);
+          clauses.push(`SelectEndpoint(${tlaStr(params.endpoint ?? "lan_local")})`);
           break;
         case "SendDemux":
-          clauses.push(`SendDemux(${tlaStr(params.kind ?? "control")})`);
+          clauses.push(`SendDemux(${tlaStr(params.kind ?? "pairing")})`);
           break;
         case "AdmitFrame":
           clauses.push(`AdmitFrame(${tlaBool(Boolean(params.validLen ?? true))})`);
@@ -186,6 +203,16 @@ export const localPassTransportAdapter = {
         .join("\n");
       return { block: `Step_${idx} ==\n${body}`, desc: `${ev.action} (${ev.decision})` };
     });
-    return buildSpec({ model: this.model, moduleId, invariants: this.invariants, steps });
+    return buildSpec({
+      model: this.model,
+      moduleId,
+      constants: [
+        'Endpoints = {"lan_local", "lan_routable", "ble"}',
+        'DemuxKinds = {"pairing", "session", "save"}',
+        "MaxSeq = 2",
+      ],
+      invariants: this.invariants,
+      steps,
+    });
   },
 };

@@ -47,6 +47,21 @@ ${invariants.map((inv) => `    ${inv}`).join("\n")}
   return { tlaContent, cfgContent, stepDescriptions };
 }
 
+const AUTOFILL_ORIGIN_MAP = {
+  "origin-bank": "https://bank.example",
+  "bank.example": "https://bank.example",
+  "origin-other": "https://other.example",
+  "origin-phish": "https://other.example",
+  "other.example": "https://other.example",
+};
+
+function toAutofillOrigin(raw, fallback = "https://bank.example") {
+  if (!raw) return fallback;
+  if (AUTOFILL_ORIGIN_MAP[raw]) return AUTOFILL_ORIGIN_MAP[raw];
+  if (raw.startsWith("https://") || raw.startsWith("http://")) return raw;
+  return `https://${raw}.example`;
+}
+
 export const localPassAutofillAdapter = {
   model: "LocalPassAutofill",
   invariants: ["TypeOK"],
@@ -58,7 +73,7 @@ export const localPassAutofillAdapter = {
       switch (ev.action) {
         case "StartFillRequest":
           clauses.push(
-            `StartFillRequest(${toNumericId(ids.reqId, 1)}, ${tlaStr(ids.originId ?? "origin-bank")}, ${tlaStr(params.credentialKind ?? "login")})`
+            `StartFillRequest(${toNumericId(ids.reqId, 1)}, ${tlaStr(toAutofillOrigin(ids.originId, "https://bank.example"))}, ${tlaStr(params.credentialKind ?? "login")})`
           );
           break;
         case "PhoneApprove":
@@ -86,7 +101,7 @@ export const localPassAutofillAdapter = {
           clauses.push(`ChangeTab(${tlaStr(ids.targetId ?? "tab2")})`);
           break;
         case "ChangeOrigin":
-          clauses.push(`ChangeOrigin(${tlaStr(ids.originId ?? "origin-phish")})`);
+          clauses.push(`ChangeOrigin(${tlaStr(toAutofillOrigin(ids.originId, "https://other.example"))})`);
           break;
         case "ChangeFrame":
           clauses.push(`ChangeFrame(${tlaStr(ids.frameId ?? "frame2")})`);
@@ -115,6 +130,39 @@ export const localPassAutofillAdapter = {
   },
 };
 
+const ORIGIN_REPLAY_ORIGIN_MAP = {
+  "origin-bank": "https://bank.example",
+  "bank.example": "https://bank.example",
+  "origin-app-bank": "https://app.bank.example",
+  "app.bank.example": "https://app.bank.example",
+  "origin-other": "https://evilbank.example",
+  "origin-phish": "https://evilbank.example",
+  "origin-evil": "https://evilbank.example",
+  "evilbank.example": "https://evilbank.example",
+  "origin-bank-8443": "https://bank.example:8443",
+  "origin-idn": "https://xn--bcher-kva.example",
+  "origin-localhost": "http://localhost",
+  "origin-http": "http://bank.example",
+  "origin-lan": "http://lan-ip",
+  "origin-invalid": "untrusted",
+  "origin-untrusted": "untrusted",
+  untrusted: "untrusted",
+};
+
+function toTlaOrigin(raw, fallback = "https://bank.example") {
+  if (!raw) return fallback;
+  if (ORIGIN_REPLAY_ORIGIN_MAP[raw]) return ORIGIN_REPLAY_ORIGIN_MAP[raw];
+  if (raw.startsWith("https://") || raw.startsWith("http://")) return raw;
+  return `https://${raw}.example`;
+}
+
+function toTlaPeer(raw, fallback = "paired1") {
+  if (!raw) return fallback;
+  if (raw === "pc1" || raw === "paired1") return "paired1";
+  if (raw === "attacker" || raw === "unpaired") return "unpaired";
+  return raw;
+}
+
 export const localPassOriginReplayAdapter = {
   model: "LocalPassOriginReplay",
   invariants: ["TypeOK"],
@@ -124,14 +172,17 @@ export const localPassOriginReplayAdapter = {
       const params = ev.params ?? {};
       const clauses = [];
       switch (ev.action) {
-        case "AdmitRequest":
+        case "AdmitRequest": {
+          const origin = toTlaOrigin(ids.originId, "https://bank.example");
+          const topOrigin = toTlaOrigin(ids.targetId ?? ids.frameId, origin);
           clauses.push(
-            `AdmitRequest(${tlaStr(ids.peerId ?? "pc1")}, ${tlaBool(Boolean(params.noiseAuth ?? true))}, ${toNumericId(ids.reqId, 1)}, ${ev.logicalTime}, ${tlaStr(ids.originId ?? "origin-bank")}, ${tlaStr(ids.targetId ?? ids.originId ?? "origin-bank")})`
+            `AdmitRequest(${tlaStr(toTlaPeer(ids.peerId, "paired1"))}, ${tlaBool(Boolean(params.noiseAuth ?? true))}, ${toNumericId(ids.reqId, 1)}, ${ev.logicalTime}, ${tlaStr(origin)}, ${tlaStr(topOrigin)})`
           );
           break;
+        }
         case "BiometricApprove":
           clauses.push(
-            `BiometricApprove(${tlaStr(params.entryOrigin ?? ids.originId ?? "origin-bank")}, ${tlaBool(Boolean(params.allowSubdomains ?? false))})`
+            `BiometricApprove(${tlaStr(toTlaOrigin(params.entryOrigin ?? ids.originId, "https://bank.example"))}, ${tlaBool(Boolean(params.allowSubdomains ?? false))})`
           );
           break;
         case "BiometricDeny":

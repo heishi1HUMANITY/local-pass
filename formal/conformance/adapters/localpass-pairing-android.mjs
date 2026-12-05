@@ -10,7 +10,14 @@ function tlaBool(val) {
   return val ? "TRUE" : "FALSE";
 }
 
-function buildSpec({ model, moduleId, invariants = ["TypeOK"], steps }) {
+function toAppId(raw, fallback = "appA") {
+  if (!raw) return fallback;
+  if (raw === "app1" || raw === "app-a") return "appA";
+  if (raw === "app2" || raw === "app-b") return "appB";
+  return raw;
+}
+
+function buildSpec({ model, moduleId, constants = [], invariants = ["TypeOK"], steps }) {
   const n = steps.length;
   const stepBlocks = steps.map((s) => s.block);
   const stepDescriptions = steps.map((s) => s.desc);
@@ -39,9 +46,14 @@ ${nextCases}
 ====
 `;
 
+  const constantsBlock =
+    constants.length > 0
+      ? `CONSTANTS\n${constants.map((c) => `    ${c}`).join("\n")}\n`
+      : "";
+
   const cfgContent = `INIT TraceInit
 NEXT TraceNext
-INVARIANTS
+${constantsBlock}INVARIANTS
 ${invariants.map((inv) => `    ${inv}`).join("\n")}
 `;
 
@@ -109,7 +121,13 @@ export const localPassPairingAdapter = {
         .join("\n");
       return { block: `Step_${idx} ==\n${body}`, desc: `${ev.action} (${ev.decision})` };
     });
-    return buildSpec({ model: this.model, moduleId, invariants: this.invariants, steps });
+    return buildSpec({
+      model: this.model,
+      moduleId,
+      constants: ["MaxClock = 4", "MaxSessions = 2", "PairTtl = 2"],
+      invariants: this.invariants,
+      steps,
+    });
   },
 };
 
@@ -126,7 +144,7 @@ export const localPassAndroidAutofillAdapter = {
           clauses.push("TickClock");
           break;
         case "ChangeTargetApp":
-          clauses.push(`ChangeTargetApp(${tlaStr(ids.appId ?? "app1")})`);
+          clauses.push(`ChangeTargetApp(${tlaStr(toAppId(ids.appId, "appA"))})`);
           break;
         case "ChangeTargetCert":
           clauses.push(`ChangeTargetCert(${tlaStr(params.cert ?? "cert1")})`);
@@ -139,7 +157,7 @@ export const localPassAndroidAutofillAdapter = {
           break;
         case "ReceiveFillRequest":
           clauses.push(
-            `ReceiveFillRequest(${tlaStr(ids.appId ?? "app1")}, ${tlaStr(params.cert ?? "cert1")}, ${tlaStr(ids.targetId ?? "fields1")})`
+            `ReceiveFillRequest(${tlaStr(toAppId(ids.appId, "appA"))}, ${tlaStr(params.cert ?? "cert1")}, ${tlaStr(ids.targetId ?? "fields1")})`
           );
           break;
         case "LaunchFillActivity":
@@ -168,6 +186,20 @@ export const localPassAndroidAutofillAdapter = {
         .join("\n");
       return { block: `Step_${idx} ==\n${body}`, desc: `${ev.action} (${ev.decision})` };
     });
-    return buildSpec({ model: this.model, moduleId, invariants: this.invariants, steps });
+    return buildSpec({
+      model: this.model,
+      moduleId,
+      constants: [
+        'AppIds = {"appA", "appB"}',
+        'Certs = {"cert1", "cert2"}',
+        'FieldIds = {"fields1", "fields2"}',
+        "MaxClock = 3",
+        "MaxRequests = 1",
+        "RequestTtl = 1",
+        "MaxWrapEpoch = 2",
+      ],
+      invariants: this.invariants,
+      steps,
+    });
   },
 };
