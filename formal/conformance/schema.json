@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localpass.invalid/schemas/conformance-trace/1.0.0",
+  "title": "LocalPass Canonical Conformance Trace",
+  "description": "Versioned canonical trace format for bidirectional TLA+ and implementation conformance checking. Contains only synthetic identifiers and non-secret state metadata.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "traceId", "model", "feature", "events"],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "traceId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9._:-]{1,96}$"
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^LocalPass[A-Za-z0-9]+$"
+    },
+    "feature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,64}$"
+    },
+    "initialState": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null", "array", "object"]
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null", "array", "object"]
+      }
+    },
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/TraceEvent"
+      }
+    }
+  },
+  "$defs": {
+    "SyntheticId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9._:-]{1,64}$"
+    },
+    "SyntheticIds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reqId": { "$ref": "#/$defs/SyntheticId" },
+        "targetId": { "$ref": "#/$defs/SyntheticId" },
+        "accountId": { "$ref": "#/$defs/SyntheticId" },
+        "peerId": { "$ref": "#/$defs/SyntheticId" },
+        "sessionId": { "$ref": "#/$defs/SyntheticId" },
+        "originId": { "$ref": "#/$defs/SyntheticId" },
+        "appId": { "$ref": "#/$defs/SyntheticId" },
+        "frameId": { "$ref": "#/$defs/SyntheticId" }
+      }
+    },
+    "TraceEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "decision", "logicalTime"],
+      "properties": {
+        "step": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "action": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny",
+            "accept",
+            "reject",
+            "timeout",
+            "cancel",
+            "complete",
+            "abort",
+            "noop",
+            "error",
+            "reset"
+          ]
+        },
+        "logicalTime": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ids": {
+          "$ref": "#/$defs/SyntheticIds"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["string", "number", "boolean", "null", "array", "object"]
+          }
+        },
+        "expectedState": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["string", "number", "boolean", "null", "array", "object"]
+          }
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["string", "number", "boolean", "null", "array", "object"]
+          }
+        }
+      }
+    }
+  }
+}

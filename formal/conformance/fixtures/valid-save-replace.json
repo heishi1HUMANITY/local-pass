@@ -1,0 +1,63 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-save-replace",
+  "model": "LocalPassPasswordSave",
+  "feature": "password-save",
+  "initialState": {
+    "primaryVaultState": "old"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "Quote",
+      "decision": "allow",
+      "logicalTime": 1,
+      "ids": { "reqId": "1" },
+      "params": { "channel": "pc" },
+      "expectedState": { "phase": "quoted" }
+    },
+    {
+      "step": 1,
+      "action": "Capture",
+      "decision": "allow",
+      "logicalTime": 2,
+      "ids": { "reqId": "1", "accountId": "primary" },
+      "params": { "mode": "replace", "source": "verified", "valueTag": "new1" },
+      "expectedState": { "phase": "candidate" }
+    },
+    {
+      "step": 2,
+      "action": "ConfirmServiceSuccess",
+      "decision": "accept",
+      "logicalTime": 3,
+      "ids": { "reqId": "1" },
+      "expectedState": { "phase": "review" }
+    },
+    {
+      "step": 3,
+      "action": "Biometric",
+      "decision": "allow",
+      "logicalTime": 4,
+      "ids": { "reqId": "1" },
+      "params": { "approvedReqId": "1", "biometricApproved": true },
+      "expectedState": { "phase": "ready" }
+    },
+    {
+      "step": 4,
+      "action": "Commit",
+      "decision": "complete",
+      "logicalTime": 5,
+      "ids": { "reqId": "1" },
+      "expectedState": { "phase": "awaitingAck", "head": 1 }
+    },
+    {
+      "step": 5,
+      "action": "Receipt",
+      "decision": "complete",
+      "logicalTime": 6,
+      "ids": { "reqId": "1" },
+      "params": { "nextPhase": "reported" },
+      "expectedState": { "phase": "reported" }
+    }
+  ]
+}

@@ -1,0 +1,511 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { validateHygiene } from "./hygiene.mjs";
+import { SCHEMA_VERSION, validateSchema } from "./schema.mjs";
+import { checkTrace } from "./trace-checker.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const SCENARIOS_DIR = path.join(__dirname, "scenarios");
+
+/**
+ * Built-in bounded scenario blueprints derived from the TLA+ models.
+ * Every scenario is verified against TLC before being exported.
+ */
+function buildBlueprintScenarios() {
+  return [
+    {
+      model: "LocalPassProtocol",
+      feature: "core-protocol",
+      scenarios: [
+        {
+          scenarioId: "proto-success-biometric-fill",
+          category: "success",
+          description: "Paired peer sends valid fill request, user approves with biometric, credential delivered within 5000ms TTL.",
+          trace: {
+            schemaVersion: SCHEMA_VERSION,
+            traceId: "scen-proto-success-01",
+            model: "LocalPassProtocol",
+            feature: "core-protocol",
+            events: [
+              {
+                step: 0,
+                action: "SendFillRequest",
+                decision: "allow",
+                logicalTime: 1,
+                ids: {
+                  peerId: "pc1",
+                  reqId: "1",
+                  originId: "origin-bank",
+                  targetId: "origin-bank",
+                },
+                expectedState: { pendingReq: "active" },
+              },
+              {
+                step: 1,
+                action: "PhoneBiometricApprove",
+                decision: "complete",
+                logicalTime: 2,
+                ids: {
+                  peerId: "pc1",
+                  reqId: "1",
+                  originId: "origin-bank",
+                  targetId: "origin-bank",
+                },
+                params: { biometricApproved: true, ttlMs: 5000 },
+                expectedState: { deliveredCount: 1, pendingReq: "none", vaultLocked: true },
+              },
+            ],
+          },
+        },
+        {
+          scenarioId: "proto-refusal-replay-and-deny",
+          category: "refusal",
+          description: "Paired peer request is denied by user on Phone, and subsequent Dolev-Yao replay is rejected by ReplayGuard.",
+          trace: {
+            schemaVersion: SCHEMA_VERSION,
+            traceId: "scen-proto-refusal-01",
+            model: "LocalPassProtocol",
+            feature: "core-protocol",
+            events: [
+              {
+                step: 0,
+                action: "SendFillRequest",
+                decision: "allow",
+                logicalTime: 1,
+                ids: {
+                  peerId: "pc1",
+                  reqId: "1",
+                  originId: "origin-bank",
+                  targetId: "origin-bank",
+                },
+              },
+              {
+                step: 1,
+                action: "PhoneDeny",
+                decision: "deny",
+                logicalTime: 2,
+                ids: { peerId: "pc1", reqId: "1" },
+                expectedState: { deliveredCount: 0, pendingReq: "none", vaultLocked: true },
+              },
+              {
+                step: 2,
+                action: "AttackerReplay",
+                decision: "reject",
+                logicalTime: 3,
+                ids: { peerId: "pc1", reqId: "1" },
+                expectedState: { deliveredCount: 0, pendingReq: "none" },
+              },
+            ],
+          },
+        },
+        {
+          scenarioId: "proto-target-change-cross-origin",
+          category: "target-change",
+          description: "Cross-origin iframe / target mismatch request is rejected before reaching pending approval.",
+          trace: {
+            schemaVersion: SCHEMA_VERSION,
+            traceId: "scen-proto-target-01",
+            model: "LocalPassProtocol",
+            feature: "core-protocol",
+            events: [
+              {
+                step: 0,
+                action: "SendFillRequest",
+                decision: "reject",
+                logicalTime: 1,
+                ids: {
+                  peerId: "pc1",
+                  reqId: "1",
+                  originId: "origin-bank",
+                  targetId: "origin-phish",
+                },
+                expectedState: { pendingReq: "none", deliveredCount: 0 },
+              },
+            ],
+          },
+        },
+      ],
+    },
+    {
+      model: "LocalPassPasswordSave",
+      feature: "password-save",
+      scenarios: [
+        {
+          scenarioId: "save-success-replace",
+          category: "success",
+          description: "Verified password save quote, capture, service confirm, biometric grant, commit, and receipt.",
+          trace: {
+            schemaVersion: SCHEMA_VERSION,
+            traceId: "scen-save-success-01",
+            model: "LocalPassPasswordSave",
+            feature: "password-save",
+            initialState: { primaryVaultState: "old" },
+            events: [
+              {
+                step: 0,
+                action: "Quote",
+                decision: "allow",
+                logicalTime: 1,
+                ids: { reqId: "1" },
+                params: { channel: "pc" },
+                expectedState: { phase: "quoted" },
+              },
+              {
+                step: 1,
+                action: "Capture",
+                decision: "allow",
+                logicalTime: 2,
+                ids: { reqId: "1", accountId: "primary" },
+                params: { mode: "replace", source: "verified", valueTag: "new1" },
+                expectedState: { phase: "candidate" },
+              },
+              {
+                step: 2,
+                action: "ConfirmServiceSuccess",
+                decision: "accept",
+                logicalTime: 3,
+                ids: { reqId: "1" },
+                expectedState: { phase: "review" },
+              },
+              {
+                step: 3,
+                action: "Biometric",
+                decision: "allow",
+                logicalTime: 4,
+                ids: { reqId: "1" },
+                params: { approvedReqId: "1", biometricApproved: true },
+                expectedState: { phase: "ready" },
+              },
+              {
+                step: 4,
+                action: "Commit",
+                decision: "complete",
+                logicalTime: 5,
+                ids: { reqId: "1" },
+                expectedState: { phase: "awaitingAck", head: 1 },
+              },
+              {
+                step: 5,
+                action: "Receipt",
+                decision: "complete",
+                logicalTime: 6,
+                ids: { reqId: "1" },
+                params: { nextPhase: "reported" },
+                expectedState: { phase: "reported" },
+              },
+            ],
+          },
+        },
+        {
+          scenarioId: "save-cancellation-owner",
+          category: "cancellation",
+          description: "Owner cancels PC save operation before commit; grant is cleared and phase becomes cancelled.",
+          trace: {
+            schemaVersion: SCHEMA_VERSION,
+            traceId: "scen-save-cancel-01",
+            model: "LocalPassPasswordSave",
+            feature: "password-save",
+            initialState: { primaryVaultState: "old" },
+            events: [
+              {
+                step: 0,
+                action: "Quote",
+                decision: "allow",
+                logicalTime: 1,
+                ids: { reqId: "1" },
+                params: { channel: "pc" },
+              },
+              {
+                step: 1,
+                action: "Capture",
+                decision: "allow",
+                logicalTime: 2,
+                ids: { reqId: "1", accountId: "primary" },
+                params: { mode: "replace", source: "verified", valueTag: "new1" },
+              },
+              {
+                step: 2,
+                action: "Cancel",
+                decision: "cancel",
+                logicalTime: 3,
+                ids: { reqId: "1" },
+                params: { isOwner: true },
+                expectedState: { phase: "cancelled" },
+              },
+            ],
+          },
+        },
+      ],
+    },
+    {
+      model: "LocalPassPasswordSaveIngress",
+      feature: "password-save-ingress",
+      scenarios: [
+        {
+          scenarioId: "ingress-timeout-ttl-expiry",
+          category: "timeout",
+          description: "Staged PC save secret expires after 5 logical ticks and subsequent delivery is rejected.",
+          trace: {
+            schemaVersion: SCHEMA_VERSION,
+            traceId: "scen-ingress-timeout-01",
+            model: "LocalPassPasswordSaveIngress",
+            feature: "password-save-ingress",
+            events: [
+              { step: 0, action: "Enable", decision: "allow", logicalTime: 1 },
+              { step: 1, action: "Arm", decision: "allow", logicalTime: 2, params: { gesture: true } },
+              { step: 2, action: "Capture", decision: "allow", logicalTime: 3 },
+              { step: 3, action: "Tick", decision: "noop", logicalTime: 4 },
+              { step: 4, action: "Tick", decision: "noop", logicalTime: 5 },
+              { step: 5, action: "Tick", decision: "noop", logicalTime: 6 },
+              { step: 6, action: "Tick", decision: "noop", logicalTime: 7 },
+              {
+                step: 7,
+                action: "Tick",
+                decision: "timeout",
+                logicalTime: 8,
+                expectedState: { phase: "closed" },
+              },
+              {
+                step: 8,
+                action: "Deliver",
+                decision: "reject",
+                logicalTime: 9,
+                expectedState: { phase: "closed" },
+              },
+            ],
+          },
+        },
+      ],
+    },
+  ];
+}
+
+/**
+ * Derive bounded scenarios, verify each one against TLC v1.7.4, and optionally
+ * write canonical bundles under formal/conformance/scenarios/.
+ */
+export function deriveAndVerifyScenarios(options = {}) {
+  const writeFiles = options.writeFiles !== false;
+  const outDir = options.outDir ?? SCENARIOS_DIR;
+  const formalDir = options.formalDir;
+  const blueprints = buildBlueprintScenarios();
+  const bundles = [];
+
+  if (writeFiles) {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+
+  for (const group of blueprints) {
+    const verifiedScenarios = [];
+    for (const sc of group.scenarios) {
+      const schemaRes = validateSchema(sc.trace);
+      if (!schemaRes.ok) {
+        throw new Error(
+          `Scenario "${sc.scenarioId}" failed schema validation: ${schemaRes.errors[0].message}`
+        );
+      }
+      const hygieneRes = validateHygiene(sc.trace);
+      if (!hygieneRes.ok) {
+        throw new Error(
+          `Scenario "${sc.scenarioId}" failed hygiene validation: ${hygieneRes.violations[0].message}`
+        );
+      }
+      const tlcRes = checkTrace(sc.trace, { formalDir });
+      if (!tlcRes.ok) {
+        throw new Error(
+          `Scenario "${sc.scenarioId}" is not a valid ${group.model} trace: ${tlcRes.summary}`
+        );
+      }
+      verifiedScenarios.push({
+        scenarioId: sc.scenarioId,
+        category: sc.category,
+        description: sc.description,
+        tlcStatesGenerated: tlcRes.tlcStats?.statesGenerated ?? null,
+        trace: sc.trace,
+        expectedOutcomes: sc.trace.events.map((ev, idx) => ({
+          step: idx,
+          action: ev.action,
+          expectedDecision: ev.decision,
+          expectedState: ev.expectedState ?? null,
+        })),
+      });
+    }
+
+    const bundle = {
+      schemaVersion: SCHEMA_VERSION,
+      model: group.model,
+      feature: group.feature,
+      tlcVerified: true,
+      scenarios: verifiedScenarios,
+    };
+    bundles.push(bundle);
+
+    if (writeFiles) {
+      const outPath = path.join(outDir, `${group.model}.scenarios.json`);
+      fs.writeFileSync(outPath, JSON.stringify(bundle, null, 2) + "\n", "utf8");
+    }
+  }
+
+  return bundles;
+}
+
+/**
+ * Create a command-based pluggable implementation runner (for Rust, Extension, or Android).
+ * The external command receives the scenario JSON via stdin and must output JSON:
+ * { steps: [{ step, action, decision, state? }] }.
+ */
+export function createCommandRunner({ target, command, args = [], cwd }) {
+  return {
+    target,
+    execute(scenario) {
+      const res = spawnSync(command, args, {
+        cwd,
+        input: JSON.stringify(scenario.trace),
+        encoding: "utf8",
+        timeout: 30000,
+      });
+      if (res.error || res.status !== 0) {
+        throw new Error(
+          `Runner "${target}" failed (exit=${res.status}): ${res.error?.message ?? res.stderr}`
+        );
+      }
+      return JSON.parse(res.stdout);
+    },
+  };
+}
+
+/**
+ * Built-in deterministic reference runner for self-testing and baseline replay.
+ * Optional faultOverride allows testing first-divergence detection.
+ */
+export function createReferenceRunner({ target = "reference", faultOverride = null } = {}) {
+  return {
+    target,
+    execute(scenario) {
+      const steps = scenario.trace.events.map((ev, idx) => {
+        let decision = ev.decision;
+        let state = ev.expectedState ? { ...ev.expectedState } : {};
+        if (faultOverride) {
+          const override = faultOverride(scenario, ev, idx);
+          if (override) {
+            if (override.decision !== undefined) decision = override.decision;
+            if (override.state !== undefined) state = { ...state, ...override.state };
+          }
+        }
+        return {
+          step: idx,
+          action: ev.action,
+          decision,
+          state,
+        };
+      });
+      return { steps };
+    },
+  };
+}
+
+/**
+ * Execute a single TLC-verified scenario against a pluggable implementation runner
+ * and report exact first divergence if any step disagrees.
+ */
+export function runScenario(scenario, runner) {
+  let actual;
+  try {
+    actual = runner.execute(scenario);
+  } catch (err) {
+    return {
+      ok: false,
+      scenarioId: scenario.scenarioId,
+      target: runner.target,
+      divergingStep: 0,
+      expectedDecision: scenario.expectedOutcomes[0]?.expectedDecision ?? null,
+      actualDecision: null,
+      summary: `Runner "${runner.target}" threw an error on "${scenario.scenarioId}": ${err.message}`,
+    };
+  }
+
+  const actualSteps = Array.isArray(actual?.steps) ? actual.steps : [];
+  for (let i = 0; i < scenario.expectedOutcomes.length; i++) {
+    const exp = scenario.expectedOutcomes[i];
+    const act = actualSteps[i];
+    if (!act) {
+      return {
+        ok: false,
+        scenarioId: scenario.scenarioId,
+        target: runner.target,
+        divergingStep: i,
+        expectedDecision: exp.expectedDecision,
+        actualDecision: null,
+        summary: `Runner "${runner.target}" stopped early at step ${i} (${exp.action}) in "${scenario.scenarioId}".`,
+      };
+    }
+    if (act.action !== exp.action || act.decision !== exp.expectedDecision) {
+      return {
+        ok: false,
+        scenarioId: scenario.scenarioId,
+        target: runner.target,
+        divergingStep: i,
+        expectedDecision: exp.expectedDecision,
+        actualDecision: act.decision,
+        summary: `Runner "${runner.target}" diverged at step ${i} (${exp.action}) in "${scenario.scenarioId}": expected decision "${exp.expectedDecision}", got "${act.decision}".`,
+      };
+    }
+    if (exp.expectedState) {
+      for (const [k, v] of Object.entries(exp.expectedState)) {
+        if (act.state?.[k] !== v) {
+          return {
+            ok: false,
+            scenarioId: scenario.scenarioId,
+            target: runner.target,
+            divergingStep: i,
+            expectedDecision: exp.expectedDecision,
+            actualDecision: act.decision,
+            summary: `Runner "${runner.target}" post-state diverged at step ${i} (${exp.action}) on "${k}": expected ${JSON.stringify(v)}, got ${JSON.stringify(act.state?.[k])}.`,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    scenarioId: scenario.scenarioId,
+    target: runner.target,
+    divergingStep: null,
+    expectedDecision: null,
+    actualDecision: null,
+    summary: `Runner "${runner.target}" passed "${scenario.scenarioId}" (${scenario.expectedOutcomes.length} steps).`,
+  };
+}
+
+/**
+ * Run all scenarios in a bundle against a runner.
+ */
+export function runScenarioBundle(bundle, runner) {
+  const results = bundle.scenarios.map((sc) => runScenario(sc, runner));
+  const ok = results.every((r) => r.ok);
+  return {
+    ok,
+    model: bundle.model,
+    target: runner.target,
+    passed: results.filter((r) => r.ok).length,
+    total: results.length,
+    results,
+  };
+}
+
+function isMain() {
+  return process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+}
+
+if (isMain()) {
+  const bundles = deriveAndVerifyScenarios({ writeFiles: true });
+  const runner = createReferenceRunner({ target: "reference" });
+  const reports = bundles.map((b) => runScenarioBundle(b, runner));
+  const allOk = reports.every((r) => r.ok);
+  console.log(JSON.stringify({ ok: allOk, bundles: reports }, null, 2));
+  process.exit(allOk ? 0 : 1);
+}

@@ -1,0 +1,52 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-replay-acceptance",
+  "model": "LocalPassProtocol",
+  "feature": "core-protocol",
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 2,
+    "reason": "Implementation accepted a replayed request ID"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "SendFillRequest",
+      "decision": "allow",
+      "logicalTime": 1,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      }
+    },
+    {
+      "step": 1,
+      "action": "PhoneBiometricApprove",
+      "decision": "complete",
+      "logicalTime": 2,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      },
+      "params": {
+        "biometricApproved": true,
+        "ttlMs": 5000
+      }
+    },
+    {
+      "step": 2,
+      "action": "AttackerReplay",
+      "decision": "allow",
+      "logicalTime": 3,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1"
+      }
+    }
+  ]
+}

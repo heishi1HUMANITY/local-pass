@@ -1,0 +1,49 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-protocol-replay-rejected",
+  "model": "LocalPassProtocol",
+  "feature": "core-protocol",
+  "events": [
+    {
+      "step": 0,
+      "action": "SendFillRequest",
+      "decision": "allow",
+      "logicalTime": 1,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      }
+    },
+    {
+      "step": 1,
+      "action": "PhoneDeny",
+      "decision": "deny",
+      "logicalTime": 2,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1"
+      },
+      "expectedState": {
+        "deliveredCount": 0,
+        "pendingReq": "none",
+        "vaultLocked": true
+      }
+    },
+    {
+      "step": 2,
+      "action": "AttackerReplay",
+      "decision": "reject",
+      "logicalTime": 3,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1"
+      },
+      "expectedState": {
+        "deliveredCount": 0,
+        "pendingReq": "none"
+      }
+    }
+  ]
+}

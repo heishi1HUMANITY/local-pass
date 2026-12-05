@@ -1,0 +1,201 @@
+{
+  "schemaVersion": "1.0.0",
+  "model": "LocalPassProtocol",
+  "feature": "core-protocol",
+  "tlcVerified": true,
+  "scenarios": [
+    {
+      "scenarioId": "proto-success-biometric-fill",
+      "category": "success",
+      "description": "Paired peer sends valid fill request, user approves with biometric, credential delivered within 5000ms TTL.",
+      "tlcStatesGenerated": 4,
+      "trace": {
+        "schemaVersion": "1.0.0",
+        "traceId": "scen-proto-success-01",
+        "model": "LocalPassProtocol",
+        "feature": "core-protocol",
+        "events": [
+          {
+            "step": 0,
+            "action": "SendFillRequest",
+            "decision": "allow",
+            "logicalTime": 1,
+            "ids": {
+              "peerId": "pc1",
+              "reqId": "1",
+              "originId": "origin-bank",
+              "targetId": "origin-bank"
+            },
+            "expectedState": {
+              "pendingReq": "active"
+            }
+          },
+          {
+            "step": 1,
+            "action": "PhoneBiometricApprove",
+            "decision": "complete",
+            "logicalTime": 2,
+            "ids": {
+              "peerId": "pc1",
+              "reqId": "1",
+              "originId": "origin-bank",
+              "targetId": "origin-bank"
+            },
+            "params": {
+              "biometricApproved": true,
+              "ttlMs": 5000
+            },
+            "expectedState": {
+              "deliveredCount": 1,
+              "pendingReq": "none",
+              "vaultLocked": true
+            }
+          }
+        ]
+      },
+      "expectedOutcomes": [
+        {
+          "step": 0,
+          "action": "SendFillRequest",
+          "expectedDecision": "allow",
+          "expectedState": {
+            "pendingReq": "active"
+          }
+        },
+        {
+          "step": 1,
+          "action": "PhoneBiometricApprove",
+          "expectedDecision": "complete",
+          "expectedState": {
+            "deliveredCount": 1,
+            "pendingReq": "none",
+            "vaultLocked": true
+          }
+        }
+      ]
+    },
+    {
+      "scenarioId": "proto-refusal-replay-and-deny",
+      "category": "refusal",
+      "description": "Paired peer request is denied by user on Phone, and subsequent Dolev-Yao replay is rejected by ReplayGuard.",
+      "tlcStatesGenerated": 5,
+      "trace": {
+        "schemaVersion": "1.0.0",
+        "traceId": "scen-proto-refusal-01",
+        "model": "LocalPassProtocol",
+        "feature": "core-protocol",
+        "events": [
+          {
+            "step": 0,
+            "action": "SendFillRequest",
+            "decision": "allow",
+            "logicalTime": 1,
+            "ids": {
+              "peerId": "pc1",
+              "reqId": "1",
+              "originId": "origin-bank",
+              "targetId": "origin-bank"
+            }
+          },
+          {
+            "step": 1,
+            "action": "PhoneDeny",
+            "decision": "deny",
+            "logicalTime": 2,
+            "ids": {
+              "peerId": "pc1",
+              "reqId": "1"
+            },
+            "expectedState": {
+              "deliveredCount": 0,
+              "pendingReq": "none",
+              "vaultLocked": true
+            }
+          },
+          {
+            "step": 2,
+            "action": "AttackerReplay",
+            "decision": "reject",
+            "logicalTime": 3,
+            "ids": {
+              "peerId": "pc1",
+              "reqId": "1"
+            },
+            "expectedState": {
+              "deliveredCount": 0,
+              "pendingReq": "none"
+            }
+          }
+        ]
+      },
+      "expectedOutcomes": [
+        {
+          "step": 0,
+          "action": "SendFillRequest",
+          "expectedDecision": "allow",
+          "expectedState": null
+        },
+        {
+          "step": 1,
+          "action": "PhoneDeny",
+          "expectedDecision": "deny",
+          "expectedState": {
+            "deliveredCount": 0,
+            "pendingReq": "none",
+            "vaultLocked": true
+          }
+        },
+        {
+          "step": 2,
+          "action": "AttackerReplay",
+          "expectedDecision": "reject",
+          "expectedState": {
+            "deliveredCount": 0,
+            "pendingReq": "none"
+          }
+        }
+      ]
+    },
+    {
+      "scenarioId": "proto-target-change-cross-origin",
+      "category": "target-change",
+      "description": "Cross-origin iframe / target mismatch request is rejected before reaching pending approval.",
+      "tlcStatesGenerated": 3,
+      "trace": {
+        "schemaVersion": "1.0.0",
+        "traceId": "scen-proto-target-01",
+        "model": "LocalPassProtocol",
+        "feature": "core-protocol",
+        "events": [
+          {
+            "step": 0,
+            "action": "SendFillRequest",
+            "decision": "reject",
+            "logicalTime": 1,
+            "ids": {
+              "peerId": "pc1",
+              "reqId": "1",
+              "originId": "origin-bank",
+              "targetId": "origin-phish"
+            },
+            "expectedState": {
+              "pendingReq": "none",
+              "deliveredCount": 0
+            }
+          }
+        ]
+      },
+      "expectedOutcomes": [
+        {
+          "step": 0,
+          "action": "SendFillRequest",
+          "expectedDecision": "reject",
+          "expectedState": {
+            "pendingReq": "none",
+            "deliveredCount": 0
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-delivery-after-ttl-expiry",
+  "model": "LocalPassPasswordSaveIngress",
+  "feature": "password-save-ingress",
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 8,
+    "reason": "PC save delivery attempted after 5-tick TTL expiry"
+  },
+  "events": [
+    { "step": 0, "action": "Enable", "decision": "allow", "logicalTime": 1 },
+    { "step": 1, "action": "Arm", "decision": "allow", "logicalTime": 2, "params": { "gesture": true } },
+    { "step": 2, "action": "Capture", "decision": "allow", "logicalTime": 3 },
+    { "step": 3, "action": "Tick", "decision": "noop", "logicalTime": 4 },
+    { "step": 4, "action": "Tick", "decision": "noop", "logicalTime": 5 },
+    { "step": 5, "action": "Tick", "decision": "noop", "logicalTime": 6 },
+    { "step": 6, "action": "Tick", "decision": "noop", "logicalTime": 7 },
+    { "step": 7, "action": "Tick", "decision": "timeout", "logicalTime": 8, "expectedState": { "phase": "closed" } },
+    { "step": 8, "action": "Deliver", "decision": "allow", "logicalTime": 9 }
+  ]
+}
