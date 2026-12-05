@@ -6,6 +6,7 @@ import {
   resolveSaveSubmission,
   type SubmissionAttributes,
 } from "../src/content-save-policy.js";
+import { SCHEMA_VERSION, runTraceChecker } from "./conformance-helpers.js";
 
 const safe: SubmissionAttributes = {
   documentUrl: "https://example.com/signup", baseUrl: "https://example.com/base/",
@@ -87,4 +88,31 @@ test("trusted submit needs a matching recent trusted user gesture", () => {
   assert.equal(permitsGesture({ ...proof, matchingSubmitter: false }), false);
   assert.equal(permitsGesture({ ...proof, now: 2000 }), false);
   assert.equal(permitsGesture({ ...proof, now: 0 }), false);
+});
+
+test("FEAT-08 conformance: save-policy gesture and sourceOK gates match LocalPassPasswordSaveIngress", () => {
+  // Gesture=true + verified HTTPS same-origin submission allows arm -> capture -> deliver
+  assert.equal(
+    permitsGesture({ trustedSubmit: true, active: true, sameForm: true, matchingSubmitter: true, gestureAt: 100, now: 200 }),
+    true
+  );
+  assert.equal(permitsSaveSubmission(safe), true);
+  // Invalidate(revoke=false) models sourceOK=FALSE (e.g. non-HTTPS or cross-origin action)
+  assert.equal(permitsSaveSubmission({ ...safe, formAction: "https://other.example/steal" }), false);
+
+  const traceCheck = runTraceChecker({
+    schemaVersion: SCHEMA_VERSION,
+    traceId: "ext-save-policy-ingress-01",
+    model: "LocalPassPasswordSaveIngress",
+    feature: "password-save-ingress",
+    events: [
+      { step: 0, action: "Enable", decision: "allow", logicalTime: 1 },
+      { step: 1, action: "PageFocus", decision: "allow", logicalTime: 2 },
+      { step: 2, action: "Arm", decision: "allow", logicalTime: 3, params: { gesture: true } },
+      { step: 3, action: "Capture", decision: "allow", logicalTime: 4 },
+      { step: 4, action: "Invalidate", decision: "cancel", logicalTime: 5, params: { revoke: false }, expectedState: { phase: "closed" } },
+      { step: 5, action: "Deliver", decision: "reject", logicalTime: 6, expectedState: { phase: "closed" } },
+    ],
+  });
+  assert.equal(traceCheck.ok, true, traceCheck.summary);
 });
