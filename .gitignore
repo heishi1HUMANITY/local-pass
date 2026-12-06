@@ -19,3 +19,7 @@ android/local.properties
 *.local.key
 *.lpbk
 .localpass-sim/
+
+# Formal verification (TLA+)
+formal/states/
+tla2tools*.jar

@@ -30,7 +30,7 @@ for model in LocalPassAutofill LocalPassOriginReplay LocalPassPairing LocalPassA
 done
 ```
 
-On Windows PowerShell (using local JDK 17 and `C:\Users\iwann\tools\tla2tools-1.7.4.jar`), `scripts/verify-all.ps1` runs all 11 models automatically and cleans up `formal/states/`.
+On Windows PowerShell (using JDK 17 via `JAVA_HOME` / `PATH` and `TLA2TOOLS_JAR` or `$env:USERPROFILE\tools\tla2tools-1.7.4.jar`), `scripts/verify-all.ps1` runs all 11 models automatically and cleans up `formal/states/`.
 
 ## 2. Direction 1: Implementation Trace -> TLA+ Model Conformance
 

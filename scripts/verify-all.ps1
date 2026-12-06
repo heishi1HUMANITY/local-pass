@@ -37,14 +37,16 @@ function Resolve-JavaExe {
         $candidate = Join-Path $env:JAVA_HOME "bin\java.exe"
         if (Test-Path $candidate) { return $candidate }
     }
-    $defaultJdk = "C:\Users\iwann\tools\jdk17"
-    $defaultCandidate = Join-Path $defaultJdk "bin\java.exe"
-    if (Test-Path $defaultCandidate) {
-        $env:JAVA_HOME = $defaultJdk
-        return $defaultCandidate
-    }
     $cmd = Get-Command java -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
+    if ($env:USERPROFILE) {
+        $defaultJdk = Join-Path $env:USERPROFILE "tools\jdk17"
+        $defaultCandidate = Join-Path $defaultJdk "bin\java.exe"
+        if (Test-Path $defaultCandidate) {
+            $env:JAVA_HOME = $defaultJdk
+            return $defaultCandidate
+        }
+    }
     throw "Cannot locate java.exe. Set JAVA_HOME or install JDK 17."
 }
 
@@ -53,17 +55,17 @@ function Resolve-TlcJar {
     if ($env:TLA2TOOLS_JAR -and (Test-Path $env:TLA2TOOLS_JAR)) {
         return $env:TLA2TOOLS_JAR
     }
-    $defaultJar = "C:\Users\iwann\tools\tla2tools-1.7.4.jar"
-    if (Test-Path $defaultJar) {
-        $env:TLA2TOOLS_JAR = $defaultJar
-        return $defaultJar
-    }
     $repoJar = Join-Path $Root "tla2tools.jar"
     if (Test-Path $repoJar) {
         $env:TLA2TOOLS_JAR = $repoJar
         return $repoJar
     }
-    throw "Cannot locate tla2tools-1.7.4.jar. Set TLA2TOOLS_JAR or place it at $defaultJar."
+    $defaultJar = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE "tools\tla2tools-1.7.4.jar" } else { "" }
+    if ($defaultJar -and (Test-Path $defaultJar)) {
+        $env:TLA2TOOLS_JAR = $defaultJar
+        return $defaultJar
+    }
+    throw "Cannot locate tla2tools-1.7.4.jar. Set TLA2TOOLS_JAR or place it at `$env:USERPROFILE\tools\tla2tools-1.7.4.jar."
 }
 
 try {
