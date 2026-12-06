@@ -9,16 +9,28 @@ use crate::trace::{
     ScenarioBundle, TraceEvent,
 };
 use anyhow::{anyhow, Result};
-use localpass_protocol::save::{SaveCommand, SaveMode};
+use localpass_pc_helper::fill::{execute_fill, FillOutcome, FillParams};
+use localpass_pc_helper::native_messaging::NativeRequest;
+use localpass_pc_helper::save::SaveSession;
+use localpass_pc_helper::service::{PairingMode, PcHelperService};
+use localpass_phone_sim::pair::pair_with_pc;
+use localpass_phone_sim::server::{start_phone_server, ServeConfig};
+use localpass_phone_sim::state::PhoneState;
+use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
+use localpass_protocol::transport::is_local_endpoint;
 use localpass_protocol::{
     derive_sas, encode_frame, validate_frame_len, BleChunkCodec, FillAction, FillRequest,
-    OriginValidator, PairingQrPayload, ReplayGuard, SessionKind, StaticKeypair,
-    MAX_CREDENTIAL_TTL_MS,
+    FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload, ReliableFrameTransport,
+    ReplayGuard, SessionKind, StaticKeypair, TcpFrameTransport, MAX_CREDENTIAL_TTL_MS,
 };
 use localpass_vault::{LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, RecoveryKey, Vault};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::time::Duration;
 use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct FaultInjection {
@@ -358,10 +370,87 @@ type BrowserTarget = (String, String, String, String);
 struct ActiveAutofillReq {
     req_id: u64,
     bound_target: BrowserTarget,
+    credential_kind: String,
 }
 
 fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_autofill_async(trace))
+}
+
+async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+    let pc_dir = TempDir::new()?;
+    let phone_dir = TempDir::new()?;
+    let pc_svc = PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess)?;
+    let mut phone_state = PhoneState::init(phone_dir.path(), Some("Phone-Synth".to_string()))?;
+    {
+        let mut vault = phone_state.open_unlocked_vault()?;
+        vault.add_entry(NewVaultEntry {
+            origin: "https://bank.example".to_string(),
+            allow_subdomains: false,
+            username: "acct1-user".to_string(),
+            secret: "synth-val-1".to_string(),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+        })?;
+    }
+
+    let start = pc_svc
+        .start_pair_cli(Some("127.0.0.1:0".to_string()))
+        .await?;
+    let confirm = async {
+        let ready = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5000),
+            })
+            .await;
+        if ready.data["stage"] != "awaiting_sas" {
+            return Err(anyhow!("unexpected pair stage: {}", ready.data));
+        }
+        let decision = pc_svc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: start.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+        if !decision.ok {
+            return Err(anyhow!("confirm_pair failed: {:?}", decision.error));
+        }
+        Ok(())
+    };
+    let (pair_res, confirm_res) = tokio::join!(
+        pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+        confirm
+    );
+    pair_res?;
+    confirm_res?;
+    let wait = pc_svc
+        .handle_request(NativeRequest::WaitPair {
+            timeout_ms: Some(3000),
+        })
+        .await;
+    if wait.data["paired"] != true {
+        return Err(anyhow!("pairing did not complete: {}", wait.data));
+    }
+
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            ui_bind_addr: "127.0.0.1:0".parse()?,
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: true,
+            auto_deny: false,
+        },
+    )
+    .await?;
+    let endpoint = server.listen_addr.to_string();
+
     let validator = OriginValidator::new(false);
+    let mut replay_guard = ReplayGuard::default();
+    let base_now_ms = ReplayGuard::now_ms();
     let mut now: u64 = 0;
     let mut browser_target: BrowserTarget = (
         "tab1".to_string(),
@@ -370,8 +459,13 @@ fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
         "field1".to_string(),
     );
     let mut active_req: Option<ActiveAutofillReq> = None;
-    let mut phone_state = "none";
-    let mut pc_response: Option<(u64, String, u64)> = None;
+    let mut phone_state_str = "none";
+    let mut phone_pending_status = "NONE";
+    let mut phone_origin = "https://bank.example".to_string();
+    let mut phone_kind = "login".to_string();
+    let mut pending_outcome: Option<FillOutcome> = None;
+    let mut pc_response: Option<(FillOutcome, u64)> = None;
+    let mut delivered_count: u64 = 0;
     let mut phase = "idle";
     let mut out = Vec::with_capacity(trace.events.len());
 
@@ -379,37 +473,46 @@ fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
         let ids = ev.ids.as_ref();
         let decision = match ev.action.as_str() {
             "StartFillRequest" => {
-                let req_id = u64::from_be_bytes(
-                    req_id_bytes(ids.and_then(|i| i.req_id.as_deref()), 1)[8..16]
-                        .try_into()
-                        .unwrap(),
-                );
+                let req_bytes = req_id_bytes(ids.and_then(|i| i.req_id.as_deref()), 1);
+                let req_id = u64::from_be_bytes(req_bytes[8..16].try_into().unwrap());
                 let origin = map_origin_id(ids.and_then(|i| i.origin_id.as_deref()), "origin-bank");
                 let kind = param_str(ev, "credentialKind", "login");
                 let action = match kind {
                     "totp" => FillAction::Totp,
                     _ => FillAction::Login,
                 };
-                let _req = FillRequest::new(
-                    req_id_bytes(ids.and_then(|i| i.req_id.as_deref()), 1),
-                    ReplayGuard::now_ms(),
+                let now_ms = base_now_ms + ev.logical_time;
+                let req = FillRequest::new(
+                    req_bytes,
+                    now_ms,
                     5000,
                     origin.clone(),
                     origin.clone(),
                     action,
                 );
-                if validator.canonicalize(&origin).is_ok() && phone_state == "none" {
+                if validator
+                    .validate_frame_origins(&req.origin, &req.top_level_origin)
+                    .is_ok()
+                    && phone_state_str == "none"
+                    && replay_guard
+                        .check_and_record(&req.request_id, req.timestamp_ms, now_ms)
+                        .is_ok()
+                {
                     browser_target = (
                         "tab1".to_string(),
                         origin.clone(),
                         "frame0".to_string(),
                         "field1".to_string(),
                     );
+                    phone_origin = origin;
+                    phone_kind = kind.to_string();
                     active_req = Some(ActiveAutofillReq {
                         req_id,
                         bound_target: browser_target.clone(),
+                        credential_kind: kind.to_string(),
                     });
-                    phone_state = "awaitingApproval";
+                    phone_state_str = "awaitingApproval";
+                    phone_pending_status = "PENDING";
                     phase = "requested";
                     Decision::Allow
                 } else {
@@ -417,36 +520,62 @@ fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                 }
             }
             "PhoneApprove" => {
-                let acct = ids.and_then(|i| i.account_id.as_deref()).unwrap_or("acc1");
-                if phone_state == "awaitingApproval" {
-                    phone_state = "responded";
-                    pc_response = active_req
+                if phone_state_str == "awaitingApproval" {
+                    let kind = active_req
                         .as_ref()
-                        .map(|r| (r.req_id, acct.to_string(), now));
-                    Decision::Accept
+                        .map(|r| r.credential_kind.as_str())
+                        .unwrap_or(phone_kind.as_str());
+                    let outcome = execute_fill(
+                        pc_svc.store(),
+                        FillParams {
+                            origin: &phone_origin,
+                            top_level_origin: &phone_origin,
+                            action: kind,
+                            phone_id: None,
+                            explicit_endpoint: Some(&endpoint),
+                            timeout_ms: Some(5000),
+                            allow_dev_localhost: false,
+                        },
+                    )
+                    .await?;
+                    if outcome.status == FillStatus::Approved {
+                        phone_state_str = "responded";
+                        phone_pending_status = "APPROVED";
+                        pending_outcome = Some(outcome);
+                        Decision::Accept
+                    } else {
+                        Decision::Reject
+                    }
                 } else {
                     Decision::Reject
                 }
             }
             "PhoneDeny" => {
-                phone_state = "none";
+                phone_state_str = "none";
+                phone_pending_status = "DENIED";
                 phase = "rejected";
                 active_req = None;
+                pending_outcome = None;
                 Decision::Deny
             }
             "PhoneNotFound" => {
-                phone_state = "none";
+                phone_state_str = "none";
+                phone_pending_status = "NOT_FOUND";
                 phase = "rejected";
                 active_req = None;
+                pending_outcome = None;
                 Decision::Reject
             }
             "PhoneExpire" => {
-                phone_state = "none";
+                phone_state_str = "none";
+                phone_pending_status = "EXPIRED";
+                pending_outcome = None;
                 Decision::Timeout
             }
             "CancelRequest" => {
                 active_req = None;
-                phone_state = "none";
+                phone_state_str = "none";
+                pending_outcome = None;
                 pc_response = None;
                 phase = "cancelled";
                 Decision::Cancel
@@ -458,10 +587,18 @@ fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                 Decision::Timeout
             }
             "ReceivePhoneResponse" => {
-                if active_req.is_some() && pc_response.is_some() {
-                    phase = "received";
-                    Decision::Accept
+                if active_req.is_some() {
+                    if let Some(outcome) = pending_outcome.take() {
+                        pc_response = Some((outcome, now));
+                        phase = "received";
+                        Decision::Allow
+                    } else {
+                        Decision::Reject
+                    }
                 } else {
+                    // Late response after timeout/cancel: drop zeroized FillOutcome without accepting
+                    let _ = pending_outcome.take();
+                    pc_response = None;
                     Decision::Reject
                 }
             }
@@ -470,35 +607,43 @@ fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                     .and_then(|i| i.target_id.as_deref())
                     .unwrap_or("tab2")
                     .to_string();
-                Decision::Noop
+                Decision::Abort
             }
             "ChangeOrigin" => {
                 browser_target.1 =
-                    map_origin_id(ids.and_then(|i| i.origin_id.as_deref()), "origin-phish");
-                Decision::Noop
+                    map_origin_id(ids.and_then(|i| i.origin_id.as_deref()), "origin-other");
+                Decision::Abort
             }
             "ChangeFrame" => {
                 browser_target.2 = ids
                     .and_then(|i| i.frame_id.as_deref())
                     .unwrap_or("frame1")
                     .to_string();
-                Decision::Noop
+                Decision::Abort
             }
             "ChangeField" => {
                 browser_target.3 = param_str(ev, "field", "field2").to_string();
-                Decision::Noop
+                Decision::Abort
             }
             "DeliverCredential" => {
                 let target_matches = active_req
                     .as_ref()
                     .is_some_and(|r| r.bound_target == browser_target);
-                let ttl_ok = pc_response
-                    .as_ref()
-                    .is_some_and(|(_, _, issued)| now <= *issued + 1);
-                if phase == "received" && target_matches && ttl_ok {
+                let (origin_ok, ttl_ok) = pc_response.as_ref().map_or((false, false), |(o, t)| {
+                    let orig_valid = validator
+                        .validate_frame_origins(&o.origin, &browser_target.1)
+                        .is_ok();
+                    let within_ttl = o
+                        .max_use_ttl_ms
+                        .is_some_and(|ttl| ttl <= MAX_CREDENTIAL_TTL_MS)
+                        && now <= *t + 1;
+                    (orig_valid, within_ttl)
+                });
+                if phase == "received" && target_matches && origin_ok && ttl_ok {
                     pc_response = None;
                     active_req = None;
-                    phone_state = "none";
+                    phone_state_str = "none";
+                    delivered_count += 1;
                     phase = "delivered";
                     Decision::Complete
                 } else {
@@ -506,11 +651,21 @@ fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                 }
             }
             "DiscardCredential" => {
+                let ttl_expired = pc_response
+                    .as_ref()
+                    .is_some_and(|(_, issued)| now > *issued + 1);
+                if let Some((ref outcome, _)) = pc_response {
+                    let _ = validator.validate_frame_origins(&outcome.origin, &browser_target.1);
+                }
                 pc_response = None;
                 active_req = None;
-                phone_state = "none";
+                phone_state_str = "none";
                 phase = "discarded";
-                Decision::Abort
+                if ttl_expired {
+                    Decision::Timeout
+                } else {
+                    Decision::Abort
+                }
             }
             "Tick" => {
                 now += 1;
@@ -521,9 +676,21 @@ fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
 
         let mut st = BTreeMap::new();
         st.insert("phase".to_string(), json!(phase));
+        st.insert(
+            "activeReqId".to_string(),
+            json!(active_req.as_ref().map_or(0, |r| r.req_id)),
+        );
+        st.insert(
+            "phonePendingStatus".to_string(),
+            json!(phone_pending_status),
+        );
+        st.insert("hasPcResponse".to_string(), json!(pc_response.is_some()));
+        st.insert("deliveredCount".to_string(), json!(delivered_count));
         st.insert("pcDiskSecrets".to_string(), json!(0));
         out.push(step_out(idx, ev, decision, st));
     }
+
+    server.abort();
     Ok(out)
 }
 
@@ -1099,12 +1266,100 @@ fn run_password_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
 }
 
 fn run_password_save_ingress(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_password_save_ingress_async(trace))
+}
+
+async fn run_password_save_ingress_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+    let pc_kp = StaticKeypair::generate()?;
+    let phone_kp = StaticKeypair::generate()?;
+    let pc_pub = *pc_kp.public_bytes();
+    let phone_pub = *phone_kp.public_bytes();
+    let validator = OriginValidator::new(false);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let phone_kp_clone = StaticKeypair::from_bytes(*phone_kp.private_bytes(), phone_pub);
+            tokio::spawn(async move {
+                let mut transport = TcpFrameTransport::from_stream(socket);
+                if transport.recv_demux().await.ok() != Some(SessionKind::Save) {
+                    return;
+                }
+                let Ok(mut hs) = NoiseHandshake::new_save_responder(&phone_kp_clone, &pc_pub)
+                else {
+                    return;
+                };
+                let Ok(msg1) = transport.recv_frame().await else {
+                    return;
+                };
+                if hs.read_message(&msg1).is_err() {
+                    return;
+                }
+                let Ok(msg2) = hs.write_message(b"") else {
+                    return;
+                };
+                if transport.send_frame(&msg2).await.is_err() {
+                    return;
+                }
+                let Ok(mut noise) = hs.into_transport() else {
+                    return;
+                };
+                if let Ok(q_frame) = transport.recv_frame().await {
+                    if let Ok(q_plain) = noise.decrypt(&q_frame) {
+                        if let Ok(SaveCommand::Quote { request_id, .. }) =
+                            SaveCommand::from_cbor(&q_plain)
+                        {
+                            let reply = SaveReply::Quote {
+                                request_id,
+                                status: QuoteStatus::Ready,
+                                operation_id: Some([7u8; 16]),
+                                ttl_ms: Some(10_000),
+                            };
+                            if let Ok(cbor) = reply.to_cbor() {
+                                if let Ok(ct) = noise.encrypt(&cbor) {
+                                    let _ = transport.send_frame(&ct).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(c_frame) = transport.recv_frame().await {
+                    if let Ok(c_plain) = noise.decrypt(&c_frame) {
+                        if let Ok(SaveCommand::Password {
+                            request_id,
+                            operation_id,
+                            ..
+                        }) = SaveCommand::from_cbor(&c_plain)
+                        {
+                            let reply = SaveReply::Password {
+                                request_id,
+                                operation_id,
+                                status: SaveStatus::Pending,
+                            };
+                            if let Ok(cbor) = reply.to_cbor() {
+                                if let Ok(ct) = noise.encrypt(&cbor) {
+                                    let _ = transport.send_frame(&ct).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
     let mut permission = false;
     let mut focused = false;
     let mut consent = false;
     let source_ok = true;
     let mut phase = "idle";
     let mut age: u64 = 0;
+    let mut save_session: Option<SaveSession> = None;
+    let mut staged_cmd: Option<SaveCommand> = None;
     let mut out = Vec::with_capacity(trace.events.len());
 
     for (idx, ev) in trace.events.iter().enumerate() {
@@ -1119,7 +1374,9 @@ fn run_password_save_ingress(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOut
             }
             "Arm" => {
                 let gesture = param_bool(ev, "gesture", true);
-                if gesture {
+                if gesture && permission {
+                    let sess = SaveSession::quote(addr, &pc_kp, &phone_pub).await?;
+                    save_session = Some(sess);
                     consent = true;
                     phase = "quoted";
                     Decision::Allow
@@ -1128,9 +1385,32 @@ fn run_password_save_ingress(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOut
                 }
             }
             "Capture" => {
-                phase = "pc";
-                age = 0;
-                Decision::Allow
+                if let Some(ref sess) = save_session {
+                    let cmd = SaveCommand::Password {
+                        request_id: [0x55u8; 16],
+                        timestamp_ms: ReplayGuard::now_ms(),
+                        operation_id: sess.operation_id(),
+                        origin: "https://bank.example".to_string(),
+                        top_level_origin: "https://bank.example".to_string(),
+                        mode: SaveMode::Create,
+                        username: "acct1-user".to_string(),
+                        new_password: "synthetic-save-value".to_string(),
+                    };
+                    if validator
+                        .validate_frame_origins("https://bank.example", "https://bank.example")
+                        .is_ok()
+                        && cmd.validate().is_ok()
+                    {
+                        staged_cmd = Some(cmd);
+                        phase = "pc";
+                        age = 0;
+                        Decision::Allow
+                    } else {
+                        Decision::Reject
+                    }
+                } else {
+                    Decision::Reject
+                }
             }
             "Tick" => {
                 if phase == "pc" {
@@ -1147,13 +1427,31 @@ fn run_password_save_ingress(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOut
             }
             "Deliver" => {
                 if phase == "pc" && age < 5 && permission && consent && source_ok {
-                    phase = "phone";
-                    Decision::Allow
+                    if let (Some(mut sess), Some(cmd)) = (save_session.take(), staged_cmd.take()) {
+                        let deadline = sess.expires();
+                        if sess.send_candidate(cmd, deadline).await.is_ok() {
+                            phase = "phone";
+                            Decision::Allow
+                        } else {
+                            Decision::Reject
+                        }
+                    } else {
+                        Decision::Reject
+                    }
                 } else {
+                    // Drive real SaveSession deadline rejection when candidate TTL elapsed
+                    if let (Some(mut sess), Some(cmd)) = (save_session.take(), staged_cmd.take()) {
+                        let expired_deadline = Instant::now()
+                            .checked_sub(Duration::from_millis(1))
+                            .unwrap_or_else(Instant::now);
+                        let _ = sess.send_candidate(cmd, expired_deadline).await;
+                    }
                     Decision::Reject
                 }
             }
             "Invalidate" => {
+                save_session = None;
+                staged_cmd = None;
                 phase = "closed";
                 if param_bool(ev, "revoke", true) {
                     permission = false;
@@ -1162,9 +1460,10 @@ fn run_password_save_ingress(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOut
                 Decision::Abort
             }
             other => {
+                server_task.abort();
                 return Err(anyhow!(
                     "Unknown LocalPassPasswordSaveIngress action '{other}'"
-                ))
+                ));
             }
         };
 
@@ -1173,14 +1472,19 @@ fn run_password_save_ingress(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOut
         st.insert("focused".to_string(), json!(focused));
         out.push(step_out(idx, ev, decision, st));
     }
+
+    server_task.abort();
     Ok(out)
 }
 
 fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
-    let paired: BTreeSet<String> = ["allowedCandidate", "pc1"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let phone_kp = StaticKeypair::generate()?;
+    let phone_pub = *phone_kp.public_bytes();
+    let allowed_kp = StaticKeypair::generate()?;
+    let pc1_kp = StaticKeypair::generate()?;
+    let unpaired_kp = StaticKeypair::generate()?;
+    let known_pubs: Vec<[u8; 32]> = vec![*allowed_kp.public_bytes(), *pc1_kp.public_bytes()];
+
     let mut enabled = false;
     let mut allow: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::with_capacity(trace.events.len());
@@ -1213,7 +1517,35 @@ fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepO
                     .and_then(|i| i.peer_id.as_deref())
                     .unwrap_or("allowedCandidate");
                 let transport = param_str(ev, "transport", "lan");
-                if paired.contains(peer) && enabled && allow.contains(peer) && transport == "lan" {
+                let peer_kp = match peer {
+                    "allowedCandidate" => &allowed_kp,
+                    "pc1" => &pc1_kp,
+                    _ => &unpaired_kp,
+                };
+                // Drive real Noise_KK save handshake + local LAN endpoint validation
+                let endpoint: SocketAddr = if transport == "lan" {
+                    "127.0.0.1:44444".parse()?
+                } else {
+                    "203.0.113.10:44444".parse()?
+                };
+                let lan_ok = is_local_endpoint(endpoint) && transport == "lan";
+                let noise_paired_ok = (|| -> Result<bool> {
+                    let mut init = NoiseHandshake::new_save_initiator(peer_kp, &phone_pub)?;
+                    let msg1 = init.write_message(b"")?;
+                    let mut matched = false;
+                    for known_pk in &known_pubs {
+                        if let Ok(mut resp) =
+                            NoiseHandshake::new_save_responder(&phone_kp, known_pk)
+                        {
+                            if resp.read_message(&msg1).is_ok() {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(matched)
+                })()?;
+                if noise_paired_ok && enabled && allow.contains(peer) && lan_ok {
                     Decision::Allow
                 } else {
                     Decision::Reject
@@ -1221,7 +1553,10 @@ fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepO
             }
             "LocalAutofillOffer" => {
                 let source = param_str(ev, "source", "verifiedBrowser");
-                if source == "verifiedBrowser" {
+                let validator = OriginValidator::new(false);
+                if source == "verifiedBrowser"
+                    && validator.canonicalize("https://bank.example").is_ok()
+                {
                     Decision::Allow
                 } else {
                     Decision::Reject

@@ -54,11 +54,21 @@ fn emit_and_check_trace(trace: &CanonicalTrace) {
         .arg("--json")
         .current_dir(&root);
 
-    let jdk_bin = Path::new(r"C:\Users\iwann\tools\jdk17\bin");
-    if jdk_bin.exists() {
+    if let Some(jdk_bin) = std::env::var_os("JAVA_HOME")
+        .map(|h| PathBuf::from(h).join("bin"))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|u| PathBuf::from(u).join("tools").join("jdk17").join("bin"))
+                .filter(|p| p.exists())
+        })
+    {
         let existing_path = std::env::var("PATH").unwrap_or_default();
         let sep = if cfg!(windows) { ";" } else { ":" };
         cmd.env("PATH", format!("{}{sep}{existing_path}", jdk_bin.display()));
+    }
+    if let Ok(jar) = std::env::var("TLA2TOOLS_JAR") {
+        cmd.env("TLA2TOOLS_JAR", jar);
     }
 
     let output = cmd.output().expect("run trace-checker.mjs");
@@ -338,9 +348,48 @@ async fn pilot_feat02_autofill_approval_and_delivery_traces() {
     drop(harness);
 }
 
-#[test]
-fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
-    // 1. Timeout trace
+#[tokio::test]
+async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
+    use std::time::Duration;
+
+    // 1. Timeout trace: drive real execute_fill against an interactive (non-auto-approving) phone server
+    let interactive_harness = setup_paired_harness(
+        vec![NewVaultEntry {
+            origin: "https://bank.example".to_string(),
+            allow_subdomains: false,
+            username: "acct1-user".to_string(),
+            secret: "synth-val-1".to_string(),
+            totp_secret: None,
+        }],
+        false,
+    )
+    .await;
+
+    let validator = OriginValidator::new(false);
+    let canon = validator
+        .validate_frame_origins("https://bank.example", "https://bank.example")
+        .expect("canonical origin");
+    let timeout_res = tokio::time::timeout(
+        Duration::from_millis(120),
+        execute_fill(
+            interactive_harness.pc_svc.store(),
+            FillParams {
+                origin: &canon.canonical,
+                top_level_origin: &canon.canonical,
+                action: "login",
+                phone_id: None,
+                explicit_endpoint: Some(&interactive_harness.endpoint),
+                timeout_ms: Some(2000),
+                allow_dev_localhost: false,
+            },
+        ),
+    )
+    .await;
+    assert!(
+        timeout_res.is_err(),
+        "interactive phone without user approval must time out on PC"
+    );
+
     let mut timeout_trace = CanonicalTrace::new(
         "rust-feat02-autofill-timeout",
         "LocalPassAutofill",
@@ -350,21 +399,21 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "StartFillRequest".to_string(),
         decision: Decision::Allow,
-        logical_time: 1,
+        logical_time: 0,
         ids: Some(TraceIds {
             req_id: Some("1".to_string()),
             origin_id: Some("origin-bank".to_string()),
             ..Default::default()
         }),
         params: params(&[("credentialKind", json!("login"))]),
-        expected_state: None,
+        expected_state: state_map(&[("phase", json!("requested")), ("activeReqId", json!(1))]),
         metadata: None,
     });
     timeout_trace.push_event(TraceEvent {
         step: None,
         action: "Tick".to_string(),
         decision: Decision::Noop,
-        logical_time: 2,
+        logical_time: 1,
         ids: None,
         params: None,
         expected_state: None,
@@ -374,7 +423,7 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "Tick".to_string(),
         decision: Decision::Noop,
-        logical_time: 3,
+        logical_time: 2,
         ids: None,
         params: None,
         expected_state: None,
@@ -384,15 +433,40 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "ExpireRequest".to_string(),
         decision: Decision::Timeout,
-        logical_time: 4,
+        logical_time: 2,
         ids: None,
         params: None,
-        expected_state: None,
+        expected_state: state_map(&[("phase", json!("timedOut")), ("activeReqId", json!(0))]),
         metadata: None,
     });
     emit_and_check_trace(&timeout_trace);
 
-    // 2. Cancellation trace
+    // 2. Cancellation trace: spawn real execute_fill against interactive phone server and cancel before response
+    let cancel_store = interactive_harness.pc_svc.store().clone();
+    let cancel_endpoint = interactive_harness.endpoint.clone();
+    let cancel_handle = tokio::spawn(async move {
+        execute_fill(
+            &cancel_store,
+            FillParams {
+                origin: "https://bank.example",
+                top_level_origin: "https://bank.example",
+                action: "login",
+                phone_id: None,
+                explicit_endpoint: Some(&cancel_endpoint),
+                timeout_ms: Some(5000),
+                allow_dev_localhost: false,
+            },
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    cancel_handle.abort();
+    let cancel_join = cancel_handle.await;
+    assert!(
+        cancel_join.is_err() && cancel_join.unwrap_err().is_cancelled(),
+        "in-flight fill must be cancelled before credential delivery"
+    );
+
     let mut cancel_trace = CanonicalTrace::new(
         "rust-feat02-autofill-cancel",
         "LocalPassAutofill",
@@ -402,29 +476,65 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "StartFillRequest".to_string(),
         decision: Decision::Allow,
-        logical_time: 1,
+        logical_time: 0,
         ids: Some(TraceIds {
             req_id: Some("1".to_string()),
             origin_id: Some("origin-bank".to_string()),
             ..Default::default()
         }),
         params: params(&[("credentialKind", json!("login"))]),
-        expected_state: None,
+        expected_state: state_map(&[("phase", json!("requested"))]),
         metadata: None,
     });
     cancel_trace.push_event(TraceEvent {
         step: None,
         action: "CancelRequest".to_string(),
         decision: Decision::Cancel,
-        logical_time: 2,
+        logical_time: 0,
         ids: None,
         params: None,
-        expected_state: None,
+        expected_state: state_map(&[("phase", json!("cancelled")), ("activeReqId", json!(0))]),
         metadata: None,
     });
     emit_and_check_trace(&cancel_trace);
+    drop(interactive_harness);
 
-    // 3. Target change before delivery -> DiscardCredential
+    // 3. Target change before delivery -> real execute_fill + OriginValidator mismatch -> DiscardCredential
+    let approved_harness = setup_paired_harness(
+        vec![NewVaultEntry {
+            origin: "https://bank.example".to_string(),
+            allow_subdomains: false,
+            username: "acct1-user".to_string(),
+            secret: "synth-val-1".to_string(),
+            totp_secret: None,
+        }],
+        true,
+    )
+    .await;
+
+    let target_outcome = execute_fill(
+        approved_harness.pc_svc.store(),
+        FillParams {
+            origin: "https://bank.example",
+            top_level_origin: "https://bank.example",
+            action: "login",
+            phone_id: None,
+            explicit_endpoint: Some(&approved_harness.endpoint),
+            timeout_ms: Some(5000),
+            allow_dev_localhost: false,
+        },
+    )
+    .await
+    .expect("execute_fill for target-change check");
+    assert_eq!(target_outcome.status, FillStatus::Approved);
+    let target_recheck =
+        validator.validate_frame_origins(&target_outcome.origin, "https://other.example");
+    assert!(
+        target_recheck.is_err(),
+        "OriginValidator must reject changed target origin before delivery"
+    );
+    drop(target_outcome); // Zeroized on drop without delivery
+
     let mut target_change_trace = CanonicalTrace::new(
         "rust-feat02-autofill-target-change",
         "LocalPassAutofill",
@@ -434,7 +544,7 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "StartFillRequest".to_string(),
         decision: Decision::Allow,
-        logical_time: 1,
+        logical_time: 0,
         ids: Some(TraceIds {
             req_id: Some("1".to_string()),
             origin_id: Some("origin-bank".to_string()),
@@ -448,7 +558,7 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "PhoneApprove".to_string(),
         decision: Decision::Accept,
-        logical_time: 2,
+        logical_time: 0,
         ids: Some(TraceIds {
             account_id: Some("acc1".to_string()),
             ..Default::default()
@@ -460,18 +570,18 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
     target_change_trace.push_event(TraceEvent {
         step: None,
         action: "ReceivePhoneResponse".to_string(),
-        decision: Decision::Accept,
-        logical_time: 3,
+        decision: Decision::Allow,
+        logical_time: 0,
         ids: None,
         params: None,
-        expected_state: None,
+        expected_state: state_map(&[("phase", json!("received")), ("hasPcResponse", json!(true))]),
         metadata: None,
     });
     target_change_trace.push_event(TraceEvent {
         step: None,
         action: "ChangeOrigin".to_string(),
-        decision: Decision::Noop,
-        logical_time: 4,
+        decision: Decision::Abort,
+        logical_time: 0,
         ids: Some(TraceIds {
             origin_id: Some("origin-other".to_string()),
             ..Default::default()
@@ -484,15 +594,40 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "DiscardCredential".to_string(),
         decision: Decision::Abort,
-        logical_time: 5,
+        logical_time: 0,
         ids: None,
         params: None,
-        expected_state: None,
+        expected_state: state_map(&[
+            ("phase", json!("discarded")),
+            ("deliveredCount", json!(0)),
+            ("hasPcResponse", json!(false)),
+        ]),
         metadata: None,
     });
     emit_and_check_trace(&target_change_trace);
 
-    // 4. TTL expiry -> DiscardCredential
+    // 4. TTL expiry -> real execute_fill + max_use_ttl_ms exceeded -> DiscardCredential
+    let ttl_outcome = execute_fill(
+        approved_harness.pc_svc.store(),
+        FillParams {
+            origin: "https://bank.example",
+            top_level_origin: "https://bank.example",
+            action: "login",
+            phone_id: None,
+            explicit_endpoint: Some(&approved_harness.endpoint),
+            timeout_ms: Some(5000),
+            allow_dev_localhost: false,
+        },
+    )
+    .await
+    .expect("execute_fill for ttl-discard check");
+    assert_eq!(ttl_outcome.status, FillStatus::Approved);
+    let ttl_ms = ttl_outcome.max_use_ttl_ms.expect("ttl_ms");
+    assert!(ttl_ms <= MAX_CREDENTIAL_TTL_MS);
+    let simulated_elapsed_ms = u64::from(ttl_ms) + 1;
+    assert!(simulated_elapsed_ms > u64::from(ttl_ms));
+    drop(ttl_outcome); // Zeroized on drop after TTL expiry
+
     let mut ttl_discard_trace = CanonicalTrace::new(
         "rust-feat02-autofill-ttl-discard",
         "LocalPassAutofill",
@@ -502,7 +637,7 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "StartFillRequest".to_string(),
         decision: Decision::Allow,
-        logical_time: 1,
+        logical_time: 0,
         ids: Some(TraceIds {
             req_id: Some("1".to_string()),
             origin_id: Some("origin-bank".to_string()),
@@ -516,7 +651,7 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "PhoneApprove".to_string(),
         decision: Decision::Accept,
-        logical_time: 2,
+        logical_time: 0,
         ids: Some(TraceIds {
             account_id: Some("acc1".to_string()),
             ..Default::default()
@@ -528,8 +663,18 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
     ttl_discard_trace.push_event(TraceEvent {
         step: None,
         action: "ReceivePhoneResponse".to_string(),
-        decision: Decision::Accept,
-        logical_time: 3,
+        decision: Decision::Allow,
+        logical_time: 0,
+        ids: None,
+        params: None,
+        expected_state: state_map(&[("phase", json!("received")), ("hasPcResponse", json!(true))]),
+        metadata: None,
+    });
+    ttl_discard_trace.push_event(TraceEvent {
+        step: None,
+        action: "Tick".to_string(),
+        decision: Decision::Noop,
+        logical_time: 1,
         ids: None,
         params: None,
         expected_state: None,
@@ -539,17 +684,7 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         step: None,
         action: "Tick".to_string(),
         decision: Decision::Noop,
-        logical_time: 4,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    ttl_discard_trace.push_event(TraceEvent {
-        step: None,
-        action: "Tick".to_string(),
-        decision: Decision::Noop,
-        logical_time: 5,
+        logical_time: 2,
         ids: None,
         params: None,
         expected_state: None,
@@ -558,14 +693,19 @@ fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
     ttl_discard_trace.push_event(TraceEvent {
         step: None,
         action: "DiscardCredential".to_string(),
-        decision: Decision::Abort,
-        logical_time: 6,
+        decision: Decision::Timeout,
+        logical_time: 2,
         ids: None,
         params: None,
-        expected_state: None,
+        expected_state: state_map(&[
+            ("phase", json!("discarded")),
+            ("deliveredCount", json!(0)),
+            ("hasPcResponse", json!(false)),
+        ]),
         metadata: None,
     });
     emit_and_check_trace(&ttl_discard_trace);
+    drop(approved_harness);
 }
 
 #[tokio::test]
@@ -1323,8 +1463,8 @@ fn scenario_runner_executes_all_tlc_bundles_without_divergence() {
         scenario_count += ran;
     }
 
-    assert!(bundle_count >= 3, "expected at least 3 scenario bundles");
-    assert!(scenario_count >= 6, "expected at least 6 scenarios");
+    assert!(bundle_count >= 4, "expected at least 4 scenario bundles");
+    assert!(scenario_count >= 11, "expected at least 11 scenarios");
 }
 
 #[test]

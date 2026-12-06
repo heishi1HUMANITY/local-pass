@@ -7,6 +7,17 @@ test("extension scenario runner passes all model-generated LocalPassProtocol sce
   const { runScenarioBundle } = await loadScenarioRunnerModule();
   const bundle = loadScenarioBundle("LocalPassProtocol");
   const runner = createExtensionScenarioRunner();
+  await runner.prepareBundle(bundle);
+  const report = runScenarioBundle(bundle, runner);
+  assert.equal(report.ok, true, JSON.stringify(report, null, 2));
+  assert.equal(report.passed, bundle.scenarios.length);
+});
+
+test("extension scenario runner passes all model-generated LocalPassAutofill scenarios", async () => {
+  const { runScenarioBundle } = await loadScenarioRunnerModule();
+  const bundle = loadScenarioBundle("LocalPassAutofill");
+  const runner = createExtensionScenarioRunner();
+  await runner.prepareBundle(bundle);
   const report = runScenarioBundle(bundle, runner);
   assert.equal(report.ok, true, JSON.stringify(report, null, 2));
   assert.equal(report.passed, bundle.scenarios.length);
@@ -16,6 +27,7 @@ test("extension scenario runner passes all model-generated LocalPassPasswordSave
   const { runScenarioBundle } = await loadScenarioRunnerModule();
   const bundle = loadScenarioBundle("LocalPassPasswordSave");
   const runner = createExtensionScenarioRunner();
+  await runner.prepareBundle(bundle);
   const report = runScenarioBundle(bundle, runner);
   assert.equal(report.ok, true, JSON.stringify(report, null, 2));
   assert.equal(report.passed, bundle.scenarios.length);
@@ -25,6 +37,7 @@ test("extension scenario runner passes all model-generated LocalPassPasswordSave
   const { runScenarioBundle } = await loadScenarioRunnerModule();
   const bundle = loadScenarioBundle("LocalPassPasswordSaveIngress");
   const runner = createExtensionScenarioRunner();
+  await runner.prepareBundle(bundle);
   const report = runScenarioBundle(bundle, runner);
   assert.equal(report.ok, true, JSON.stringify(report, null, 2));
   assert.equal(report.passed, bundle.scenarios.length);
@@ -39,6 +52,7 @@ test("extension scenario runner produces exact first-divergence report on delibe
   const decisionMismatchRunner = createExtensionScenarioRunner({
     faultOverride: (_sc, _ev, idx) => (idx === 8 ? { decision: "allow" } : null),
   });
+  await decisionMismatchRunner.prepareScenario(ttlScenario);
   const decisionReport = runScenario(ttlScenario, decisionMismatchRunner);
   assert.equal(decisionReport.ok, false);
   assert.equal(decisionReport.divergingStep, 8);
@@ -50,6 +64,7 @@ test("extension scenario runner produces exact first-divergence report on delibe
   const stateMismatchRunner = createExtensionScenarioRunner({
     faultOverride: (_sc, _ev, idx) => (idx === 7 ? { state: { phase: "pc" } } : null),
   });
+  await stateMismatchRunner.prepareScenario(ttlScenario);
   const stateReport = runScenario(ttlScenario, stateMismatchRunner);
   assert.equal(stateReport.ok, false);
   assert.equal(stateReport.divergingStep, 7);
@@ -59,6 +74,7 @@ test("extension scenario runner produces exact first-divergence report on delibe
   const earlyStopRunner = createExtensionScenarioRunner({
     faultOverride: (_sc, _ev, idx) => (idx === 3 ? { stopEarly: true } : null),
   });
+  await earlyStopRunner.prepareScenario(ttlScenario);
   const earlyReport = runScenario(ttlScenario, earlyStopRunner);
   assert.equal(earlyReport.ok, false);
   assert.equal(earlyReport.divergingStep, 3);

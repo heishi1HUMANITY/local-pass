@@ -31,7 +31,10 @@ function buildRunnerBinary(cargoBin) {
     throw new Error(`Failed to build conformance_runner: ${res.stderr}`);
   }
   const exe = process.platform === "win32" ? "conformance_runner.exe" : "conformance_runner";
-  return path.join(REPO_ROOT, "target", "debug", exe);
+  const targetDir = process.env.CARGO_TARGET_DIR
+    ? path.resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR)
+    : path.join(REPO_ROOT, "target");
+  return path.join(targetDir, "debug", exe);
 }
 
 function main() {

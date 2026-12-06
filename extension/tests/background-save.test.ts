@@ -353,9 +353,13 @@ test("FEAT-08 conformance: SaveBroker aligns with LocalPassPasswordSaveIngress a
   // 1. Verify cross-model scenario runner against LocalPassPasswordSaveIngress & LocalPassPasswordSave
   const { runScenarioBundle } = await loadScenarioRunnerModule();
   const runner = createExtensionScenarioRunner();
-  const ingressReport = runScenarioBundle(loadScenarioBundle("LocalPassPasswordSaveIngress"), runner);
+  const ingressBundle = loadScenarioBundle("LocalPassPasswordSaveIngress");
+  await runner.prepareBundle(ingressBundle);
+  const ingressReport = runScenarioBundle(ingressBundle, runner);
   assert.equal(ingressReport.ok, true, JSON.stringify(ingressReport, null, 2));
-  const saveReport = runScenarioBundle(loadScenarioBundle("LocalPassPasswordSave"), runner);
+  const saveBundle = loadScenarioBundle("LocalPassPasswordSave");
+  await runner.prepareBundle(saveBundle);
+  const saveReport = runScenarioBundle(saveBundle, runner);
   assert.equal(saveReport.ok, true, JSON.stringify(saveReport, null, 2));
 
   // 2. Drive real SaveBroker through Enable -> Arm -> Capture -> Tick*5 (TTL expiry) -> Deliver (rejected)
