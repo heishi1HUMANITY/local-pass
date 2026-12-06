@@ -12,6 +12,9 @@ internal object BrowserSaveProvenance {
     // Entries require reviewed physical-device evidence for committed WebContents metadata.
     private val releasePins: List<BrowserPin> = emptyList()
 
+    /** Android browser password generation is explicitly disabled pending physical-device qualification. */
+    fun isBrowserGenerationEnabled(): Boolean = false
+
     fun verifiedOrigin(identity: BrowserIdentity, ancestry: List<CommittedFrame>): String? =
         verifiedOrigin(identity, ancestry, releasePins)
 

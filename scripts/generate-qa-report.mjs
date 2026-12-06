@@ -56,14 +56,14 @@ const report = `# LocalPass Verification Report
 
 | Layer | Check | Status | Details |
 | :--- | :--- | :--- | :--- |
-| **Layer 2 (Guardrails)** | \`node scripts/guardrails.mjs\` | **${guardrailsStatus}** | \`LP-ARCH-001/002\`, \`LP-SEC-001/002/003/004\`, \`LP-SLOP-001\`, \`LP-SPEC-001\`, \`LP-DOC-001/002\` |
+| **Layer 2 (Guardrails)** | \`node scripts/guardrails.mjs\` | **${guardrailsStatus}** | \`LP-ARCH-001/002\`, \`LP-SEC-001/002/003/004/005\`, \`LP-SLOP-001\`, \`LP-SPEC-001\`, \`LP-DOC-001/002\` |
 | **Layer 1/2 (Rust Format)** | \`cargo fmt --all -- --check\` | **${fmtStatus}** | Workspace formatting |
 | **Layer 1/2 (Rust Clippy)** | \`cargo clippy --workspace --all-targets -- -D warnings\` | **${clippyStatus}** | \`unsafe_code = "deny"\`, correctness/suspicious/todo/dbg denied |
 | **Layer 3 (Rust Tests)** | \`cargo test --workspace\` | **${rustTestsStatus}** | ${rustSummary} |
 | **Layer 1 (TS Strict)** | \`npm.cmd run typecheck\` | **${extTypecheckStatus}** | \`strict\`, \`noUncheckedIndexedAccess\`, \`noUnusedLocals\`, \`noUnusedParameters\` |
 | **Layer 1 (Ext Bundle)** | \`npm.cmd run build\` | **${extBuildStatus}** | Bundled MV3 extension in \`extension/dist/\` |
 | **Layer 3 (Ext Tests)** | \`npm.cmd test\` | **${extTestStatus}** | ${extSummary} |
-| **Formal TLA+ Model Checks** | \`tlc2.TLC\` (11 specs, v1.7.4) | **${tlaStatus}** | ${tlaSummary} ([tla-coverage-report.md](tla-coverage-report.md)) |
+| **Formal TLA+ Model Checks** | \`tlc2.TLC\` (14 specs, v1.7.4) | **${tlaStatus}** | ${tlaSummary} ([tla-coverage-report.md](tla-coverage-report.md)) |
 | **Implementation Conformance** | Bidirectional TLA+ Conformance | **${conformanceStatus}** | ${conformanceSummary} |
 
 ## 2. Feature Coverage Matrix
@@ -78,6 +78,7 @@ const report = `# LocalPass Verification Report
 | **FEAT-06** (Transport LAN/BLE) | \`LocalPassTransport.tla\`, \`localpass-protocol\` TCP/BLE tests, \`property_invariants::prop_ble_chunk_roundtrip_any_mtu\`, \`prop_ble_chunk_rejects_corrupted_seq_without_panic\`, \`tla_conformance::feat04_05_06_vault_backup_transport_traces_conform\`, \`Feat040506ConformanceTest\` |
 | **FEAT-07** (Android App Autofill) | \`LocalPassAndroidAutofill.tla\`, \`NativeAppBindingTest\`, \`NativeFieldPolicyTest\`, \`SensitiveSurfaceCoordinatorTest\`, \`SensitiveWindowTest\`, \`Feat0107ConformanceTest\`, \`LP-SEC-002\` |
 | **FEAT-08** (Password Save & Update) | \`LocalPassPasswordSave.tla\`, \`LocalPassPasswordSaveIngress.tla\`, \`LocalPassPasswordSaveAdmission.tla\`, \`crates/protocol/src/save.rs\`, \`crates/pc-helper/tests/integration_tests.rs\`, \`extension/tests/background-save.test.ts\`, \`extension/tests/content-save.test.ts\`, \`extension/tests/save-policy.test.ts\`, \`conformance-scenarios.test.ts\`, \`tla_conformance::feat08_password_save_cross_model_traces_conform\`, \`Feat08ConformanceTest\`, \`LP-SEC-001/002/003/004\`, \`LP-SPEC-001\` |
+| **FEAT-09** (Password Generation) | \`LocalPassPasswordGenerationFlow.tla\`, \`LocalPassPasswordGenerationWrite.tla\`, \`LocalPassPasswordGenerationSave.tla\`, \`check_generation_models.py\` (59/59), \`password_generation_policy_check.py\` (2,480 policies), \`extension/tests/password-generator.test.ts\`, \`extension/tests/background-generate.test.ts\`, \`extension/tests/content-generate.test.ts\`, \`PasswordGeneratorTest\`, \`GeneratedDraftControllerTest\`, \`PasswordHistoryTest\`, \`VaultWriterTest\`, \`LP-SEC-005\` |
 `;
 
 fs.writeFileSync(outPath, report, "utf8");

@@ -5,7 +5,7 @@
     2) Rust fmt + Clippy (-D warnings)
     3) Rust workspace tests (unit + property + state-machine model + binary E2E + TLA conformance)
     4) Extension TypeScript strict check, build, and tests (unit + property + conformance)
-    5) Formal TLA+ model checks (all 11 models with TLC v1.7.4)
+    5) Formal TLA+ model checks (all 14 models with TLC v1.7.4)
     6) Bidirectional TLA+ conformance checks (self-test, Rust scenario runner, Android traces if present)
     7) Verification report generation (docs/verification/latest-report.md)
 #>
@@ -137,7 +137,7 @@ try {
         Pop-Location
     }
 
-    Write-Host "=== [5/7] Running Formal TLA+ Model Checks (All 11 TLC v1.7.4 Models) ===" -ForegroundColor Cyan
+    Write-Host "=== [5/7] Running Formal TLA+ Model Checks (All 14 TLC v1.7.4 Models) ===" -ForegroundColor Cyan
     $javaExe = Resolve-JavaExe
     $tlcJar = Resolve-TlcJar -Root $RepoRoot
     $FormalDir = Join-Path $RepoRoot "formal"
@@ -152,7 +152,10 @@ try {
         @{ name = "LocalPassTransport"; deadlock = $false },
         @{ name = "LocalPassPasswordSave"; deadlock = $true },
         @{ name = "LocalPassPasswordSaveIngress"; deadlock = $true },
-        @{ name = "LocalPassPasswordSaveAdmission"; deadlock = $true }
+        @{ name = "LocalPassPasswordSaveAdmission"; deadlock = $true },
+        @{ name = "LocalPassPasswordGenerationFlow"; deadlock = $true },
+        @{ name = "LocalPassPasswordGenerationWrite"; deadlock = $true },
+        @{ name = "LocalPassPasswordGenerationSave"; deadlock = $true }
     )
     Push-Location $FormalDir
     try {
@@ -168,8 +171,6 @@ try {
             $tlcOut | Select-String -Pattern "states generated|distinct states|depth|Model checking completed|Error:" | ForEach-Object { Write-Host "     $_" }
             if ($tlcExit -ne 0) { throw "TLC model check failed for $($m.name)" }
         }
-        $tlaStatus = "PASS"
-        $tlaSummary = "11/11 TLA+ models passed with TLC v1.7.4"
     } finally {
         $statesDir = Join-Path $FormalDir "states"
         if (Test-Path $statesDir) {
@@ -177,6 +178,13 @@ try {
         }
         Pop-Location
     }
+    Write-Host "  -> Running password generation TLA+ matrix & counting oracle..." -ForegroundColor Gray
+    & python formal/check_generation_models.py $tlcJar
+    if ($LASTEXITCODE -ne 0) { throw "formal/check_generation_models.py failed" }
+    & python formal/password_generation_policy_check.py
+    if ($LASTEXITCODE -ne 0) { throw "formal/password_generation_policy_check.py failed" }
+    $tlaStatus = "PASS"
+    $tlaSummary = "14/14 TLA+ models + 59 generation matrix checks + counting oracle passed with TLC v1.7.4"
 
     Write-Host "=== [6/7] Running Bidirectional Implementation Conformance ===" -ForegroundColor Cyan
     & node formal/conformance/self-test.mjs

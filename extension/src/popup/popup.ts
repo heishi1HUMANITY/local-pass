@@ -1,4 +1,9 @@
-import type { SaveMessage, SaveMode } from "../shared/save-protocol.js";
+import {
+  buildSanitizedPolicy,
+  validatePasswordPolicy,
+  type PasswordPolicy,
+} from "../shared/password-generator.js";
+import type { GenFillAck, SaveMessage, SaveMode, SaveViewData } from "../shared/save-protocol.js";
 import type {
   ActiveTabOriginInfo,
   BackgroundRequest,
@@ -120,6 +125,11 @@ function renderDevices(devices: DeviceInfo[]): void {
   savePhone.replaceChildren(new Option("Choose a phone", ""));
   for (const device of devices) savePhone.add(new Option(device.phone_name, device.phone_id));
   savePhone.value = devices.some((device) => device.phone_id === saveSelected) ? saveSelected : "";
+  const genPhone = document.getElementById("gen-phone-id") as HTMLSelectElement;
+  const genSelected = genPhone.value;
+  genPhone.replaceChildren(new Option("Choose a phone", ""));
+  for (const device of devices) genPhone.add(new Option(device.phone_name, device.phone_id));
+  genPhone.value = devices.some((device) => device.phone_id === genSelected) ? genSelected : "";
   fillPhoneId.replaceChildren(new Option("Most recent phone", ""));
   for (const device of devices) {
     fillPhoneId.add(new Option(device.phone_name, device.phone_id));
@@ -191,6 +201,7 @@ async function refreshActiveTab(): Promise<void> {
     idnBadge.classList.add("hidden");
     fillBtn.disabled = true;
     totpBtn.disabled = true;
+    updateGenOrigin(null, false, res.error ?? "Unable to inspect active tab.");
     return;
   }
 
@@ -201,6 +212,7 @@ async function refreshActiveTab(): Promise<void> {
     idnBadge.classList.add("hidden");
     fillBtn.disabled = true;
     totpBtn.disabled = true;
+    updateGenOrigin(null, false, info.error ?? "Unsupported page origin.");
     return;
   }
 
@@ -209,6 +221,8 @@ async function refreshActiveTab(): Promise<void> {
   idnBadge.classList.toggle("hidden", !info.idnWarning);
   fillBtn.disabled = !hostConnected;
   totpBtn.disabled = !hostConnected;
+  const httpsOrigin = info.origin.startsWith("https://") ? info.origin : null;
+  updateGenOrigin(httpsOrigin, Boolean(info.idnWarning), httpsOrigin ? null : "HTTPS page required for generation.");
 }
 
 async function refreshHostStatus(): Promise<void> {
@@ -389,17 +403,164 @@ const saveFeedback = document.getElementById("save-feedback") as HTMLParagraphEl
 let saveViewTimer: TimerHandle | null = null;
 let saveViewPolling = false;
 let saveWasReady = false;
-function sendSave(message: SaveMessage): Promise<BackgroundResponse<{ status?: string; expiresAt?: number }>> {
+let webNavPermission = false;
+
+const genOriginEl = document.getElementById("gen-origin") as HTMLDivElement;
+const genIdnBadge = document.getElementById("gen-idn-badge") as HTMLSpanElement;
+const genPhone = document.getElementById("gen-phone-id") as HTMLSelectElement;
+const genMode = document.getElementById("gen-mode") as HTMLSelectElement;
+const genAccount = document.getElementById("gen-account") as HTMLInputElement;
+const genLength = document.getElementById("gen-length") as HTMLInputElement;
+const genExcluded = document.getElementById("gen-excluded") as HTMLInputElement;
+const genUpperEn = document.getElementById("gen-upper-en") as HTMLInputElement;
+const genUpperReq = document.getElementById("gen-upper-req") as HTMLInputElement;
+const genLowerEn = document.getElementById("gen-lower-en") as HTMLInputElement;
+const genLowerReq = document.getElementById("gen-lower-req") as HTMLInputElement;
+const genDigitsEn = document.getElementById("gen-digits-en") as HTMLInputElement;
+const genDigitsReq = document.getElementById("gen-digits-req") as HTMLInputElement;
+const genPunctEn = document.getElementById("gen-punct-en") as HTMLInputElement;
+const genPunctReq = document.getElementById("gen-punct-req") as HTMLInputElement;
+const genPolicySummary = document.getElementById("gen-policy-summary") as HTMLParagraphElement;
+const genAlphabetEl = document.getElementById("gen-alphabet") as HTMLDivElement;
+const genPolicyError = document.getElementById("gen-policy-error") as HTMLParagraphElement;
+const genConfirmRules = document.getElementById("gen-confirm-rules") as HTMLInputElement;
+const genConfirmRecovery = document.getElementById("gen-confirm-recovery") as HTMLInputElement;
+const genFillBtn = document.getElementById("gen-fill-btn") as HTMLButtonElement;
+const genCancelBtn = document.getElementById("gen-cancel-btn") as HTMLButtonElement;
+const genStatusBtn = document.getElementById("gen-status-btn") as HTMLButtonElement;
+const genDismissBtn = document.getElementById("gen-dismiss-btn") as HTMLButtonElement;
+const genFeedback = document.getElementById("gen-feedback") as HTMLParagraphElement;
+
+let genOriginHttps: string | null = null;
+let genBusy = false;
+
+function setGenFeedback(text: string | null, kind: "ok" | "err" = "ok"): void {
+  if (!text) {
+    genFeedback.classList.add("hidden");
+    genFeedback.textContent = "";
+    return;
+  }
+  genFeedback.textContent = text;
+  genFeedback.className = `feedback ${kind}`;
+}
+
+function readUiPolicy(): PasswordPolicy {
+  const parsedLen = Number.parseInt(genLength.value, 10);
+  return buildSanitizedPolicy({
+    length: Number.isFinite(parsedLen) ? parsedLen : 0,
+    classes: {
+      uppercase: { enabled: genUpperEn.checked, required: genUpperReq.checked },
+      lowercase: { enabled: genLowerEn.checked, required: genLowerReq.checked },
+      digits: { enabled: genDigitsEn.checked, required: genDigitsReq.checked },
+      punctuation: { enabled: genPunctEn.checked, required: genPunctReq.checked },
+    },
+    excludedInput: genExcluded.value,
+  });
+}
+
+function syncClassTogglePairs(): void {
+  const pairs: Array<[HTMLInputElement, HTMLInputElement]> = [
+    [genUpperEn, genUpperReq],
+    [genLowerEn, genLowerReq],
+    [genDigitsEn, genDigitsReq],
+    [genPunctEn, genPunctReq],
+  ];
+  for (const [en, req] of pairs) {
+    if (!en.checked) {
+      req.checked = false;
+      req.disabled = true;
+    } else {
+      req.disabled = false;
+    }
+  }
+}
+
+function updateGenPolicyUi(): boolean {
+  syncClassTogglePairs();
+  const policy = readUiPolicy();
+  const res = validatePasswordPolicy(policy);
+  const reqText = res.requiredClasses.length > 0 ? res.requiredClasses.join(", ") : "none";
+  genPolicySummary.textContent =
+    `Alphabet: ${res.alphabet.length} chars | Required: ${reqText} | Length: ${policy.length || "?"} | Strength: ${res.bitStrength} bits`;
+  genAlphabetEl.textContent = res.alphabet.length > 0 ? res.alphabet.join("") : "(empty alphabet)";
+  if (!res.ok) {
+    genPolicyError.textContent = res.error;
+    genPolicyError.classList.remove("hidden");
+  } else {
+    genPolicyError.textContent = "";
+    genPolicyError.classList.add("hidden");
+  }
+  return res.ok;
+}
+
+function updateGenButtonState(): void {
+  const policyValid = updateGenPolicyUi();
+  const canSubmit = webNavPermission &&
+    genOriginHttps !== null &&
+    genPhone.value.length > 0 &&
+    genAccount.value.length > 0 &&
+    genConfirmRules.checked &&
+    genConfirmRecovery.checked &&
+    policyValid &&
+    !genBusy;
+  genFillBtn.disabled = !canSubmit;
+}
+
+function updateGenOrigin(httpsOrigin: string | null, idnWarning: boolean, errorText: string | null): void {
+  genOriginHttps = httpsOrigin;
+  if (httpsOrigin) {
+    genOriginEl.textContent = httpsOrigin;
+    genOriginEl.classList.remove("invalid");
+    genIdnBadge.classList.toggle("hidden", !idnWarning);
+  } else {
+    genOriginEl.textContent = errorText ?? "HTTPS page required for generation.";
+    genOriginEl.classList.add("invalid");
+    genIdnBadge.classList.add("hidden");
+  }
+  updateGenButtonState();
+}
+
+function sendSave(message: SaveMessage): Promise<BackgroundResponse<SaveViewData> & Partial<GenFillAck>> {
   return new Promise((resolve) => chrome.runtime.sendMessage(message, (response) => {
     if (chrome.runtime.lastError) { resolve({ ok: false, error: "Save unavailable." }); return; }
-    resolve(response as BackgroundResponse<{ status?: string; expiresAt?: number }> ?? { ok: false });
+    resolve((response as BackgroundResponse<SaveViewData> & Partial<GenFillAck>) ?? { ok: false });
   }));
 }
 async function updateSavePermission(): Promise<void> {
   const enabled = await chrome.permissions.contains({ permissions: ["webNavigation"] });
+  webNavPermission = enabled;
   saveEnable.disabled = enabled;
   saveDisable.disabled = !enabled;
   savePrepare.disabled = !enabled;
+  if (!enabled && !genFeedback.textContent) {
+    setGenFeedback("Enable save permission above before generating.", "err");
+  } else if (enabled && genFeedback.textContent === "Enable save permission above before generating.") {
+    setGenFeedback(null);
+  }
+  updateGenButtonState();
+}
+function formatGenStatusText(status: string, expiresAt?: number): { text: string; kind: "ok" | "err" } | null {
+  if (status === "FILLED" && expiresAt) {
+    return { text: `Filled. Submit on the page (${formatCountdown(expiresAt - Date.now())}).`, kind: "ok" };
+  }
+  if (status === "PARTIALLY_FILLED") {
+    return { text: "Partially filled. Clear password fields on the page before retrying.", kind: "err" };
+  }
+  if (status === "PENDING") return { text: "Pending phone review.", kind: "ok" };
+  if (status === "DONE") return { text: "Saved.", kind: "ok" };
+  if (status === "NOT_SAVED") {
+    return {
+      text: "Not saved. Keep any authenticated session open, check phone review, and use the service's authenticated password change or account-recovery flow.",
+      kind: "err",
+    };
+  }
+  if (status === "UNKNOWN") {
+    return {
+      text: "Save status unknown. Check status/phone review, and keep any authenticated session open to use the service's authenticated change or account-recovery flow.",
+      kind: "err",
+    };
+  }
+  return null;
 }
 async function updateSaveView(): Promise<void> {
   if (saveViewPolling) return;
@@ -410,16 +571,26 @@ async function updateSaveView(): Promise<void> {
     if (state?.status === "READY" && state.expiresAt) {
       saveWasReady = true;
       saveFeedback.textContent = `Ready for one submission: ${formatCountdown(state.expiresAt - Date.now())}`;
+    } else if (state?.status === "FILLED" && state.expiresAt) {
+      saveWasReady = true;
+      saveFeedback.textContent = `Filled. Submit on the page (${formatCountdown(state.expiresAt - Date.now())}).`;
+    } else if (state?.status === "PARTIALLY_FILLED") {
+      saveWasReady = false;
+      saveFeedback.textContent = "Partially filled. Clear password fields on the page before retrying.";
     } else if (state?.status === "PENDING") {
-      saveWasReady = false; saveFeedback.textContent = "Waiting for phone review.";
+      saveWasReady = false; saveFeedback.textContent = "Pending phone review.";
     } else if (state?.status === "DONE") {
-      saveWasReady = false; saveFeedback.textContent = "Saved after phone approval.";
+      saveWasReady = false; saveFeedback.textContent = "Saved.";
     } else if (state?.status === "NOT_SAVED") {
       saveWasReady = false; saveFeedback.textContent = "Not saved. Check the password at the service.";
     } else if (state?.status === "UNKNOWN") {
-      saveWasReady = false; saveFeedback.textContent = "Status unknown. Check status or the password at the service.";
+      saveWasReady = false; saveFeedback.textContent = "Save status unknown. Check status or the password at the service.";
     } else if (saveWasReady) {
       saveWasReady = false; saveFeedback.textContent = "Save unavailable. Prepare again.";
+    }
+    const genMsg = state ? formatGenStatusText(state.status, state.expiresAt) : null;
+    if (genMsg) {
+      setGenFeedback(genMsg.text, genMsg.kind);
     }
   } finally { saveViewPolling = false; }
 }
@@ -478,6 +649,79 @@ saveDismiss.addEventListener("click", (event) => {
   if (!event.isTrusted) return;
   void sendSave({ type: "LOCALPASS_SAVE_DISMISS" }).then((result) => {
     saveFeedback.textContent = result.ok ? "Result dismissed." : "Save is still active.";
+    void updateSavePermission();
+  });
+});
+
+for (const el of [
+  genPhone, genMode, genAccount, genLength, genExcluded,
+  genUpperEn, genUpperReq, genLowerEn, genLowerReq,
+  genDigitsEn, genDigitsReq, genPunctEn, genPunctReq,
+  genConfirmRules, genConfirmRecovery,
+]) {
+  el.addEventListener("input", updateGenButtonState);
+  el.addEventListener("change", updateGenButtonState);
+}
+
+genFillBtn.addEventListener("click", (event) => {
+  if (!event.isTrusted || genBusy) return;
+  void (async () => {
+    genBusy = true;
+    updateGenButtonState();
+    try {
+      const policy = readUiPolicy();
+      const mode = genMode.value as SaveMode;
+      const result = await sendSave({
+        type: "LOCALPASS_GEN_PREPARE_AND_FILL",
+        phoneId: genPhone.value,
+        mode,
+        account: genAccount.value,
+        policy,
+        targetModeConfirmed: genConfirmRules.checked,
+        recoveryConfirmed: genConfirmRecovery.checked,
+      });
+      if (!result.ok) {
+        if (result.partiallyFilled || result.errorCode === "PARTIALLY_FILLED") {
+          setGenFeedback("Partially filled. Clear password fields on the page before retrying.", "err");
+        } else if (result.errorCode === "MAX_LENGTH_EXCEEDED" && typeof result.maxLength === "number") {
+          setGenFeedback(
+            `Site maxLength (${result.maxLength}) is shorter than policy length (${policy.length}). LocalPass never truncates or lowers the 128-bit floor.`,
+            "err"
+          );
+        } else {
+          setGenFeedback(result.error ?? "Could not generate and fill password.", "err");
+        }
+        return;
+      }
+      await updateSaveView();
+    } finally {
+      genBusy = false;
+      updateGenButtonState();
+    }
+  })();
+});
+
+genCancelBtn.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void sendSave({ type: "LOCALPASS_SAVE_CANCEL" }).then(() => {
+    setGenFeedback("Cancellation requested. Check status.", "ok");
+    void updateSavePermission();
+  });
+});
+
+genStatusBtn.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void sendSave({ type: "LOCALPASS_SAVE_STATUS" }).then((result) => {
+    const status = result.data?.status ?? "UNKNOWN";
+    const msg = formatGenStatusText(status, result.data?.expiresAt);
+    setGenFeedback(msg?.text ?? "Save status unknown. Check status or the password at the service.", msg?.kind ?? "err");
+  });
+});
+
+genDismissBtn.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void sendSave({ type: "LOCALPASS_SAVE_DISMISS" }).then((result) => {
+    setGenFeedback(result.ok ? null : "Save is still active.", result.ok ? "ok" : "err");
     void updateSavePermission();
   });
 });

@@ -2,9 +2,9 @@
 
 - **Model Checker**: TLC v1.7.4 (`tla2tools-1.7.4.jar`, SHA-256: `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`)
 - **Java Runtime**: JDK 17
-- **Run Scope**: Exhaustive finite-state model checking across all **11** TLA+ specifications in `formal/`
+- **Run Scope**: Exhaustive finite-state model checking across all **14** TLA+ specifications in `formal/`
 
-## 1. Live TLC Model Checking Results (All 11 Models)
+## 1. Live TLC Model Checking Results (All 14 Models)
 
 | # | Model | Mode / Flags | Actions Modeled | Safety Invariants | Liveness Properties | States Generated | Distinct States | Search Depth | Result |
 | :--- | :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |
@@ -19,6 +19,9 @@
 | 9 | [LocalPassPasswordSave.tla](../../formal/LocalPassPasswordSave.tla) | `-deadlock` (temporal enabled) | 12 | 15 | 1 | 367,366 | 126,476 | 15 | **PASS** |
 | 10 | [LocalPassPasswordSaveIngress.tla](../../formal/LocalPassPasswordSaveIngress.tla) | `-deadlock` (temporal enabled) | 7 | 2 | 1 | 278 | 98 | 12 | **PASS** |
 | 11 | [LocalPassPasswordSaveAdmission.tla](../../formal/LocalPassPasswordSaveAdmission.tla) | `-deadlock` | 3 | 3 | 0 | 259 | 26 | 6 | **PASS** |
+| 12 | [LocalPassPasswordGenerationFlow.tla](../../formal/LocalPassPasswordGenerationFlow.tla) | `-deadlock` (temporal enabled) | 11 | 7 | 4 | 773 | 346 | 11 | **PASS** |
+| 13 | [LocalPassPasswordGenerationWrite.tla](../../formal/LocalPassPasswordGenerationWrite.tla) | `-deadlock` (temporal enabled) | 11 | 4 | 1 | 64,508 | 19,004 | 13 | **PASS** |
+| 14 | [LocalPassPasswordGenerationSave.tla](../../formal/LocalPassPasswordGenerationSave.tla) | `-deadlock` (temporal enabled) | 5 | 2 | 1 | 22,756 | 9,832 | 12 | **PASS** |
 
 ## 2. Requirement-by-Requirement Feature Coverage
 
@@ -32,6 +35,7 @@
 | **FEAT-06** | Never select routable WAN endpoint; save never uses BLE; disconnect cleans state; BLE reassembly buffer consistent with in-progress frame | `LocalPassTransport` | `NeverSelectRoutableEndpoint`, `SaveNeverUsesBle`, `DisconnectedMeansCleanState`, `BleBufferConsistentWithInProgress`, `ConnectionTerminates`, `BleReassemblyTerminates` | Rust (`feat04_05_06_vault_backup_transport_traces_conform`, `prop_ble_chunk_roundtrip_any_mtu`, `tcp_frame_transport_roundtrip_and_demux`), Android (`Feat040506ConformanceTest`) |
 | **FEAT-07** | Strong biometric + `CryptoObject` required; app identity + certificate + `AutofillId` field binding preserved; no delivery after expiry or target change; no residual DEK | `LocalPassAndroidAutofill` | `StrongBiometricAndCryptoObjectRequired`, `AppIdentityAndFieldBindingPreserved`, `NoDeliveryAfterExpiry`, `NoDeliveryAfterTargetChange`, `NoResidualDekAfterTermination`, `AutofillTerminates` | Android (`NativeAppBindingTest`, `NativeFieldPolicyTest`, `SensitiveSurfaceCoordinatorTest`, `SensitiveWindowTest`, `Feat0107ConformanceTest`, `LP-SEC-002`) |
 | **FEAT-08** | Save commit requires bound biometric approval, verified source, fresh version; at most one commit; owner-only generic status; PC secret within 5s budget and eventually leaves; LAN-only & per-peer opt-in admission | `LocalPassPasswordSave`, `LocalPassPasswordSaveIngress`, `LocalPassPasswordSaveAdmission` | `CommitRequiresBoundApproval`, `CommitRequiresVerifiedSource`, `CommitRequiresFreshVersion`, `AtMostOneCommit`, `DoneRequiresApprovedResolution`, `StatusIsOwnerOnlyAndGeneric`, `AcceptedCancellationExcludesCompletion`, `ActiveOperationTerminates`, `QuoteNeedsConsent`, `PcSecretWithinBudget`, `PcSecretEventuallyLeaves`, `PhoneMustOptInByPeer`, `SaveIsLanOnly`, `OnlyVerifiedBrowsersStartLocalSave` | Rust (`feat08_password_save_cross_model_traces_conform`, `crates/pc-helper/tests/integration_tests.rs`), Extension (`background-save.test.ts`, `content-save.test.ts`, `save-policy.test.ts`, `conformance-scenarios.test.ts`), Android (`SaveWireTest`, `RemoteSaveCoordinatorTest`, `BrowserSaveCoordinatorTest`, `Feat08ConformanceTest`) |
+| **FEAT-09** | CSPRNG password generation (`>= 2^128` counting floor, unbiased rejection sampling); explicit consent & single-target binding; zero PC disk/clipboard/cache custody; strict history retention (`pinned` anchor preserved) & bound biometric commit | `LocalPassPasswordGenerationFlow`, `LocalPassPasswordGenerationWrite`, `LocalPassPasswordGenerationSave` | `ArmedWithConsent`, `RevocationClearsCustody`, `StrongOutput`, `OnePlacement`, `Custody`, `CaptureBound`, `CompletePlacement`, `FirstWriteBound`, `SecondWriteBound`, `NoUndoExposure`, `Terminates`, `EveryWriteAuthorized`, `CompatibleWrites`, `VaultOnlyAfterCommit`, `RecoverableReplacement`, `StoredMatchesHandoff`, `VaultAwaitsHandoff`, `Settles` | Formal (`check_generation_models.py`, `password_generation_policy_check.py`), Rust (`crates/pc-helper/tests/integration_tests.rs`), Extension (`password-generator.test.ts`, `background-save.test.ts`, `content-save.test.ts`), Android (`PasswordGeneratorTest`, `PasswordHistoryTest`, `VaultWriterTest`, `GeneratedDraftControllerTest`), Guardrails (`LP-SEC-005`) |
 
 ## 3. Bidirectional Conformance Architecture
 

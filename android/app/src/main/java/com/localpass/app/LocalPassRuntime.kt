@@ -24,6 +24,7 @@ import com.localpass.app.protocol.ReplayGuard
 import com.localpass.app.protocol.SaveCommand
 import com.localpass.app.protocol.SaveWire
 import com.localpass.app.save.BrowserSaveCoordinator
+import com.localpass.app.save.GeneratedDraftController
 import com.localpass.app.save.RemoteSaveCoordinator
 import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.transport.BleGattTransport
@@ -96,6 +97,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal val savePolicy = runtime.savePolicy
     internal val pendingSaves = runtime.pendingSaves
     internal val reviewClosed = runtime.reviewClosed
+    internal val generatedDraft = runtime.generatedDraft
+    internal val generatedDraftClosed = runtime.generatedDraftClosed
 }
 
 /** Application-owned transports and approval state. Lifecycle mutations are made on the main thread. */
@@ -110,6 +113,15 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     private val browserReviewRequestCodes = AtomicInteger(10_000)
     private val _reviewClosed = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val reviewClosed = _reviewClosed.asSharedFlow()
+    private val _generatedDraftClosed = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val generatedDraftClosed = _generatedDraftClosed.asSharedFlow()
+    val generatedDraftController = GeneratedDraftController(
+        vault = vaultRepository,
+        surfaceCoordinator = surfaceCoordinator,
+        elapsed = SystemClock::elapsedRealtime,
+        onExpiredOrClosed = { reason -> if (reason != null) _generatedDraftClosed.tryEmit(reason) }
+    )
+    val generatedDraft = generatedDraftController.uiState
     private val _savePolicy = MutableStateFlow(pairingStore.savePolicy())
     val savePolicy = _savePolicy.asStateFlow()
     private val _pendingSaves = MutableStateFlow<List<RemoteSaveCoordinator.PendingSummary>>(emptyList())
@@ -213,6 +225,7 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     fun lockVault() {
         idle?.cancel()
         idle = null
+        generatedDraftController.discard()
         _settings.update { it.copy(allowDevLocalhost = false) }
         vaultRepository.lock()
         _vault.value = readVaultState()

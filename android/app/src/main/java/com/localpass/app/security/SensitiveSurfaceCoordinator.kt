@@ -2,7 +2,7 @@ package com.localpass.app.security
 
 /** Single process-wide owner for protected UI and the biometric prompt it opens. */
 class SensitiveSurfaceCoordinator {
-    enum class Kind { PC_FILL, NATIVE_FILL, SAVE_REVIEW, MANUAL_VAULT, HISTORY_RECOVERY }
+    enum class Kind { PC_FILL, NATIVE_FILL, SAVE_REVIEW, MANUAL_VAULT, HISTORY_RECOVERY, GENERATED_EDITOR }
 
     private class Slot(val token: Any, val kind: Kind, var closing: Boolean = false, var prompt: Any? = null)
     private val lock = Any()

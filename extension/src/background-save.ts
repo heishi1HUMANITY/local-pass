@@ -1,13 +1,42 @@
+import { extractCanonicalOrigin, validateOriginString } from "./shared/origin.js";
+import { validatePasswordPolicy } from "./shared/password-generator.js";
 import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
 import { NATIVE_HOST_NAME } from "./shared/protocol.js";
-import { utf8Length, type SaveArm, type SaveCandidate, type SaveMessage, type SaveMode, type SaveStatus } from "./shared/save-protocol.js";
+import {
+  utf8Length,
+  type GenDisarmMessage,
+  type GenFillAck,
+  type GenFillMessage,
+  type GenPrepareAndFillMessage,
+  type SaveArm,
+  type SaveCandidate,
+  type SaveMessage,
+  type SaveMode,
+  type SaveStatus,
+} from "./shared/save-protocol.js";
 
 type Reply = { ok: boolean; cmd?: string; data?: Record<string, unknown> | null; error?: string | null };
 type Arm = { tabId: number; windowId: number; documentId: string; origin: string; phoneId: string; mode: SaveMode;
   account: string; operationId: string; expiresAt: number; port: chrome.runtime.Port; timer: TimerHandle | null;
   handoff: boolean; receiving: boolean; expectedDestination: string | null;
-  navigationUrl: string | null; navigationTimer: TimerHandle | null };
+  navigationUrl: string | null; navigationTimer: TimerHandle | null; isGeneration: boolean };
 type Receipt = { phoneId: string; operationId: string; status: SaveStatus; cancelRequested: boolean };
+
+export type GenerationState = "READY" | "FILLED" | "PARTIALLY_FILLED";
+
+export interface GenerationBinding {
+  readonly operationId: string;
+  readonly phoneId: string;
+  readonly mode: SaveMode;
+  readonly confirmedAccount: string;
+  readonly tabId: number;
+  readonly windowId: number;
+  readonly documentId: string;
+  readonly origin: string;
+  readonly navigationGeneration: number;
+  readonly expiresAt: number;
+  readonly state: GenerationState;
+}
 
 function exchange(port: chrome.runtime.Port, request: object): Promise<Reply> {
   return new Promise((resolve, reject) => {
@@ -30,11 +59,13 @@ function utf8Bounded(value: string, max: number): boolean {
 function validAccount(account: string): boolean {
   return typeof account === "string" && utf8Bounded(account, 512) && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(account);
 }
-function httpsOrigin(url: string | undefined): string | null {
-  try {
-    const parsed = new URL(url ?? "");
-    return parsed.protocol === "https:" && !parsed.username && !parsed.password ? parsed.origin : null;
-  } catch { return null; }
+function canonicalHttpsOrigin(url: string | undefined): string | null {
+  const res = extractCanonicalOrigin(url, { allowDevLocalhost: false });
+  return res.ok && res.scheme === "https" ? res.origin : null;
+}
+function canonicalOriginField(origin: string | undefined): string | null {
+  const res = validateOriginString(origin, { allowDevLocalhost: false });
+  return res.ok && res.scheme === "https" ? res.origin : null;
 }
 function validStatus(value: unknown): value is SaveStatus {
   return value === "PENDING" || value === "DONE" || value === "NOT_SAVED" || value === "UNKNOWN";
@@ -42,11 +73,28 @@ function validStatus(value: unknown): value is SaveStatus {
 
 export class SaveBroker {
   private arm: Arm | null = null;
+  private genBinding: GenerationBinding | null = null;
+  private genOutcome: "PARTIALLY_FILLED" | null = null;
   private receipt: Receipt | null = null;
   private opening: chrome.runtime.Port | null = null;
   private openingToken: object | null = null;
   private openingTab: number | null = null;
   private openingWindow: number | null = null;
+  private readonly navigationGenerations = new Map<number, number>();
+
+  getGenerationBinding(): GenerationBinding | null {
+    return this.genBinding;
+  }
+
+  getNavigationGeneration(tabId: number): number {
+    return this.navigationGenerations.get(tabId) ?? 0;
+  }
+
+  private bumpNavigationGeneration(tabId: number): number {
+    const next = this.getNavigationGeneration(tabId) + 1;
+    this.navigationGenerations.set(tabId, next);
+    return next;
+  }
 
   async handle(message: SaveMessage, sender: chrome.runtime.MessageSender): Promise<object> {
     const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL("popup.html");
@@ -61,21 +109,32 @@ export class SaveBroker {
     }
     if (!popup) return { ok: false, error: "Save unavailable." };
     if (message.type === "LOCALPASS_SAVE_PREPARE") return this.prepare(message.phoneId, message.mode, message.account);
+    if (message.type === "LOCALPASS_GEN_PREPARE_AND_FILL") return this.prepareAndFill(message);
     if (message.type === "LOCALPASS_SAVE_VIEW") {
-      if (this.arm && !this.arm.handoff) return { ok: true, data: { status: "READY", expiresAt: this.arm.expiresAt } };
-      return { ok: true, data: { status: this.receipt?.status ?? "UNAVAILABLE" } };
+      if (this.arm && !this.arm.handoff) {
+        if (this.genBinding?.operationId === this.arm.operationId && this.genBinding.state === "FILLED") {
+          return { ok: true, data: { status: "FILLED", expiresAt: this.arm.expiresAt, operationId: this.arm.operationId } };
+        }
+        return { ok: true, data: { status: "READY", expiresAt: this.arm.expiresAt } };
+      }
+      if (this.receipt) return { ok: true, data: { status: this.receipt.status } };
+      if (this.genOutcome === "PARTIALLY_FILLED") return { ok: true, data: { status: "PARTIALLY_FILLED" } };
+      return { ok: true, data: { status: "UNAVAILABLE" } };
     }
     if (message.type === "LOCALPASS_SAVE_CANCEL") { this.invalidate(true); return { ok: true }; }
     if (message.type === "LOCALPASS_SAVE_DISMISS") {
       if (this.arm || this.openingToken) return { ok: false, error: "Save still active." };
-      this.receipt = null; return { ok: true };
+      this.receipt = null;
+      this.genOutcome = null;
+      return { ok: true };
     }
     return this.status();
   }
 
   private async prepare(phoneId: string, mode: SaveMode, account: string): Promise<object> {
-    if (this.arm || this.openingToken || this.receipt || typeof phoneId !== "string" || !phoneId || typeof account !== "string" || (mode !== "create" && mode !== "replace") ||
+    if (this.arm || this.openingToken || this.receipt || this.genBinding || typeof phoneId !== "string" || !phoneId || typeof account !== "string" || (mode !== "create" && mode !== "replace") ||
         (mode === "replace" ? !validAccount(account) : account !== "")) return { ok: false, error: "Save unavailable." };
+    this.genOutcome = null;
     const token = {};
     this.openingToken = token;
     let tab: chrome.tabs.Tab | undefined;
@@ -87,14 +146,15 @@ export class SaveBroker {
         return { ok: false, error: "Enable save permission first." };
       }
       tab = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
-      origin = httpsOrigin(tab?.url);
-      if (this.openingToken !== token || tab?.id === undefined || !origin) return { ok: false, error: "Save requires an HTTPS page." };
+      origin = canonicalHttpsOrigin(tab?.url);
+      const noneWindowId = chrome.windows?.WINDOW_ID_NONE ?? -1;
+      if (this.openingToken !== token || tab?.id === undefined || tab.windowId === noneWindowId || !origin) return { ok: false, error: "Save requires an HTTPS page." };
       this.openingTab = tab.id;
       this.openingWindow = tab.windowId;
       const browserWindow = await chrome.windows.get(tab.windowId);
       if (!browserWindow.focused || this.openingToken !== token) return { ok: false, error: "Page changed." };
       frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
-      if (this.openingToken !== token || !frame?.documentId || httpsOrigin(frame.url) !== origin) return { ok: false, error: "Page changed." };
+      if (this.openingToken !== token || !frame?.documentId || canonicalHttpsOrigin(frame.url) !== origin) return { ok: false, error: "Page changed." };
       ready = true;
     } catch {
       return { ok: false, error: "Save unavailable." };
@@ -121,13 +181,13 @@ export class SaveBroker {
       const currentTab = await chrome.tabs.get(tab.id);
       const currentFrame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
       const currentWindow = await chrome.windows.get(tab.windowId);
-      if (this.opening !== port || !currentTab.active || !currentWindow.focused || httpsOrigin(currentTab.url) !== origin ||
-          currentFrame?.documentId !== frame.documentId || httpsOrigin(currentFrame.url) !== origin) {
+      if (this.opening !== port || !currentTab.active || !currentWindow.focused || canonicalHttpsOrigin(currentTab.url) !== origin ||
+          currentFrame?.documentId !== frame.documentId || canonicalHttpsOrigin(currentFrame.url) !== origin) {
         port.disconnect(); return { ok: false, error: "Page changed." };
       }
       const arm: Arm = { tabId: tab.id, windowId: tab.windowId, documentId: frame.documentId, origin, phoneId, mode, account,
         operationId: data.operation_id, expiresAt: Date.now() + data.ttl_ms, port, timer: null, handoff: false,
-        receiving: false, expectedDestination: null, navigationUrl: null, navigationTimer: null };
+        receiving: false, expectedDestination: null, navigationUrl: null, navigationTimer: null, isGeneration: false };
       this.opening = null;
       this.openingToken = null;
       this.openingTab = null;
@@ -154,13 +214,185 @@ export class SaveBroker {
     }
   }
 
+  private async prepareAndFill(message: GenPrepareAndFillMessage): Promise<object> {
+    if (this.arm || this.openingToken || this.receipt || this.genBinding) {
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save or generation is already active." };
+    }
+    if (typeof message.phoneId !== "string" || !message.phoneId ||
+        (message.mode !== "create" && message.mode !== "replace") ||
+        message.targetModeConfirmed !== true ||
+        message.recoveryConfirmed !== true ||
+        !validAccount(message.account)) {
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Confirm phone, mode, exact account, target rules, and recovery access first." };
+    }
+    const policyCheck = validatePasswordPolicy(message.policy);
+    if (!policyCheck.ok) {
+      return { ok: false, errorCode: "GENERATION_FAILED", error: policyCheck.error };
+    }
+
+    this.genOutcome = null;
+    const token = {};
+    this.openingToken = token;
+    const noneWindowId = chrome.windows?.WINDOW_ID_NONE ?? -1;
+    let tab: chrome.tabs.Tab | undefined;
+    let origin: string | null = null;
+    let frame: chrome.webNavigation.GetFrameResultDetails | null = null;
+    let navGen = 0;
+    let ready = false;
+    try {
+      if (!await chrome.permissions.contains({ permissions: ["webNavigation"] }) || this.openingToken !== token) {
+        return { ok: false, errorCode: "PERMISSION_REQUIRED", error: "Enable save permission first." };
+      }
+      tab = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+      origin = canonicalHttpsOrigin(tab?.url);
+      if (this.openingToken !== token || tab?.id === undefined || tab.windowId === noneWindowId || !origin) {
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation requires an active HTTPS page." };
+      }
+      this.openingTab = tab.id;
+      this.openingWindow = tab.windowId;
+      navGen = this.getNavigationGeneration(tab.id);
+      const browserWindow = await chrome.windows.get(tab.windowId);
+      if (!browserWindow.focused || this.openingToken !== token || this.getNavigationGeneration(tab.id) !== navGen) {
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
+      }
+      frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
+      if (this.openingToken !== token || !frame?.documentId || canonicalHttpsOrigin(frame.url) !== origin ||
+          this.getNavigationGeneration(tab.id) !== navGen) {
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
+      }
+      ready = true;
+    } catch {
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation unavailable." };
+    } finally {
+      if (!ready && this.openingToken === token) {
+        this.openingToken = null; this.openingTab = null; this.openingWindow = null;
+      }
+    }
+
+    let port: chrome.runtime.Port;
+    try { port = chrome.runtime.connectNative(NATIVE_HOST_NAME); } catch {
+      if (this.openingToken === token) { this.openingToken = null; this.openingTab = null; this.openingWindow = null; }
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save quote unavailable." };
+    }
+    this.opening = port;
+    const openingDeadline = scheduleDeadline(() => { if (this.opening === port) this.invalidate(true); }, Date.now() + 120000);
+    try {
+      const reply = await exchange(port, { cmd: "save_quote", phone_id: message.phoneId });
+      const data = reply.data;
+      if (this.opening !== port || !reply.ok || data?.status !== "READY" ||
+          typeof data.operation_id !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(data.operation_id) ||
+          typeof data.ttl_ms !== "number" || !Number.isFinite(data.ttl_ms) || data.ttl_ms <= 0 || data.ttl_ms > 120000) {
+        port.disconnect();
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save quote unavailable." };
+      }
+      const currentTab = await chrome.tabs.get(tab.id);
+      const currentFrame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
+      const currentWindow = await chrome.windows.get(tab.windowId);
+      if (this.opening !== port || this.getNavigationGeneration(tab.id) !== navGen ||
+          !currentTab.active || currentTab.windowId === noneWindowId || !currentWindow.focused ||
+          canonicalHttpsOrigin(currentTab.url) !== origin || currentFrame?.documentId !== frame.documentId ||
+          canonicalHttpsOrigin(currentFrame.url) !== origin) {
+        port.disconnect();
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
+      }
+
+      const expiresAt = Date.now() + data.ttl_ms;
+      const arm: Arm = {
+        tabId: tab.id, windowId: tab.windowId, documentId: frame.documentId, origin,
+        phoneId: message.phoneId, mode: message.mode, account: message.account,
+        operationId: data.operation_id, expiresAt, port, timer: null, handoff: false,
+        receiving: false, expectedDestination: null, navigationUrl: null, navigationTimer: null,
+        isGeneration: true,
+      };
+      const binding: GenerationBinding = Object.freeze({
+        operationId: arm.operationId,
+        phoneId: arm.phoneId,
+        mode: arm.mode,
+        confirmedAccount: arm.account,
+        tabId: arm.tabId,
+        windowId: arm.windowId,
+        documentId: arm.documentId,
+        origin: arm.origin,
+        navigationGeneration: navGen,
+        expiresAt,
+        state: "READY",
+      });
+
+      this.opening = null;
+      this.openingToken = null;
+      this.openingTab = null;
+      this.openingWindow = null;
+      this.arm = arm;
+      this.genBinding = binding;
+
+      port.onDisconnect.addListener(() => { if (this.arm === arm) this.closeArm(arm); });
+      arm.timer = scheduleDeadline(() => { if (this.arm === arm) this.invalidate(true); }, arm.expiresAt);
+
+      const fillDeadlineMs = Math.min(arm.expiresAt, Date.now() + 5000);
+      const fillRequest: GenFillMessage = {
+        type: "LOCALPASS_GEN_FILL",
+        operationId: arm.operationId,
+        origin: arm.origin,
+        mode: arm.mode,
+        account: arm.account,
+        policy: policyCheck.policy,
+        expiresAt: arm.expiresAt,
+        fillDeadlineMs,
+      };
+
+      const ack = await chrome.tabs.sendMessage(arm.tabId, fillRequest, { documentId: arm.documentId }) as GenFillAck | undefined;
+
+      if (this.arm !== arm || this.genBinding !== binding ||
+          this.getNavigationGeneration(arm.tabId) !== navGen || Date.now() >= arm.expiresAt) {
+        if (this.arm === arm) this.invalidate(true);
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
+      }
+
+      if (!ack?.ok) {
+        if (ack?.partiallyFilled) {
+          this.genOutcome = "PARTIALLY_FILLED";
+          this.genBinding = Object.freeze({ ...binding, state: "PARTIALLY_FILLED" });
+          try { void exchange(arm.port, { cmd: "save_cancel" }).catch(() => undefined); } catch { /* ignore */ }
+          this.closeArm(arm);
+          return {
+            ok: false,
+            partiallyFilled: true,
+            errorCode: "PARTIALLY_FILLED",
+            error: ack.error ?? "Password partially filled. Clear the password fields on the page before retrying.",
+          };
+        }
+        try { void exchange(arm.port, { cmd: "save_cancel" }).catch(() => undefined); } catch { /* ignore */ }
+        this.closeArm(arm);
+        return {
+          ok: false,
+          errorCode: ack?.errorCode ?? "NO_ELIGIBLE_FORM",
+          ...(ack?.maxLength !== undefined ? { maxLength: ack.maxLength } : {}),
+          error: ack?.error ?? "No supported form was found.",
+        };
+      }
+
+      this.genBinding = Object.freeze({ ...binding, state: "FILLED" });
+      void chrome.runtime.sendMessage({ type: "LOCALPASS_SAVE_EVENT" }).catch(() => undefined);
+      return { ok: true, data: { status: "FILLED", expiresAt: arm.expiresAt, operationId: arm.operationId } };
+    } catch {
+      try { port.disconnect(); } catch { /* already closed */ }
+      if (this.arm?.port === port) this.invalidate(false);
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save quote unavailable." };
+    } finally {
+      openingDeadline.cancel();
+      if (this.opening === port) this.opening = null;
+      if (this.openingToken === token) { this.openingToken = null; this.openingTab = null; this.openingWindow = null; }
+    }
+  }
+
   private async candidate(message: SaveCandidate, sender: chrome.runtime.MessageSender): Promise<object> {
     const arm = this.arm;
+    const gen = this.genBinding;
     let secret = message.password;
     message.password = "";
     if (!arm || sender.id !== chrome.runtime.id || sender.frameId !== 0 || sender.tab?.id !== arm.tabId ||
-        sender.documentId !== arm.documentId || sender.origin !== arm.origin ||
-        httpsOrigin(sender.url) !== arm.origin || message.operationId !== arm.operationId) {
+        sender.documentId !== arm.documentId || canonicalOriginField(sender.origin) !== arm.origin ||
+        canonicalHttpsOrigin(sender.url) !== arm.origin || message.operationId !== arm.operationId) {
       secret = "";
       return { ok: false, error: "Save unavailable." };
     }
@@ -168,10 +400,15 @@ export class SaveBroker {
       secret = "";
       return { ok: false, error: "Save unavailable." };
     }
+    if (gen && (gen.operationId !== arm.operationId || gen.state !== "FILLED" || message.username !== gen.confirmedAccount)) {
+      secret = "";
+      this.invalidate(true);
+      return { ok: false, error: "Save unavailable." };
+    }
     if (Date.now() >= arm.expiresAt || typeof message.username !== "string" || !validAccount(message.username) ||
         (arm.mode === "replace" && message.username !== arm.account) || typeof secret !== "string" ||
         !utf8Bounded(secret, 1024) || typeof message.destination !== "string" ||
-        httpsOrigin(message.destination) !== arm.origin ||
+        canonicalHttpsOrigin(message.destination) !== arm.origin ||
         !Number.isSafeInteger(message.deadlineMs) || message.deadlineMs <= Date.now() || message.deadlineMs > Date.now() + 5000) {
       if (arm) this.invalidate(true);
       return { ok: false, error: "Save unavailable." };
@@ -195,8 +432,8 @@ export class SaveBroker {
       chrome.webNavigation.getFrame({ tabId: arm.tabId, frameId: 0 }).catch(() => null),
     ]);
     const focused = tab ? (await chrome.windows.get(tab.windowId).catch(() => null))?.focused === true : false;
-    if (this.arm !== arm || !tab?.active || !focused || httpsOrigin(tab.url) !== arm.origin ||
-        frame?.documentId !== arm.documentId || httpsOrigin(frame.url) !== arm.origin ||
+    if (this.arm !== arm || !tab?.active || !focused || canonicalHttpsOrigin(tab.url) !== arm.origin ||
+        frame?.documentId !== arm.documentId || canonicalHttpsOrigin(frame.url) !== arm.origin ||
         Date.now() >= message.deadlineMs || !secret) {
       secret = "";
       secretExpiry.cancel();
@@ -226,10 +463,12 @@ export class SaveBroker {
   }
 
   beforeNavigate(tabId: number, url: string): void {
+    this.bumpNavigationGeneration(tabId);
     if (this.openingTab === tabId) { this.invalidate(true); return; }
+    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { this.invalidate(true); return; }
     const arm = this.arm;
     if (!arm || arm.tabId !== tabId) return;
-    if (httpsOrigin(url) !== arm.origin) { this.invalidate(true); return; }
+    if (canonicalHttpsOrigin(url) !== arm.origin) { this.invalidate(true); return; }
     if (arm.receiving || arm.handoff) {
       if (arm.expectedDestination !== url) this.invalidate(true);
       else arm.navigationUrl = url;
@@ -242,6 +481,9 @@ export class SaveBroker {
     }, Date.now() + 250);
   }
   sameDocumentNavigation(tabId: number): void {
+    this.bumpNavigationGeneration(tabId);
+    if (this.openingTab === tabId) { this.invalidate(true); return; }
+    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { this.invalidate(true); return; }
     const arm = this.arm;
     if (!arm || arm.tabId !== tabId || arm.receiving || arm.handoff) return;
     arm.navigationTimer?.cancel();
@@ -250,36 +492,53 @@ export class SaveBroker {
     }, Date.now() + 250);
   }
   committed(tabId: number, documentId: string | undefined, url: string): void {
+    this.bumpNavigationGeneration(tabId);
+    if (this.openingTab === tabId) { this.invalidate(true); return; }
+    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { this.invalidate(true); return; }
     const arm = this.arm;
     if (!arm || arm.tabId !== tabId || documentId === arm.documentId) return;
     if (!(arm.handoff && arm.expectedDestination === url)) this.invalidate(true);
   }
 
   invalidateTab(tabId: number): void {
-    if (this.arm?.tabId === tabId || this.openingTab === tabId) this.invalidate(true);
+    if (this.arm?.tabId === tabId || this.openingTab === tabId || this.genBinding?.tabId === tabId) this.invalidate(true);
   }
   activateTab(tabId: number): void {
-    if ((this.arm && this.arm.tabId !== tabId) || (this.openingTab !== null && this.openingTab !== tabId)) this.invalidate(true);
+    if ((this.arm && this.arm.tabId !== tabId) ||
+        (this.openingTab !== null && this.openingTab !== tabId) ||
+        (this.genBinding && this.genBinding.tabId !== tabId)) this.invalidate(true);
   }
 
   focusWindow(windowId: number): void {
+    const noneWindowId = chrome.windows?.WINDOW_ID_NONE ?? -1;
+    if (windowId === noneWindowId) {
+      if (this.arm || this.openingToken || this.genBinding) this.invalidate(true);
+      return;
+    }
     if ((this.arm && this.arm.windowId !== windowId) ||
-        (this.openingWindow !== null && this.openingWindow !== windowId)) this.invalidate(true);
+        (this.openingWindow !== null && this.openingWindow !== windowId) ||
+        (this.genBinding && this.genBinding.windowId !== windowId)) this.invalidate(true);
   }
 
   private closeArm(arm: Arm): void {
     if (this.arm === arm) this.arm = null;
+    if (this.genBinding?.operationId === arm.operationId) this.genBinding = null;
     void chrome.runtime.sendMessage({ type: "LOCALPASS_SAVE_EVENT" }).catch(() => undefined);
     arm.timer?.cancel();
     arm.navigationTimer?.cancel();
     void chrome.tabs.sendMessage(arm.tabId, { type: "LOCALPASS_SAVE_DISARM", operationId: arm.operationId },
       { documentId: arm.documentId }).catch(() => undefined);
+    if (arm.isGeneration) {
+      const disarmGen: GenDisarmMessage = { type: "LOCALPASS_GEN_DISARM", operationId: arm.operationId };
+      void chrome.tabs.sendMessage(arm.tabId, disarmGen, { documentId: arm.documentId }).catch(() => undefined);
+    }
     try { arm.port.disconnect(); } catch { /* already closed */ }
   }
   invalidate(requestCancel: boolean): void {
     this.openingToken = null;
     this.openingTab = null;
     this.openingWindow = null;
+    this.genBinding = null;
     if (this.opening) { const port = this.opening; this.opening = null; try { port.disconnect(); } catch { /* closed */ } }
     const arm = this.arm;
     if (arm) this.closeArm(arm);
@@ -303,7 +562,15 @@ export class SaveBroker {
   }
   private async status(): Promise<object> {
     const arm = this.arm;
-    if (arm && !arm.handoff) return { ok: true, data: { status: "READY", expiresAt: arm.expiresAt } };
+    if (arm && !arm.handoff) {
+      if (this.genBinding?.operationId === arm.operationId && this.genBinding.state === "FILLED") {
+        return { ok: true, data: { status: "FILLED", expiresAt: arm.expiresAt, operationId: arm.operationId } };
+      }
+      return { ok: true, data: { status: "READY", expiresAt: arm.expiresAt } };
+    }
+    if (this.genOutcome === "PARTIALLY_FILLED" && !this.receipt) {
+      return { ok: true, data: { status: "PARTIALLY_FILLED" } };
+    }
     const receipt = this.receipt;
     if (!receipt) return { ok: true, data: { status: "UNKNOWN" } };
     if (receipt.status === "DONE" || receipt.status === "NOT_SAVED") return { ok: true, data: { status: receipt.status } };

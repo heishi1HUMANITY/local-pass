@@ -30,6 +30,39 @@ internal data class PasswordHistory(val pinned: HistoryValue? = null, val recent
         return result
     }
 
+    fun displaceStrict(active: String, replacement: String, now: Long): PasswordHistory? {
+        if (active == replacement) return this
+        if (now < 0) return null
+        val value = HistoryValue(active, now)
+        var proposed = if (pinned == null) {
+            copy(pinned = value)
+        } else if (active == pinned.password) {
+            this
+        } else {
+            copy(recent = (recent.filterNot { it.password == active } + value).takeLast(2))
+        }
+        while (proposed.encodedSize() > MAX_HISTORY_BYTES && proposed.recent.isNotEmpty()) {
+            proposed = proposed.copy(recent = proposed.recent.drop(1))
+        }
+        val encoded = proposed.encode()
+        val withinLimit = try {
+            encoded.size <= MAX_HISTORY_BYTES
+        } finally {
+            encoded.zeroize()
+        }
+        if (!withinLimit) return null
+        if (proposed.recent.size > 2) return null
+        val pinnedPreserved = if (pinned != null) {
+            proposed.pinned == pinned
+        } else {
+            proposed.pinned == value
+        }
+        if (!pinnedPreserved) return null
+        val activePreserved = proposed.pinned?.password == active || proposed.recent.any { it.password == active }
+        if (!activePreserved) return null
+        return proposed
+    }
+
     private fun encodedSize(): Int {
         val bytes = encode()
         return try { bytes.size } finally { bytes.zeroize() }

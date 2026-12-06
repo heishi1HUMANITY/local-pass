@@ -149,7 +149,7 @@ private fun isolatedSource(source: String): String = buildString {
     append('\u2069')
 }
 
-private class RevealPanel(context: Context, private val controller: SaveRevealController, private val provider: SaveCandidatePreview) : LinearLayout(context) {
+internal class RevealPanel(context: Context, private val controller: SaveRevealController, private val provider: SaveCandidatePreview) : LinearLayout(context) {
     private val value = TextView(context)
     init {
         orientation = VERTICAL
