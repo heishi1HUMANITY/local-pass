@@ -1728,11 +1728,30 @@ export function checkCsprngAndTestRngGuardrails(root = DEFAULT_ROOT, violations 
       regex: /^[ \t]*import[ \t]+[^\r\n]*(?:\.test\.|tests\/|src\/test\/)/,
       message: "Production Android code must not import from test packages or test directories.",
     },
+    {
+      regex: /:\s*(?:java\.security\.)?SecureRandom\s*\(|object\s*:\s*(?:java\.security\.)?SecureRandom\b/,
+      message: "Subclassing SecureRandom is prohibited in production Android code.",
+    },
+    {
+      regex: /\.setSeed\s*\(|\b(?:java\.security\.)?SecureRandom\s*\(\s*[^)\s]/,
+      message: "Seeding SecureRandom (setSeed or non-empty constructor arguments) is prohibited in production Android code.",
+    },
+    {
+      regex: /\bgenerateWithRandom\s*\(/,
+      message: "Calling generateWithRandom(...) is prohibited in production Android code.",
+    },
   ];
 
   for (const file of ktFiles) {
     const cleaned = stripKotlinComments(fs.readFileSync(file, "utf8"));
+    const rel = path.relative(root, file).replace(/\\/g, "/");
     const patterns = [...ktBasePatterns];
+    if (!rel.endsWith("/PasswordGenerator.kt")) {
+      patterns.push({
+        regex: /\b(?:generateForTest|generateWithByteSourceForTest|[A-Za-z0-9_]*ForTest)\s*\(/,
+        message: "Calling *ForTest(...) helpers is prohibited in production Android code outside PasswordGenerator.kt.",
+      });
+    }
     if (/^[ \t]*import[ \t]+java\.util\.\*/m.test(cleaned)) {
       patterns.push({
         regex: /\bRandom\s*(?:\(|::|\.)|:\s*Random\b/,

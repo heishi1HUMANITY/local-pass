@@ -1064,6 +1064,21 @@ test("LP-SEC-005 rejects java.util.Random, kotlin.random.Random, aliased/wildcar
         "android/app/src/main/java/com/localpass/app/BadTestHook.kt",
         `package com.localpass.app\nimport com.localpass.app.test.TestRng\nclass BadTestHook { val r = DeterministicRng() }\n`
       );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadSecureRandomSubclass.kt",
+        `package com.localpass.app\nimport java.security.SecureRandom\nclass BadSecureRandomSubclass : SecureRandom() {}\nobject AnonRng : SecureRandom()\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadSecureRandomSeed.kt",
+        `package com.localpass.app\nimport java.security.SecureRandom\nclass BadSecureRandomSeed {\n  val a = SecureRandom(byteArrayOf(1, 2, 3))\n  fun f() { SecureRandom().setSeed(42L) }\n}\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadForTestCall.kt",
+        `package com.localpass.app\nclass BadForTestCall {\n  fun a() = PasswordGenerator.generateForTest()\n  fun b() = PasswordGenerator.generateWithByteSourceForTest()\n  fun c() = PasswordGenerator.generateWithRandom()\n}\n`
+      );
     },
     (root) => {
       const violations = checkCsprngAndTestRngGuardrails(root);
@@ -1075,12 +1090,27 @@ test("LP-SEC-005 rejects java.util.Random, kotlin.random.Random, aliased/wildcar
         "BadKotlinDirect.kt",
         "BadKotlinWildcard.kt",
         "BadTestHook.kt",
+        "BadSecureRandomSubclass.kt",
+        "BadSecureRandomSeed.kt",
+        "BadForTestCall.kt",
       ]) {
         assert.ok(
           violations.some((v) => v.ruleId === "LP-SEC-005" && v.rel.endsWith(file)),
           `Expected LP-SEC-005 violation for ${file}, got: ${JSON.stringify(violations)}`
         );
       }
+      assert.equal(
+        violations.filter((v) => v.rel.endsWith("BadSecureRandomSubclass.kt")).length,
+        2
+      );
+      assert.equal(
+        violations.filter((v) => v.rel.endsWith("BadSecureRandomSeed.kt")).length,
+        2
+      );
+      assert.equal(
+        violations.filter((v) => v.rel.endsWith("BadForTestCall.kt")).length,
+        3
+      );
     }
   );
 });
