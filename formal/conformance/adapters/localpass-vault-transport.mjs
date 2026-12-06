@@ -137,7 +137,7 @@ export const localPassBackupAdapter = {
           break;
         case "CompletePicker":
           clauses.push(
-            `CompletePicker(${tlaBool(Boolean(params.lpbkAuth ?? true))}, ${tlaStr(params.valueTag ?? "b1")})`
+            `CompletePicker(${tlaStr(typeof params.lpbkAuth === "string" ? params.lpbkAuth : params.lpbkAuth === false ? "invalid_auth" : "valid")}, ${tlaStr(params.valueTag ?? "b1")})`
           );
           break;
         case "CommitRestore":
