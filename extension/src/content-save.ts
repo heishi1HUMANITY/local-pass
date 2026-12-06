@@ -1,10 +1,13 @@
-import { permitsGesture, resolveSaveSubmission } from "./content-save-policy.js";
+import { permitsGesture, resolveGenerationSubmission, resolveSaveSubmission } from "./content-save-policy.js";
+import { extractCanonicalOrigin } from "./shared/origin.js";
+import { generatePassword, validatePasswordPolicy } from "./shared/password-generator.js";
 import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
-import { utf8Length, type SaveArm, type SaveCandidate } from "./shared/save-protocol.js";
+import { utf8Length, type GenFillAck, type GenFillMessage, type SaveArm, type SaveCandidate } from "./shared/save-protocol.js";
 
 type FormFields = { form: HTMLFormElement; passwords: HTMLInputElement[]; account: HTMLInputElement | null };
-type Armed = { request: SaveArm; fields: FormFields; expired: boolean; used: boolean; timer: TimerHandle };
+type Armed = { request: SaveArm; fields: FormFields; expired: boolean; used: boolean; generatedMode: boolean; timer: TimerHandle };
 let armed: Armed | null = null;
+const consumedGenOperations = new Set<string>();
 let gesture: { form: HTMLFormElement; submitter: HTMLElement | null; at: number } | null = null;
 let indicator: HTMLDivElement | null = null;
 function rememberGesture(value: NonNullable<typeof gesture>): void { gesture = value; }
@@ -24,10 +27,19 @@ function showIndicator(input: HTMLInputElement, text: string): void {
 const attr = (element: Element, name: string): string | null => Element.prototype.getAttribute.call(element, name);
 const inputForm = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "form")?.get;
 const buttonForm = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "form")?.get;
-const inputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.get;
+const buttonType = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "type")?.get;
+const inputValueDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+const inputValue = inputValueDesc?.get;
+const inputValueSetter = inputValueDesc?.set;
 const inputType = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "type")?.get;
 const inputDisabled = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "disabled")?.get;
 const inputReadOnly = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "readOnly")?.get;
+const inputRequired = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "required")?.get;
+const inputMaxLength = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "maxLength")?.get;
+const inputValidity = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "validity")?.get;
+const validityValueMissing = typeof ValidityState !== "undefined"
+  ? Object.getOwnPropertyDescriptor(ValidityState.prototype, "valueMissing")?.get
+  : undefined;
 const documentUrl = Object.getOwnPropertyDescriptor(Document.prototype, "URL")?.get;
 const visibility = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState")?.get;
 const baseUri = Object.getOwnPropertyDescriptor(Node.prototype, "baseURI")?.get;
@@ -37,24 +49,47 @@ const formOf = (input: HTMLInputElement): HTMLFormElement | null => inputForm?.c
 const valueOf = (input: HTMLInputElement): string => String(inputValue?.call(input) ?? "");
 const typeOf = (input: HTMLInputElement): string => String(inputType?.call(input) ?? "").toLowerCase();
 const autocomplete = (input: HTMLInputElement): string[] => (attr(input, "autocomplete") ?? "").toLowerCase().split(/\s+/u);
-function visible(input: HTMLInputElement): boolean {
-  if (!inputDisabled || !inputReadOnly || inputDisabled.call(input) || inputReadOnly.call(input) || typeOf(input) === "hidden") return false;
+function shown(input: HTMLInputElement): boolean {
+  if (typeOf(input) === "hidden") return false;
   const rect = Element.prototype.getBoundingClientRect.call(input);
   const style = window.getComputedStyle(input);
   return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility === "visible" && style.opacity !== "0";
 }
+function visible(input: HTMLInputElement): boolean {
+  if (!inputDisabled || !inputReadOnly || inputDisabled.call(input) || inputReadOnly.call(input)) return false;
+  return shown(input);
+}
+function isRequiredAndEmpty(input: HTMLInputElement): boolean {
+  if (!inputRequired || inputRequired.call(input) !== true) return false;
+  const v = inputValidity ? inputValidity.call(input) as { valueMissing?: unknown } | undefined : undefined;
+  if (!v || typeof v !== "object") return false;
+  const missing = validityValueMissing ? validityValueMissing.call(v) : v.valueMissing;
+  return missing === true;
+}
+function maxLengthOf(input: HTMLInputElement): number {
+  if (inputMaxLength) {
+    const val = inputMaxLength.call(input);
+    if (typeof val === "number" && Number.isInteger(val)) return val;
+  }
+  const raw = attr(input, "maxlength");
+  if (raw !== null && /^\d+$/u.test(raw.trim())) {
+    return Number.parseInt(raw.trim(), 10);
+  }
+  return -1;
+}
 function fieldsFor(form: HTMLFormElement): FormFields | null {
   if (!inputForm || !inputValue || !inputType) return null;
   const inputs = Array.from(Document.prototype.querySelectorAll.call(document, "input")) as HTMLInputElement[];
-  const own = inputs.filter((input) => formOf(input) === form && visible(input));
-  const passwordFields = own.filter((input) => typeOf(input) === "password");
+  const ownShown = inputs.filter((input) => formOf(input) === form && shown(input));
+  const passwordFields = ownShown.filter((input) => typeOf(input) === "password");
   const passwords = passwordFields.filter((input) => {
+    if (!visible(input)) return false;
     const tokens = autocomplete(input);
     return tokens[tokens.length - 1] === "new-password" && !tokens.includes("current-password") && !tokens.includes("one-time-code");
   });
   if (passwords.length < 1 || passwords.length > 2 || passwordFields.some((input) =>
     !passwords.includes(input) && !autocomplete(input).includes("current-password"))) return null;
-  const accounts = own.filter((input) => ["text", "email"].includes(typeOf(input)) &&
+  const accounts = ownShown.filter((input) => ["text", "email"].includes(typeOf(input)) &&
     (autocomplete(input).includes("username") || autocomplete(input).includes("email") || typeOf(input) === "email"));
   if (accounts.length > 1) return null;
   return { form, passwords, account: accounts[0] ?? null };
@@ -90,15 +125,57 @@ function showUnavailable(): void {
   panel.append(text, prepare, proceed); root.append(panel); document.documentElement.append(host);
 }
 function attribute(element: Element | null, name: string): string | null { return element ? attr(element, name) : null; }
-function submissionDestination(event: SubmitEvent, form: HTMLFormElement, submitter: HTMLElement | null): string | null {
+function submissionDestination(event: SubmitEvent, form: HTMLFormElement, submitter: HTMLElement | null, generatedMode = false): string | null {
   const base = Document.prototype.querySelector.call(document, "base[target]");
-  return resolveSaveSubmission({
+  const attrs = {
     documentUrl: String(documentUrl?.call(document) ?? ""), baseUrl: String(baseUri?.call(document) ?? ""),
     formAction: attr(form, "action"), submitterAction: attribute(submitter, "formaction"),
     formMethod: attr(form, "method"), submitterMethod: attribute(submitter, "formmethod"),
     formTarget: attr(form, "target"), submitterTarget: attribute(submitter, "formtarget"),
-    baseTarget: attribute(base, "target"), nativeDefaultPrevented: event.defaultPrevented,
-  });
+    baseTarget: attribute(base, "target"),
+  };
+  return generatedMode
+    ? resolveGenerationSubmission(attrs)
+    : resolveSaveSubmission({ ...attrs, nativeDefaultPrevented: event.defaultPrevented });
+}
+function isSubmitCapableButton(button: HTMLButtonElement): boolean {
+  if (buttonType) {
+    return String(buttonType.call(button)).toLowerCase() === "submit";
+  }
+  const raw = (attr(button, "type") ?? "").trim().toLowerCase();
+  return raw !== "button" && raw !== "reset";
+}
+function formSupportsGenerationSubmission(form: HTMLFormElement): boolean {
+  const base = Document.prototype.querySelector.call(document, "base[target]");
+  const docUrlStr = String(documentUrl?.call(document) ?? "");
+  const baseUrlStr = String(baseUri?.call(document) ?? "");
+  const formAction = attr(form, "action");
+  const formMethod = attr(form, "method");
+  const formTarget = attr(form, "target");
+  const baseTarget = attribute(base, "target");
+  if (!resolveGenerationSubmission({
+    documentUrl: docUrlStr, baseUrl: baseUrlStr, formAction, submitterAction: null,
+    formMethod, submitterMethod: null, formTarget, submitterTarget: null, baseTarget,
+  })) {
+    return false;
+  }
+  const controls = Array.from(Document.prototype.querySelectorAll.call(document, "input, button"));
+  for (const el of controls) {
+    if (el instanceof HTMLInputElement) {
+      if (!["submit", "image"].includes(typeOf(el)) || formOf(el) !== form) continue;
+    } else if (el instanceof HTMLButtonElement) {
+      if ((buttonForm?.call(el) as HTMLFormElement | null ?? null) !== form || !isSubmitCapableButton(el)) continue;
+    } else {
+      continue;
+    }
+    if (!resolveGenerationSubmission({
+      documentUrl: docUrlStr, baseUrl: baseUrlStr, formAction, submitterAction: attr(el, "formaction"),
+      formMethod, submitterMethod: attr(el, "formmethod"), formTarget, submitterTarget: attr(el, "formtarget"), baseTarget,
+    })) {
+      return false;
+    }
+  }
+  return true;
 }
 function abort(snapshot: Armed): void {
   snapshot.expired = true;
@@ -111,7 +188,7 @@ function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | n
       window.top !== window || visibility?.call(document) !== "visible" || !Document.prototype.hasFocus.call(document) ||
       window.location.origin !== snapshot.request.origin || !connected?.call(snapshot.fields.form) ||
       !sameFields(snapshot.fields, fieldsFor(snapshot.fields.form))) return;
-  const destination = submissionDestination(event, snapshot.fields.form, submitter);
+  const destination = submissionDestination(event, snapshot.fields.form, submitter, snapshot.generatedMode);
   if (!destination) { abort(snapshot); return; }
   snapshot.used = true;
   snapshot.timer.cancel();
@@ -119,8 +196,10 @@ function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | n
   const deadlineMs = Date.now() + 5000;
   const account = snapshot.fields.account ? valueOf(snapshot.fields.account) : snapshot.request.account;
   const accountLength = utf8Length(account);
-  if (!account || accountLength === null || accountLength > 512 || Date.now() >= deadlineMs || (snapshot.request.mode === "replace" && account !== snapshot.request.account) ||
-      (snapshot.request.mode === "create" && !snapshot.fields.account)) { abort(snapshot); return; }
+  if (!account || accountLength === null || accountLength > 512 || Date.now() >= deadlineMs ||
+      (snapshot.request.mode === "replace" && account !== snapshot.request.account) ||
+      (snapshot.request.mode === "create" && !snapshot.fields.account) ||
+      (snapshot.generatedMode && account !== snapshot.request.account)) { abort(snapshot); return; }
   let password = valueOf(snapshot.fields.passwords[0]!);
   let confirmation = snapshot.fields.passwords[1] ? valueOf(snapshot.fields.passwords[1]) : password;
   const size = utf8Length(password);
@@ -170,16 +249,167 @@ document.addEventListener("submit", (event) => {
   capture(event, snapshot, submitter);
 }, false);
 
-export function handleSaveContentMessage(message: unknown): { ok: boolean } | null {
+function handleGenFill(request: GenFillMessage): GenFillAck {
+  if (typeof request.operationId !== "string" || !request.operationId || consumedGenOperations.has(request.operationId)) {
+    return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
+  }
+  const docOrigin = extractCanonicalOrigin(String(documentUrl?.call(document) ?? ""), { allowDevLocalhost: false });
+  if (window.top !== window || visibility?.call(document) !== "visible" ||
+      !docOrigin.ok || docOrigin.scheme !== "https" || docOrigin.origin !== request.origin ||
+      !["create", "replace"].includes(request.mode) ||
+      typeof request.expiresAt !== "number" || Date.now() >= request.expiresAt ||
+      typeof request.fillDeadlineMs !== "number" || Date.now() >= request.fillDeadlineMs) {
+    return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page context is not eligible for generation." };
+  }
+  const policyCheck = validatePasswordPolicy(request.policy);
+  if (!policyCheck.ok) {
+    return { ok: false, errorCode: "GENERATION_FAILED", error: policyCheck.error };
+  }
+  if (!inputValueSetter) {
+    return { ok: false, errorCode: "GENERATION_FAILED", error: "Input value setter unavailable." };
+  }
+
+  const forms = Array.from(Document.prototype.querySelectorAll.call(document, "form")) as HTMLFormElement[];
+  const eligible = forms.map(fieldsFor).filter((fields): fields is FormFields => {
+    if (fields === null || !connected?.call(fields.form)) return false;
+    if (request.mode === "create") {
+      if (fields.account === null) return false;
+      const raw = inputValue?.call(fields.account);
+      if (typeof raw !== "string" || raw !== request.account) return false;
+    } else if (fields.account !== null) {
+      const raw = inputValue?.call(fields.account);
+      if (typeof raw !== "string" || raw !== request.account) return false;
+    }
+    return formSupportsGenerationSubmission(fields.form);
+  });
+
+  if (eligible.length !== 1) {
+    return { ok: false, errorCode: "NO_ELIGIBLE_FORM", error: "No single eligible HTTPS POST form with matching account was found." };
+  }
+  const fields = eligible[0]!;
+  if (!fields.passwords.every(isRequiredAndEmpty)) {
+    return { ok: false, errorCode: "NOT_REQUIRED_OR_NON_EMPTY", error: "Password fields must be required and empty before generation." };
+  }
+  for (const pw of fields.passwords) {
+    const ml = maxLengthOf(pw);
+    if (ml >= 0 && ml < policyCheck.policy.length) {
+      return {
+        ok: false,
+        errorCode: "MAX_LENGTH_EXCEEDED",
+        maxLength: ml,
+        error: `Target password field maxLength (${ml}) is smaller than policy length (${policyCheck.policy.length}).`,
+      };
+    }
+  }
+
+  consumedGenOperations.add(request.operationId);
+
+  let generated = "";
+  try {
+    generated = generatePassword(policyCheck.policy, { deadlineMs: request.fillDeadlineMs });
+  } catch (err) {
+    generated = "";
+    return { ok: false, errorCode: "GENERATION_FAILED", error: err instanceof Error ? err.message : "Password generation failed." };
+  }
+
+  const target1 = fields.passwords[0]!;
+  try {
+    inputValueSetter.call(target1, generated);
+  } catch {
+    generated = "";
+    return { ok: false, errorCode: "GENERATION_FAILED", error: "Failed to write password field." };
+  }
+
+  if (fields.passwords.length === 2) {
+    const target2 = fields.passwords[1]!;
+    const recheckOrigin = extractCanonicalOrigin(String(documentUrl?.call(document) ?? ""), { allowDevLocalhost: false });
+    const recheckFields = fieldsFor(fields.form);
+    const accountOk = recheckFields !== null && recheckFields.account === fields.account &&
+      (request.mode === "create"
+        ? (recheckFields.account !== null && typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)
+        : (recheckFields.account === null || (typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)));
+    const ml2 = maxLengthOf(target2);
+    const contextOk = Date.now() < request.fillDeadlineMs && Date.now() < request.expiresAt &&
+      window.top === window && visibility?.call(document) === "visible" &&
+      recheckOrigin.ok && recheckOrigin.origin === request.origin &&
+      connected?.call(fields.form) === true && connected?.call(target2) === true &&
+      visible(target2) && isRequiredAndEmpty(target2) &&
+      (ml2 < 0 || ml2 >= policyCheck.policy.length) && accountOk;
+
+    if (!contextOk) {
+      generated = "";
+      armed?.timer.cancel();
+      armed = null;
+      showIndicator(target1, "LocalPass partially filled. Clear password fields before retrying.");
+      return {
+        ok: false,
+        partiallyFilled: true,
+        errorCode: "PARTIALLY_FILLED",
+        error: "Confirmation field validation failed after first write. Clear password fields before retrying.",
+      };
+    }
+    try {
+      inputValueSetter.call(target2, generated);
+    } catch {
+      generated = "";
+      armed?.timer.cancel();
+      armed = null;
+      showIndicator(target1, "LocalPass partially filled. Clear password fields before retrying.");
+      return {
+        ok: false,
+        partiallyFilled: true,
+        errorCode: "PARTIALLY_FILLED",
+        error: "Failed to write confirmation password field. Clear password fields before retrying.",
+      };
+    }
+  }
+
+  generated = "";
+  for (const pw of fields.passwords) {
+    pw.dispatchEvent(new Event("input", { bubbles: true }));
+    pw.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  armed?.timer.cancel();
+  const armRequest: SaveArm = {
+    type: "LOCALPASS_SAVE_ARM",
+    operationId: request.operationId,
+    origin: request.origin,
+    mode: request.mode,
+    account: request.account,
+    expiresAt: request.expiresAt,
+  };
+  const snapshot: Armed = {
+    request: armRequest,
+    fields,
+    expired: false,
+    used: false,
+    generatedMode: true,
+    timer: scheduleDeadline(() => {
+      if (armed === snapshot) {
+        snapshot.expired = true;
+        showIndicator(snapshot.fields.passwords[0]!, "LocalPass save unavailable");
+      }
+    }, request.expiresAt),
+  };
+  armed = snapshot;
+  showIndicator(snapshot.fields.passwords[0]!, "LocalPass filled generated password. Submit to save.");
+  return { ok: true };
+}
+
+export function handleSaveContentMessage(message: unknown): { ok: boolean } | GenFillAck | null {
   if (!message || typeof message !== "object") return null;
   const type = (message as { type?: unknown }).type;
-  if (type === "LOCALPASS_SAVE_DISARM") {
+  if (type === "LOCALPASS_SAVE_DISARM" || type === "LOCALPASS_GEN_DISARM") {
     if (armed && (message as { operationId?: unknown }).operationId === armed.request.operationId) {
       armed.expired = true;
       armed.timer.cancel();
       showIndicator(armed.fields.passwords[0]!, "LocalPass save unavailable");
     }
     return { ok: true };
+  }
+  if (type === "LOCALPASS_GEN_FILL") {
+    return handleGenFill(message as GenFillMessage);
   }
   if (type !== "LOCALPASS_SAVE_ARM") return null;
   const request = message as SaveArm;
@@ -191,7 +421,7 @@ export function handleSaveContentMessage(message: unknown): { ok: boolean } | nu
     (request.mode === "replace" || fields.account !== null));
   if (candidates.length !== 1) return { ok: false };
   armed?.timer.cancel();
-  const snapshot: Armed = { request, fields: candidates[0]!, expired: false, used: false,
+  const snapshot: Armed = { request, fields: candidates[0]!, expired: false, used: false, generatedMode: false,
     timer: scheduleDeadline(() => {
       if (armed === snapshot) { snapshot.expired = true; showIndicator(snapshot.fields.passwords[0]!, "LocalPass save unavailable"); }
     }, request.expiresAt) };

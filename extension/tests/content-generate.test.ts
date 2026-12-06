@@ -1,0 +1,395 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { resolveGenerationSubmission, resolveSaveSubmission } from "../src/content-save-policy.js";
+import { createDefaultPasswordPolicy } from "../src/shared/password-generator.js";
+
+// Lightweight DOM prototype harness set up before importing ../src/content-save.js
+class MockNode {
+  _baseURI = "https://example.com/signup";
+  _isConnected = true;
+  children: MockElement[] = [];
+  parentNode: MockNode | null = null;
+  get baseURI(): string { return this._baseURI; }
+  get isConnected(): boolean { return this._isConnected; }
+  append(...nodes: MockElement[]): void {
+    for (const node of nodes) {
+      node.parentNode = this;
+      node._isConnected = true;
+      this.children.push(node);
+    }
+  }
+  remove(): void {
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== (this as unknown as MockElement));
+      this.parentNode = null;
+    }
+    this._isConnected = false;
+  }
+}
+
+class MockElement extends MockNode {
+  readonly tagName: string;
+  id = "";
+  textContent = "";
+  style: { cssText: string } = { cssText: "" };
+  private readonly attrs = new Map<string, string>();
+  private readonly listeners = new Map<string, Array<(event: unknown) => void>>();
+  _rect = { left: 10, bottom: 40, width: 140, height: 28 };
+  dispatchedEvents: string[] = [];
+
+  constructor(tagName: string, attrs?: Record<string, string>) {
+    super();
+    this.tagName = tagName.toLowerCase();
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) this.attrs.set(k.toLowerCase(), v);
+    }
+  }
+  setAttr(name: string, value: string | null): void {
+    if (value === null) this.attrs.delete(name.toLowerCase());
+    else this.attrs.set(name.toLowerCase(), value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name.toLowerCase()) ?? null;
+  }
+  getBoundingClientRect() { return this._rect; }
+  closest(selector: string): MockElement | null {
+    const parts = selector.split(",").map((s) => s.trim().toLowerCase());
+    let cur: MockNode | null = this;
+    while (cur instanceof MockElement) {
+      for (const part of parts) {
+        if (part === cur.tagName) return cur;
+        if (part === "input[type=submit]" && cur instanceof MockInputElement && cur._type === "submit") return cur;
+        if (part === "input[type=image]" && cur instanceof MockInputElement && cur._type === "image") return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  attachShadow(): MockElement { return new MockElement("#shadow-root"); }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+  dispatchEvent(event: { type?: string }): boolean {
+    if (event?.type) this.dispatchedEvents.push(event.type);
+    return true;
+  }
+}
+
+class MockHTMLElement extends MockElement {}
+class MockFormElement extends MockHTMLElement {
+  constructor(attrs?: Record<string, string>) { super("form", attrs); }
+}
+class MockButtonElement extends MockHTMLElement {
+  _form: MockFormElement | null = null;
+  constructor(attrs?: Record<string, string>) { super("button", attrs); }
+  get form(): MockFormElement | null {
+    if (this._form) return this._form;
+    let cur: MockNode | null = this.parentNode;
+    while (cur) { if (cur instanceof MockFormElement) return cur; cur = cur.parentNode; }
+    return null;
+  }
+  get type(): string {
+    const raw = (this.getAttribute("type") ?? "").trim().toLowerCase();
+    return raw === "button" || raw === "reset" ? raw : "submit";
+  }
+}
+class MockInputElement extends MockHTMLElement {
+  _value = "";
+  _type = "text";
+  _disabled = false;
+  _readOnly = false;
+  _required = false;
+  _maxLength = -1;
+  _form: MockFormElement | null = null;
+  _throwOnSet = false;
+  constructor(attrs?: Record<string, string>) {
+    super("input", attrs);
+    if (attrs?.type) this._type = attrs.type.toLowerCase();
+    if (attrs?.value !== undefined) this._value = attrs.value;
+    if (attrs?.disabled !== undefined) this._disabled = true;
+    if (attrs?.readonly !== undefined) this._readOnly = true;
+    if (attrs?.required !== undefined) this._required = true;
+    if (attrs?.maxlength !== undefined) this._maxLength = Number.parseInt(attrs.maxlength, 10);
+  }
+  get form(): MockFormElement | null {
+    if (this._form) return this._form;
+    let cur: MockNode | null = this.parentNode;
+    while (cur) { if (cur instanceof MockFormElement) return cur; cur = cur.parentNode; }
+    return null;
+  }
+  get value(): string { return this._value; }
+  set value(v: string) {
+    if (this._throwOnSet) throw new Error("setter failed");
+    this._value = v;
+  }
+  get type(): string { return this._type; }
+  get disabled(): boolean { return this._disabled; }
+  get readOnly(): boolean { return this._readOnly; }
+  get required(): boolean { return this._required; }
+  get maxLength(): number { return this._maxLength; }
+  get validity(): { valueMissing: boolean } {
+    return { valueMissing: this._required && this._value === "" };
+  }
+}
+
+class MockSubmitEvent {
+  readonly isTrusted: boolean;
+  readonly target: unknown;
+  private readonly _submitter: MockHTMLElement | null;
+  readonly cancelable = true;
+  defaultPrevented = false;
+  constructor(init: { isTrusted: boolean; target: unknown; submitter?: MockHTMLElement | null }) {
+    this.isTrusted = init.isTrusted;
+    this.target = init.target;
+    this._submitter = init.submitter ?? null;
+  }
+  get submitter(): MockHTMLElement | null { return this._submitter; }
+  preventDefault(): void { this.defaultPrevented = true; }
+}
+
+const docListeners = new Map<string, Array<(event: unknown) => void>>();
+const mockDocumentElement = new MockElement("html");
+let mockHasFocus = false; // Popup has focus during generation!
+let mockVisibility: DocumentVisibilityState = "visible";
+let mockUrl = "https://example.com/signup";
+const sentToBg: unknown[] = [];
+
+const mockDocument = {
+  documentElement: mockDocumentElement,
+  get _baseURI() { return mockUrl; },
+  get URL() { return mockUrl; },
+  get baseURI() { return mockUrl; },
+  get visibilityState() { return mockVisibility; },
+  hasFocus() { return mockHasFocus; },
+  getElementById() { return null; },
+  querySelector(selector: string): MockElement | null {
+    return mockDocument.querySelectorAll(selector)[0] ?? null;
+  },
+  querySelectorAll(selector: string): MockElement[] {
+    const tags = new Set(selector.split(",").map((s) => s.trim().toLowerCase()));
+    const out: MockElement[] = [];
+    const walk = (node: MockNode) => {
+      for (const child of node.children) {
+        if (tags.has(child.tagName)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(mockDocumentElement);
+    return out;
+  },
+  createElement(tag: string) { return new MockElement(tag); },
+  addEventListener(type: string, listener: (event: unknown) => void) {
+    const list = docListeners.get(type) ?? [];
+    list.push(listener);
+    docListeners.set(type, list);
+  },
+};
+
+function dispatchDoc(type: string, event: unknown): void {
+  for (const listener of docListeners.get(type) ?? []) listener(event);
+}
+
+Object.defineProperty(globalThis, "Node", { value: MockNode, configurable: true });
+Object.defineProperty(globalThis, "Element", { value: MockElement, configurable: true });
+Object.defineProperty(globalThis, "HTMLElement", { value: MockHTMLElement, configurable: true });
+Object.defineProperty(globalThis, "HTMLFormElement", { value: MockFormElement, configurable: true });
+Object.defineProperty(globalThis, "HTMLButtonElement", { value: MockButtonElement, configurable: true });
+Object.defineProperty(globalThis, "HTMLInputElement", { value: MockInputElement, configurable: true });
+Object.defineProperty(globalThis, "SubmitEvent", { value: MockSubmitEvent, configurable: true });
+Object.defineProperty(globalThis, "Event", {
+  value: class MockEvent {
+    readonly type: string;
+    constructor(type: string) { this.type = type; }
+  },
+  configurable: true,
+});
+Object.defineProperty(globalThis, "Document", {
+  value: Object.assign(function MockDoc() {}, { prototype: mockDocument }),
+  configurable: true,
+});
+Object.defineProperty(globalThis, "document", { value: mockDocument, configurable: true });
+Object.defineProperty(globalThis, "window", {
+  value: {
+    get top() { return globalThis.window; },
+    location: { origin: "https://example.com" },
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+  },
+  configurable: true,
+});
+Object.defineProperty(globalThis, "navigator", { value: { userActivation: { isActive: true } }, configurable: true });
+Object.defineProperty(globalThis, "chrome", {
+  value: {
+    runtime: {
+      sendMessage: async (msg: unknown) => { sentToBg.push(msg); return { ok: true, data: { status: "PENDING" } }; },
+    },
+  },
+  configurable: true,
+});
+
+const { handleSaveContentMessage } = await import("../src/content-save.js");
+
+function resetDom(): void {
+  mockDocumentElement.children = [];
+  mockHasFocus = false;
+  mockVisibility = "visible";
+  mockUrl = "https://example.com/signup";
+  sentToBg.length = 0;
+}
+
+test("resolveGenerationSubmission requires explicit POST and canonical HTTPS origin without trailing dot", () => {
+  assert.equal(resolveGenerationSubmission({
+    documentUrl: "https://example.com/signup",
+    baseUrl: "https://example.com/signup",
+    formAction: "/submit",
+    submitterAction: null,
+    formMethod: null,
+    submitterMethod: null,
+    formTarget: null,
+    submitterTarget: null,
+    baseTarget: null,
+  }), null);
+
+  assert.equal(resolveGenerationSubmission({
+    documentUrl: "https://example.com/signup",
+    baseUrl: "https://example.com/signup",
+    formAction: "/submit",
+    submitterAction: null,
+    formMethod: "post",
+    submitterMethod: null,
+    formTarget: null,
+    submitterTarget: null,
+    baseTarget: null,
+  }), "https://example.com/submit");
+
+  // Trailing-dot host rejected in both resolveSaveSubmission and resolveGenerationSubmission
+  assert.equal(resolveSaveSubmission({
+    documentUrl: "https://example.com./signup",
+    baseUrl: "https://example.com./signup",
+    formAction: "/submit",
+    submitterAction: null,
+    formMethod: "post",
+    submitterMethod: null,
+    formTarget: null,
+    submitterTarget: null,
+    baseTarget: null,
+    nativeDefaultPrevented: false,
+  }), null);
+});
+
+test("LOCALPASS_GEN_FILL fills without document.hasFocus(), enforces readonly account match, checks disabled external submitters, and captures on trusted submit", () => {
+  resetDom();
+  const form = new MockFormElement({ method: "post", action: "/register" });
+  form.id = "reg-form";
+  const account = new MockInputElement({ type: "email", autocomplete: "username", value: "alice@example.com", readonly: "" });
+  const pw1 = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  const pw2 = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  const submitBtn = new MockButtonElement({ disabled: "" }); // missing type -> "submit", disabled!
+  submitBtn._form = form;
+  form.append(account, pw1, pw2);
+  mockDocumentElement.append(form, submitBtn);
+
+  // Mismatched readonly account rejected
+  const mismatch = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_FILL",
+    operationId: "op-mismatch-1",
+    origin: "https://example.com",
+    mode: "create",
+    account: "bob@example.com",
+    policy: createDefaultPasswordPolicy(),
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  }) as { ok: boolean };
+  assert.equal(mismatch.ok, false);
+  assert.equal(pw1.value, "");
+
+  // Matching readonly account succeeds even when document.hasFocus() is false
+  mockHasFocus = false;
+  const filled = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_FILL",
+    operationId: "op-gen-1",
+    origin: "https://example.com",
+    mode: "create",
+    account: "alice@example.com",
+    policy: createDefaultPasswordPolicy(),
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  }) as { ok: boolean };
+  assert.equal(filled.ok, true);
+  assert.equal(pw1.value.length, 24);
+  assert.equal(pw2.value, pw1.value);
+  assert.deepEqual(pw1.dispatchedEvents, ["input", "change"]);
+  assert.deepEqual(pw2.dispatchedEvents, ["input", "change"]);
+
+  // Replay with same operationId rejected
+  const replay = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_FILL",
+    operationId: "op-gen-1",
+    origin: "https://example.com",
+    mode: "create",
+    account: "alice@example.com",
+    policy: createDefaultPasswordPolicy(),
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  }) as { ok: boolean };
+  assert.equal(replay.ok, false);
+
+  // Separate trusted submit (with document.hasFocus() = true) sends candidate
+  mockHasFocus = true;
+  submitBtn.setAttr("disabled", null);
+  dispatchDoc("click", { isTrusted: true, target: submitBtn });
+  dispatchDoc("submit", new MockSubmitEvent({ isTrusted: true, target: form, submitter: submitBtn }));
+  assert.equal(sentToBg.length, 1);
+  const cand = sentToBg[0] as { type: string; username: string; destination: string };
+  assert.equal(cand.type, "LOCALPASS_SAVE_CANDIDATE");
+  assert.equal(cand.username, "alice@example.com");
+  assert.equal(cand.destination, "https://example.com/register");
+});
+
+test("LOCALPASS_GEN_FILL declines before either write on maxLength < policy.length and handles partial fill on target 2 failure", () => {
+  resetDom();
+  const form = new MockFormElement({ method: "post", action: "/change" });
+  const curPw = new MockInputElement({ type: "password", autocomplete: "current-password", value: "old-secret" });
+  const pw1 = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  const pw2 = new MockInputElement({ type: "password", autocomplete: "new-password", required: "", maxlength: "16" });
+  const submitBtn = new MockButtonElement();
+  form.append(curPw, pw1, pw2, submitBtn);
+  mockDocumentElement.append(form);
+
+  const maxLenDecline = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_FILL",
+    operationId: "op-maxlen-1",
+    origin: "https://example.com",
+    mode: "replace",
+    account: "alice",
+    policy: createDefaultPasswordPolicy(), // length 24
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  }) as { ok: boolean; errorCode?: string; maxLength?: number };
+  assert.equal(maxLenDecline.ok, false);
+  assert.equal(maxLenDecline.errorCode, "MAX_LENGTH_EXCEEDED");
+  assert.equal(maxLenDecline.maxLength, 16);
+  assert.equal(pw1.value, "");
+  assert.equal(pw2.value, "");
+
+  // Partial fill: pw2 throws on setter after pw1 is written
+  pw2._maxLength = -1;
+  pw2._throwOnSet = true;
+  const partial = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_FILL",
+    operationId: "op-partial-1",
+    origin: "https://example.com",
+    mode: "replace",
+    account: "alice",
+    policy: createDefaultPasswordPolicy(),
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  }) as { ok: boolean; partiallyFilled?: boolean; errorCode?: string };
+  assert.equal(partial.ok, false);
+  assert.equal(partial.partiallyFilled, true);
+  assert.equal(partial.errorCode, "PARTIALLY_FILLED");
+  assert.equal(pw1.value.length, 24);
+  assert.equal(pw2.value, "");
+  assert.deepEqual(pw1.dispatchedEvents, []);
+});

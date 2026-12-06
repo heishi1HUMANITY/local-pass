@@ -55,6 +55,73 @@
       <p id="save-feedback" class="feedback" role="status"></p>
     </section>
 
+    <section class="card" id="gen-card">
+      <div class="row-between">
+        <h2>Generate password</h2>
+        <span id="gen-idn-badge" class="badge badge-warn hidden">IDN / Punycode</span>
+      </div>
+      <div id="gen-origin" class="origin-box">Detecting HTTPS origin...</div>
+      <label class="field-label">Phone <select id="gen-phone-id"></select></label>
+      <label class="field-label">Operation
+        <select id="gen-mode">
+          <option value="create">Create login</option>
+          <option value="replace">Replace password</option>
+        </select>
+      </label>
+      <label class="field-label">Exact account (manual entry)
+        <input id="gen-account" type="text" autocomplete="off" spellcheck="false" placeholder="Exact username or email" />
+      </label>
+      <div class="gen-policy-grid">
+        <label class="field-label">Length (16–128)
+          <input id="gen-length" type="number" min="16" max="128" step="1" value="24" />
+        </label>
+        <label class="field-label">Exclude chars
+          <input id="gen-excluded" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. O0l1" />
+        </label>
+      </div>
+      <div class="gen-classes">
+        <div class="gen-class-row">
+          <span>Uppercase (A–Z)</span>
+          <label><input id="gen-upper-en" type="checkbox" checked /> Allow</label>
+          <label><input id="gen-upper-req" type="checkbox" checked /> Require</label>
+        </div>
+        <div class="gen-class-row">
+          <span>Lowercase (a–z)</span>
+          <label><input id="gen-lower-en" type="checkbox" checked /> Allow</label>
+          <label><input id="gen-lower-req" type="checkbox" checked /> Require</label>
+        </div>
+        <div class="gen-class-row">
+          <span>Digits (0–9)</span>
+          <label><input id="gen-digits-en" type="checkbox" checked /> Allow</label>
+          <label><input id="gen-digits-req" type="checkbox" checked /> Require</label>
+        </div>
+        <div class="gen-class-row">
+          <span>Punctuation</span>
+          <label><input id="gen-punct-en" type="checkbox" checked /> Allow</label>
+          <label><input id="gen-punct-req" type="checkbox" /> Require</label>
+        </div>
+      </div>
+      <p id="gen-policy-summary" class="sub"></p>
+      <p id="gen-policy-error" class="feedback err hidden" role="alert"></p>
+      <label class="confirm-row">
+        <input id="gen-confirm-rules" type="checkbox" />
+        <span>I confirmed this HTTPS origin, exact account string, and Create/Replace mode match the service and vault.</span>
+      </label>
+      <label class="confirm-row">
+        <input id="gen-confirm-recovery" type="checkbox" />
+        <span>I have an independent account-recovery method in case the service or phone save fails.</span>
+      </label>
+      <div class="actions-row">
+        <button id="gen-fill-btn" class="btn btn-primary" type="button">Generate and fill</button>
+        <button id="gen-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
+      </div>
+      <div class="actions-row">
+        <button id="gen-status-btn" class="btn btn-secondary btn-sm" type="button">Check status</button>
+        <button id="gen-dismiss-btn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
+      </div>
+      <p id="gen-feedback" class="feedback hidden" role="status"></p>
+    </section>
+
     <section class="card toggle-card">
       <label class="toggle-row" for="dev-localhost-toggle">
         <span>

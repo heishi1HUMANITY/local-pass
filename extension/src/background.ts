@@ -106,7 +106,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   const type = (message as { type: string }).type;
-  if (type === "LOCALPASS_SAVE_PREPARE" || type === "LOCALPASS_SAVE_CANDIDATE" ||
+  if (type === "LOCALPASS_SAVE_PREPARE" || type === "LOCALPASS_GEN_PREPARE_AND_FILL" ||
+      type === "LOCALPASS_SAVE_CANDIDATE" ||
       type === "LOCALPASS_SAVE_CANCEL" || type === "LOCALPASS_SAVE_STATUS" || type === "LOCALPASS_SAVE_DISMISS" ||
       type === "LOCALPASS_SAVE_VIEW" || type === "LOCALPASS_SAVE_ABORT") {
     void saveBroker.handle(message as SaveMessage, sender).then(sendResponse)
