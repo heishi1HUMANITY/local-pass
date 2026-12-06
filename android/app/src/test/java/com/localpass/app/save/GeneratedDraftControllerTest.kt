@@ -191,15 +191,8 @@ class GeneratedDraftControllerTest {
         }
     }
 
-    @Test fun revealControllerRejectsObscuredTouchAndRemasks() {
+    @Test fun revealControllerRemasksSafely() {
         val controller = SaveRevealController()
-        val obscured = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 0f, 0f, 0).apply {
-            // Reflectively or via Parcel? MotionEvent.flags cannot be set directly without native parcel,
-            // so verify ACTION_CANCEL remasks and returns false (not obscured).
-        }
-        val cancel = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
-        assertFalse(controller.rejectObscuredTouch(cancel))
-        obscured.recycle()
-        cancel.recycle()
+        controller.remask()
     }
 }

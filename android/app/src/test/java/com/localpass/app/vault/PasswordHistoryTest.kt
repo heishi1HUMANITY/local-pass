@@ -34,7 +34,7 @@ class PasswordHistoryTest {
         assertEquals(HistoryValue("anchor", 10L), base.pinned)
 
         // Find exact password length that hits 4096 encoded bytes when combined with pinned("anchor", 10L)
-        var len = 4000
+        var len = 4096
         while (len > 0) {
             val candidate = "a".repeat(len)
             val size = base.copy(recent = listOf(HistoryValue(candidate, 20L))).encode().size

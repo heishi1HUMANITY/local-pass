@@ -443,16 +443,6 @@ class VaultWriterTest {
             repository.finishGeneratedWrite(c2, prompt, c2.cipher, elapsedNowMs = 10_000L, { _, _, _ -> true })
         )
 
-        val c3 = repository.prepareGeneratedWrite(
-            operationId = "op-w3", revision = 1L, source = "local-generator",
-            origin = "https://other.com", username = "bob",
-            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
-            password = "p3".toByteArray(), allowSubdomains = false,
-            totpAction = VaultRepository.GeneratedTotpAction.Keep,
-            expectedGeneration = repository.currentGeneration(),
-            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
-            createCipher = ::unwrap
-        )
         val c4 = repository.prepareGeneratedWrite(
             operationId = "op-w4", revision = 1L, source = "local-generator",
             origin = "https://other.com", username = "bob",
@@ -463,26 +453,53 @@ class VaultWriterTest {
             expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
             createCipher = ::unwrap
         )
+        // Concurrent manual write increments generation without locking -> c4 sees STALE_VERSION
+        repository.addOrUpdateEntry("https://third.com", "carol", "p-manual", entryId = "c", expectedGeneration = repository.currentGeneration())
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.STALE_VERSION,
+            repository.finishGeneratedWrite(c4, prompt, c4.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+        // Successful generated write locks vault and invalidates concurrent pending generated challenges
+        val c3 = repository.prepareGeneratedWrite(
+            operationId = "op-w3", revision = 1L, source = "local-generator",
+            origin = "https://other.com", username = "bob",
+            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
+            password = "p3".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        val c5 = repository.prepareGeneratedWrite(
+            operationId = "op-w5", revision = 1L, source = "local-generator",
+            origin = "https://other.com", username = "bob",
+            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
+            password = "p5".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
         assertEquals(
             VaultRepository.GeneratedWriteResult.DONE,
             repository.finishGeneratedWrite(c3, prompt, c3.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
         )
         assertEquals(
-            VaultRepository.GeneratedWriteResult.STALE_VERSION,
-            repository.finishGeneratedWrite(c4, prompt, c4.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+            VaultRepository.GeneratedWriteResult.NOT_SAVED,
+            repository.finishGeneratedWrite(c5, prompt, c5.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
         )
     }
 
     @Test fun strictHistoryCapacityAbortsBothRemoteAndGeneratedReplacementWithoutMutatingVault() {
         val repository = repository()
-        repository.addOrUpdateEntry("https://example.com", "alice", "anchor", entryId = "a", expectedGeneration = repository.currentGeneration())
+        repository.addOrUpdateEntry("https://example.com", "alice", "x".repeat(4000), entryId = "a", expectedGeneration = repository.currentGeneration())
         val prompt = Any()
-        // Displace "anchor" into pinned
-        val firstReplace = prepare(repository, VaultRepository.AutomaticWriteMode.REPLACE, "x".repeat(4080).toByteArray(), prompt)
+        // Displace "x"*4000 into pinned (fits under 4096 bytes)
+        val firstReplace = prepare(repository, VaultRepository.AutomaticWriteMode.REPLACE, "y".repeat(200).toByteArray(), prompt)
         assertEquals(VaultRepository.AutomaticWriteResult.DONE,
             repository.finishAutomaticWrite(firstReplace, prompt, firstReplace.cipher, { _, _ -> true }))
 
-        // Now pinned="anchor", active="x"*4080. Displacing active exceeds 4096 bytes -> must abort!
+        // Now pinned="x"*4000, active="y"*200. Displacing active exceeds 4096 bytes -> must abort!
         val remoteFail = prepare(repository, VaultRepository.AutomaticWriteMode.REPLACE, "new-remote".toByteArray(), prompt)
         assertEquals(VaultRepository.AutomaticWriteResult.NOT_SAVED,
             repository.finishAutomaticWrite(remoteFail, prompt, remoteFail.cipher, { _, _ -> true }))
@@ -503,6 +520,6 @@ class VaultWriterTest {
         )
 
         repository.unlockWithDek(dek)
-        assertEquals("x".repeat(4080), repository.exportSnapshot().entries.single().secret)
+        assertEquals("y".repeat(200), repository.exportSnapshot().entries.single().secret)
     }
 }
