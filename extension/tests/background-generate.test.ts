@@ -111,6 +111,7 @@ test("LOCALPASS_GEN_PREPARE_AND_FILL requires popup, permission, recoveryConfirm
     mode: "create",
     account: "alice",
     policy,
+    targetModeConfirmed: true,
     recoveryConfirmed: true,
   }, env.content) as { ok: boolean };
   assert.equal(nonPopup.ok, false);
@@ -122,19 +123,32 @@ test("LOCALPASS_GEN_PREPARE_AND_FILL requires popup, permission, recoveryConfirm
     mode: "create",
     account: "alice",
     policy,
+    targetModeConfirmed: true,
     recoveryConfirmed: true,
   }, env.popup) as { ok: boolean; errorCode?: string };
   assert.equal(noPerm.ok, false);
   assert.equal(noPerm.errorCode, "PERMISSION_REQUIRED");
 
-  // Missing recoveryConfirmed rejected
+  // Missing targetModeConfirmed or recoveryConfirmed rejected
   const envOk = setupEnv();
+  const noTargetMode = await broker.handle({
+    type: "LOCALPASS_GEN_PREPARE_AND_FILL",
+    phoneId: "phone-1",
+    mode: "create",
+    account: "alice",
+    policy,
+    targetModeConfirmed: false,
+    recoveryConfirmed: true,
+  }, envOk.popup) as { ok: boolean };
+  assert.equal(noTargetMode.ok, false);
+
   const noRecovery = await broker.handle({
     type: "LOCALPASS_GEN_PREPARE_AND_FILL",
     phoneId: "phone-1",
     mode: "create",
     account: "alice",
     policy,
+    targetModeConfirmed: true,
     recoveryConfirmed: false,
   }, envOk.popup) as { ok: boolean };
   assert.equal(noRecovery.ok, false);
@@ -146,6 +160,7 @@ test("LOCALPASS_GEN_PREPARE_AND_FILL requires popup, permission, recoveryConfirm
     mode: "create",
     account: "",
     policy,
+    targetModeConfirmed: true,
     recoveryConfirmed: true,
   }, envOk.popup) as { ok: boolean };
   assert.equal(noAccountCreate.ok, false);
@@ -159,6 +174,7 @@ test("LOCALPASS_GEN_PREPARE_AND_FILL requires popup, permission, recoveryConfirm
       mode: "create",
       account: "alice",
       policy,
+      targetModeConfirmed: true,
       recoveryConfirmed: true,
     }, badEnv.popup) as { ok: boolean };
     assert.equal(res.ok, false);
@@ -167,7 +183,7 @@ test("LOCALPASS_GEN_PREPARE_AND_FILL requires popup, permission, recoveryConfirm
 });
 
 test("LOCALPASS_GEN_PREPARE_AND_FILL arms immutable GenerationBinding, enforces confirmedAccount in create & replace candidate, and transitions to FILLED", async () => {
-  const env = setupEnv();
+  const env = setupEnv({ tabUrl: "https://example.com:443/signup", frameUrl: "https://example.com:443/signup" });
   const broker = new SaveBroker();
   const policy = createDefaultPasswordPolicy();
 
@@ -177,31 +193,39 @@ test("LOCALPASS_GEN_PREPARE_AND_FILL arms immutable GenerationBinding, enforces 
     mode: "create",
     account: "alice@example.com",
     policy,
+    targetModeConfirmed: true,
     recoveryConfirmed: true,
   }, env.popup) as { ok: boolean; data?: { status: string; operationId: string } };
   assert.equal(res.ok, true);
   assert.equal(res.data?.status, "FILLED");
   assert.equal(env.sentMessages.length, 1);
+  // Secret canary: generation commands carry policy only, never a password field
+  assert.equal("password" in (env.sentMessages[0] as Record<string, unknown>), false);
 
   const binding = broker.getGenerationBinding();
   assert.ok(binding);
+  assert.equal(binding.origin, "https://example.com"); // :443 stripped canonically
   assert.equal(binding.state, "FILLED");
   assert.equal(binding.confirmedAccount, "alice@example.com");
   assert.equal(Object.isFrozen(binding), true);
 
   const view = await broker.handle({ type: "LOCALPASS_SAVE_VIEW" }, env.popup) as { ok: boolean; data: { status: string } };
   assert.equal(view.data.status, "FILLED");
+  const statusCheck = await broker.handle({ type: "LOCALPASS_SAVE_STATUS" }, env.popup) as { ok: boolean; data: { status: string } };
+  assert.equal(statusCheck.data.status, "FILLED");
 
-  // Mismatched username in create mode MUST be rejected when genBinding is active
-  const badCand = await broker.handle({
-    type: "LOCALPASS_SAVE_CANDIDATE",
+  // Mismatched username in create mode MUST be rejected when genBinding is active, and candidate password cleared
+  const badCand = {
+    type: "LOCALPASS_SAVE_CANDIDATE" as const,
     operationId: "BBBBBBBBBBBBBBBBBBBBBB",
     username: "bob@example.com",
     password: "GeneratedPassword12345678!",
     destination: "https://example.com/signup",
     deadlineMs: Date.now() + 4000,
-  }, env.content) as { ok: boolean };
-  assert.equal(badCand.ok, false);
+  };
+  const badRes = await broker.handle(badCand, env.content) as { ok: boolean };
+  assert.equal(badRes.ok, false);
+  assert.equal(badCand.password, "");
   assert.equal(env.ports[0]?.commands.some((c) => c.cmd === "save_password"), false);
 });
 
@@ -225,6 +249,7 @@ test("WINDOW_ID_NONE and synchronous same-document navigation invalidate generat
     mode: "replace",
     account: "alice",
     policy,
+    targetModeConfirmed: true,
     recoveryConfirmed: true,
   }, env1.popup);
 
@@ -253,6 +278,7 @@ test("WINDOW_ID_NONE and synchronous same-document navigation invalidate generat
     mode: "create",
     account: "alice",
     policy,
+    targetModeConfirmed: true,
     recoveryConfirmed: true,
   }, env2.popup);
   await new Promise((r) => setTimeout(r, 20));
@@ -276,6 +302,7 @@ test("partiallyFilled disarms capture, closes port, cancels quote, and sets PART
     mode: "create",
     account: "alice",
     policy: createDefaultPasswordPolicy(),
+    targetModeConfirmed: true,
     recoveryConfirmed: true,
   }, env.popup) as { ok: boolean; partiallyFilled?: boolean; errorCode?: string };
 
@@ -287,6 +314,8 @@ test("partiallyFilled disarms capture, closes port, cancels quote, and sets PART
 
   const view = await broker.handle({ type: "LOCALPASS_SAVE_VIEW" }, env.popup) as { ok: boolean; data: { status: string } };
   assert.equal(view.data.status, "PARTIALLY_FILLED");
+  const statusCheck = await broker.handle({ type: "LOCALPASS_SAVE_STATUS" }, env.popup) as { ok: boolean; data: { status: string } };
+  assert.equal(statusCheck.data.status, "PARTIALLY_FILLED");
 });
 
 test("maxLength decline forwards structured maxLength error data", async () => {
@@ -300,6 +329,7 @@ test("maxLength decline forwards structured maxLength error data", async () => {
     mode: "create",
     account: "alice",
     policy: createDefaultPasswordPolicy(),
+    targetModeConfirmed: true,
     recoveryConfirmed: true,
   }, env.popup) as { ok: boolean; errorCode?: string; maxLength?: number };
 

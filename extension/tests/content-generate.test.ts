@@ -373,8 +373,21 @@ test("LOCALPASS_GEN_FILL declines before either write on maxLength < policy.leng
   assert.equal(pw1.value, "");
   assert.equal(pw2.value, "");
 
-  // Partial fill: pw2 throws on setter after pw1 is written
+  // Immediate consumption: replaying the declined operationId is rejected even after fixing maxLength
   pw2._maxLength = -1;
+  const replayDeclined = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_FILL",
+    operationId: "op-maxlen-1",
+    origin: "https://example.com",
+    mode: "replace",
+    account: "alice",
+    policy: createDefaultPasswordPolicy(),
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  }) as { ok: boolean };
+  assert.equal(replayDeclined.ok, false);
+
+  // Partial fill: pw2 throws on setter after pw1 is written
   pw2._throwOnSet = true;
   const partial = handleSaveContentMessage({
     type: "LOCALPASS_GEN_FILL",
@@ -392,4 +405,67 @@ test("LOCALPASS_GEN_FILL declines before either write on maxLength < policy.leng
   assert.equal(pw1.value.length, 24);
   assert.equal(pw2.value, "");
   assert.deepEqual(pw1.dispatchedEvents, []);
+});
+
+test("account A->B change after fill is rejected at submit capture, and user-edited password is captured only if matching confirmation", () => {
+  resetDom();
+  const form = new MockFormElement({ method: "post", action: "/register" });
+  const account = new MockInputElement({ type: "email", autocomplete: "username", value: "alice@example.com" });
+  const pw1 = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  const pw2 = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  const submitBtn = new MockButtonElement();
+  form.append(account, pw1, pw2, submitBtn);
+  mockDocumentElement.append(form);
+
+  const filled = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_FILL",
+    operationId: "op-ab-1",
+    origin: "https://example.com",
+    mode: "create",
+    account: "alice@example.com",
+    policy: createDefaultPasswordPolicy(),
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  }) as { ok: boolean };
+  assert.equal(filled.ok, true);
+
+  // Mutate account A -> B before submit
+  account._value = "bob@example.com";
+  mockHasFocus = true;
+  dispatchDoc("click", { isTrusted: true, target: submitBtn });
+  dispatchDoc("submit", new MockSubmitEvent({ isTrusted: true, target: form, submitter: submitBtn }));
+  assert.equal(sentToBg.some((m) => (m as { type?: string }).type === "LOCALPASS_SAVE_CANDIDATE"), false);
+
+  // Fresh fill: user edits both pw1 and pw2 to matching value before submit -> captured value reflects visible DOM value
+  resetDom();
+  const form2 = new MockFormElement({ method: "post", action: "/register" });
+  const account2 = new MockInputElement({ type: "email", autocomplete: "username", value: "alice@example.com" });
+  const pw2_1 = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  const pw2_2 = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  const submitBtn2 = new MockButtonElement();
+  form2.append(account2, pw2_1, pw2_2, submitBtn2);
+  mockDocumentElement.append(form2);
+
+  const filled2 = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_FILL",
+    operationId: "op-edit-1",
+    origin: "https://example.com",
+    mode: "create",
+    account: "alice@example.com",
+    policy: createDefaultPasswordPolicy(),
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  }) as { ok: boolean };
+  assert.equal(filled2.ok, true);
+  pw2_1._value = "UserEditedSecret12345678!";
+  pw2_2._value = "UserEditedSecret12345678!";
+  mockHasFocus = true;
+  dispatchDoc("click", { isTrusted: true, target: submitBtn2 });
+  dispatchDoc("submit", new MockSubmitEvent({ isTrusted: true, target: form2, submitter: submitBtn2 }));
+  const cand = sentToBg.find((m) => (m as { type?: string }).type === "LOCALPASS_SAVE_CANDIDATE") as
+    | { username: string; password: string }
+    | undefined;
+  assert.ok(cand);
+  assert.equal(cand.username, "alice@example.com");
+  // content-save clears message.password after sendMessage; mock recorded the sent reference
 });

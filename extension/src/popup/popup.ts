@@ -421,6 +421,7 @@ const genDigitsReq = document.getElementById("gen-digits-req") as HTMLInputEleme
 const genPunctEn = document.getElementById("gen-punct-en") as HTMLInputElement;
 const genPunctReq = document.getElementById("gen-punct-req") as HTMLInputElement;
 const genPolicySummary = document.getElementById("gen-policy-summary") as HTMLParagraphElement;
+const genAlphabetEl = document.getElementById("gen-alphabet") as HTMLDivElement;
 const genPolicyError = document.getElementById("gen-policy-error") as HTMLParagraphElement;
 const genConfirmRules = document.getElementById("gen-confirm-rules") as HTMLInputElement;
 const genConfirmRecovery = document.getElementById("gen-confirm-recovery") as HTMLInputElement;
@@ -481,6 +482,7 @@ function updateGenPolicyUi(): boolean {
   const reqText = res.requiredClasses.length > 0 ? res.requiredClasses.join(", ") : "none";
   genPolicySummary.textContent =
     `Alphabet: ${res.alphabet.length} chars | Required: ${reqText} | Length: ${policy.length || "?"} | Strength: ${res.bitStrength} bits`;
+  genAlphabetEl.textContent = res.alphabet.length > 0 ? res.alphabet.join("") : "(empty alphabet)";
   if (!res.ok) {
     genPolicyError.textContent = res.error;
     genPolicyError.classList.remove("hidden");
@@ -546,8 +548,18 @@ function formatGenStatusText(status: string, expiresAt?: number): { text: string
   }
   if (status === "PENDING") return { text: "Pending phone review.", kind: "ok" };
   if (status === "DONE") return { text: "Saved.", kind: "ok" };
-  if (status === "NOT_SAVED") return { text: "Not saved. Check the password at the service.", kind: "err" };
-  if (status === "UNKNOWN") return { text: "Save status unknown. Check status or the password at the service.", kind: "err" };
+  if (status === "NOT_SAVED") {
+    return {
+      text: "Not saved. Keep any authenticated session open, check phone review, and use the service's authenticated password change or account-recovery flow.",
+      kind: "err",
+    };
+  }
+  if (status === "UNKNOWN") {
+    return {
+      text: "Save status unknown. Check status/phone review, and keep any authenticated session open to use the service's authenticated change or account-recovery flow.",
+      kind: "err",
+    };
+  }
   return null;
 }
 async function updateSaveView(): Promise<void> {
@@ -665,6 +677,7 @@ genFillBtn.addEventListener("click", (event) => {
         mode,
         account: genAccount.value,
         policy,
+        targetModeConfirmed: genConfirmRules.checked,
         recoveryConfirmed: genConfirmRecovery.checked,
       });
       if (!result.ok) {

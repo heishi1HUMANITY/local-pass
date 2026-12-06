@@ -236,4 +236,124 @@ test("generatePassword retries full word on missing required class without patch
   // Cancellation and deadline abort
   assert.throws(() => generatePassword(policy, { isCancelled: () => true }), /cancelled/i);
   assert.throws(() => generatePassword(policy, { deadlineMs: Date.now() - 1 }), /deadline/i);
+
+  // 128-word attempt exhaustion (every attempt is all '0', missing required uppercase)
+  const allZeroCrypto = {
+    getRandomValues(arr: Uint8Array): Uint8Array {
+      arr.fill(0);
+      return arr;
+    },
+  };
+  Object.defineProperty(globalThis, "crypto", { value: allZeroCrypto, configurable: true });
+  try {
+    assert.throws(() => generatePassword(policy), /attempt budget exceeded/i);
+  } finally {
+    Object.defineProperty(globalThis, "crypto", { value: originalCrypto, configurable: true });
+  }
+
+  // Provider error (crypto.getRandomValues throws)
+  const throwingCrypto = {
+    getRandomValues(): Uint8Array {
+      throw new Error("CSPRNG hardware fault");
+    },
+  };
+  Object.defineProperty(globalThis, "crypto", { value: throwingCrypto, configurable: true });
+  try {
+    assert.throws(() => generatePassword(policy), /CSPRNG hardware fault/);
+  } finally {
+    Object.defineProperty(globalThis, "crypto", { value: originalCrypto, configurable: true });
+  }
+});
+
+test("Issue #37 shared byte vectors (n=94) and exact 2^128 floor vectors", () => {
+  const vectors: Array<[number, number | null]> = [
+    [0, 0],
+    [127, 33],
+    [128, 34],
+    [187, 93],
+    [188, null],
+    [255, null],
+  ];
+  for (const [byte, expected] of vectors) {
+    assert.equal(mapByteToAlphabetIndex(byte, 94), expected);
+  }
+
+  // [16], (), 32 == 2^128
+  const p16: PasswordPolicy = {
+    length: 32,
+    classes: {
+      uppercase: { enabled: true, required: false },
+      lowercase: { enabled: false, required: false },
+      digits: { enabled: false, required: false },
+      punctuation: { enabled: false, required: false },
+    },
+    excluded: [...PASSWORD_CLASS_CHARSETS.uppercase.slice(16)],
+  };
+  const r16 = validatePasswordPolicy(p16);
+  assert.equal(r16.ok, true);
+  if (r16.ok) {
+    assert.equal(r16.spaceSize, 1n << 128n);
+    assert.equal(r16.bitStrength, 128);
+  }
+
+  // [15, 1], (1,), 32 < 2^128
+  const p15_1: PasswordPolicy = {
+    length: 32,
+    classes: {
+      uppercase: { enabled: true, required: false },
+      lowercase: { enabled: false, required: false },
+      digits: { enabled: true, required: true },
+      punctuation: { enabled: false, required: false },
+    },
+    excluded: [
+      ...PASSWORD_CLASS_CHARSETS.uppercase.slice(15),
+      ...PASSWORD_CLASS_CHARSETS.digits.slice(1),
+    ],
+  };
+  const r15_1 = validatePasswordPolicy(p15_1);
+  assert.equal(r15_1.ok, false);
+  if (!r15_1.ok) {
+    assert.equal(r15_1.errorCode, "INSUFFICIENT_STRENGTH");
+    assert.equal(r15_1.bitStrength, 127);
+  }
+
+  // [26, 0, 10, 0], (), 32 == 36^32
+  const p36: PasswordPolicy = {
+    length: 32,
+    classes: {
+      uppercase: { enabled: true, required: false },
+      lowercase: { enabled: false, required: false },
+      digits: { enabled: true, required: false },
+      punctuation: { enabled: false, required: false },
+    },
+    excluded: [],
+  };
+  assert.equal(countValidPasswords(p36), 36n ** 32n);
+
+  // Default 4-required-class 157-bit policy
+  const def = validatePasswordPolicy(createDefaultPasswordPolicy());
+  assert.equal(def.ok, true);
+  if (def.ok) {
+    assert.equal(def.requiredClasses.length, 4);
+    assert.equal(def.bitStrength, 157);
+  }
+
+  // Impossible minSatisfyingLength === null (1 char alphabet)
+  assert.equal(
+    minSatisfyingLength({
+      classes: {
+        uppercase: { enabled: false, required: false },
+        lowercase: { enabled: false, required: false },
+        digits: { enabled: true, required: true },
+        punctuation: { enabled: false, required: false },
+      },
+      excluded: [...PASSWORD_CLASS_CHARSETS.digits.slice(1)],
+    }),
+    null
+  );
+
+  // Valid 16 and 128 length bounds
+  assert.equal(validatePasswordPolicy({ ...createDefaultPasswordPolicy(), length: 16 }).ok, false); // 94^16 < 2^128 (104 bits)
+  assert.equal(validatePasswordPolicy({ ...createDefaultPasswordPolicy(), length: 20 }).ok, true);
+  assert.equal(validatePasswordPolicy({ ...createDefaultPasswordPolicy(), length: 128 }).ok, true);
 });
