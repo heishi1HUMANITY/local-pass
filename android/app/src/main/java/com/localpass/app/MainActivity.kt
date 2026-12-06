@@ -42,6 +42,8 @@ import com.localpass.app.protocol.FillResponse
 import com.localpass.app.protocol.FillStatus
 import com.localpass.app.protocol.OriginMatcher
 import com.localpass.app.protocol.OriginValidationResult
+import com.localpass.app.save.GeneratedDraftMetadata
+import com.localpass.app.save.GeneratedDraftUiState
 import com.localpass.app.save.RemoteSaveCoordinator
 import com.localpass.app.save.SaveCandidatePreview
 import com.localpass.app.save.SaveRevealController
@@ -51,6 +53,7 @@ import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.security.SensitiveWindow
 import com.localpass.app.ui.ApprovalGateScreen
 import com.localpass.app.ui.BackupRestoreScreen
+import com.localpass.app.ui.GeneratedPasswordScreen
 import com.localpass.app.ui.LocalPassScaffold
 import com.localpass.app.ui.LocalPassTheme
 import com.localpass.app.ui.PasswordHistoryDialog
@@ -128,6 +131,9 @@ class MainActivity : FragmentActivity() {
     private var pendingHistoryBiometricLease: SensitiveSurfaceCoordinator.BiometricLease? = null
     private var pendingHistoryPrompt: BiometricPrompt? = null
     private var pendingHistoryChallenge: VaultRepository.RecoveryChallenge? = null
+    private val generatedRevealController = SaveRevealController()
+    private var activeGeneratedPrompt: BiometricPrompt? = null
+    private var generatedSaveInProgress = false
 
     private var pickingBackupFile = false
     private var vaultOperation by mutableStateOf<Job?>(null)
@@ -176,6 +182,15 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+        lifecycleScope.launch {
+            model.generatedDraftClosed.collect { reason ->
+                generatedRevealController.remask()
+                activeGeneratedPrompt?.cancelAuthentication()
+                activeGeneratedPrompt = null
+                generatedSaveInProgress = false
+                statusMessage = reason
+            }
+        }
 
         setContent {
             LocalPassTheme {
@@ -184,6 +199,7 @@ class MainActivity : FragmentActivity() {
                 val settings by model.settings.collectAsStateWithLifecycle()
                 val savePolicy by model.savePolicy.collectAsStateWithLifecycle()
                 val pendingSaves by model.pendingSaves.collectAsStateWithLifecycle()
+                val currentGeneratedDraft by model.generatedDraft.collectAsStateWithLifecycle()
                 val activeApproval = approval
                 val currentSaveReview = activeSaveReview
                 if (activeApproval != null) {
@@ -237,6 +253,21 @@ class MainActivity : FragmentActivity() {
                             closeActiveSaveReview(currentSaveReview, cancelLocally = true)
                             statusMessage = "LocalPass did not save this password."
                         }
+                    )
+                } else if (currentGeneratedDraft != null) {
+                    val draft = currentGeneratedDraft!!
+                    GeneratedPasswordScreen(
+                        state = draft,
+                        revealController = generatedRevealController,
+                        onPolicyChange = { policy -> runtime.generatedDraftController.updatePolicy(policy) },
+                        onUseInDraft = { runtime.generatedDraftController.useInDraft() },
+                        onRegenerate = { runtime.generatedDraftController.regenerate() },
+                        onDiscard = {
+                            generatedRevealController.remask()
+                            runtime.generatedDraftController.discard()
+                            statusMessage = "Generated password discarded."
+                        },
+                        onSaveWithBiometric = { saveGeneratedPassword(draft) }
                     )
                 } else {
                     LocalPassScaffold(activeTab, onSelectTab = { activeTab = it }) {
@@ -297,7 +328,8 @@ class MainActivity : FragmentActivity() {
                                 onReviewPendingSave = ::startRemoteSaveReview,
                                 onDismissPendingSave = ::dismissPendingSave,
                                 onEditEntry = ::editVaultEntry,
-                                onOpenPasswordHistory = ::openPasswordHistory
+                                onOpenPasswordHistory = ::openPasswordHistory,
+                                onOpenGeneratedPassword = ::openGeneratedPassword
                             )
 
                             1 -> QrPairingScreen(
@@ -729,6 +761,67 @@ class MainActivity : FragmentActivity() {
 
     private fun remaskSensitiveContent() {
         activeSaveReview?.revealController?.remask()
+        generatedRevealController.remask()
+    }
+
+    private fun openGeneratedPassword(metadata: GeneratedDraftMetadata) {
+        if (!runtime.generatedDraftController.openDraft(metadata)) {
+            statusMessage = "Could not open password generator (another protected screen is active or the vault changed)."
+        }
+    }
+
+    private fun saveGeneratedPassword(state: GeneratedDraftUiState) {
+        generatedRevealController.remask()
+        if (generatedSaveInProgress) return
+        val prepared = runtime.generatedDraftController.prepareSave { wrap ->
+            keystoreManager.forVaultKey(wrap.keyId).createUnwrapCipher(wrap.bytes)
+        }
+        if (prepared == null) {
+            statusMessage = "Generated password draft expired or is unavailable."
+            return
+        }
+        activeGeneratedPrompt = authenticateBiometric(
+            title = "Save Generated Password",
+            subtitle = "${state.metadata.origin.canonicalString} — ${state.metadata.username}",
+            cipher = prepared.challenge.cipher,
+            onAuthenticated = { authedCipher ->
+                activeGeneratedPrompt = null
+                generatedSaveInProgress = true
+                lifecycleScope.launch {
+                    try {
+                        val result = withContext(Dispatchers.IO) {
+                            runtime.generatedDraftController.finishSave(
+                                prepared.challenge,
+                                prepared.promptIdentity,
+                                authedCipher
+                            )
+                        }
+                        runtime.refreshVault()
+                        statusMessage = when (result) {
+                            VaultRepository.GeneratedWriteResult.DONE ->
+                                "Generated password saved to your vault on this phone. Unlock your vault to manage logins."
+                            VaultRepository.GeneratedWriteResult.TARGET_CONFLICT ->
+                                "Could not save generated password: target entry changed or a duplicate login exists."
+                            VaultRepository.GeneratedWriteResult.HISTORY_CAPACITY_EXCEEDED ->
+                                "Could not save generated password: password history capacity exceeded; existing password was kept."
+                            VaultRepository.GeneratedWriteResult.STALE_VERSION ->
+                                "Could not save generated password: vault changed before confirmation."
+                            VaultRepository.GeneratedWriteResult.NOT_SAVED ->
+                                "Generated password was not saved (draft expired or cancelled)."
+                            VaultRepository.GeneratedWriteResult.UNKNOWN ->
+                                "Save outcome is uncertain. Unlock your vault and verify whether the password was saved before retrying."
+                        }
+                    } finally {
+                        generatedSaveInProgress = false
+                    }
+                }
+            },
+            onError = { error ->
+                activeGeneratedPrompt = null
+                runtime.generatedDraftController.cancelBiometric()
+                statusMessage = "Biometric confirmation cancelled ($error)."
+            }
+        )
     }
 
     private fun setBackgroundListening(enabled: Boolean) {
@@ -762,6 +855,11 @@ class MainActivity : FragmentActivity() {
         recoveryFileUri = null
         vaultOperation?.cancel()
         activeSaveReview?.takeIf { !it.finishing }?.let { closeActiveSaveReview(it, cancelLocally = true) }
+        if (!generatedSaveInProgress) {
+            activeGeneratedPrompt?.cancelAuthentication()
+            activeGeneratedPrompt = null
+            runtime.generatedDraftController.discard()
+        }
         closeHistorySession()
         runtime.hideUi(isChangingConfigurations, pickingBackupFile)
         super.onStop()
@@ -1193,6 +1291,9 @@ class MainActivity : FragmentActivity() {
         activeFillBiometricLease?.close()
         activeFillBiometricLease = null
         activeSaveReview?.let { closeActiveSaveReview(it, cancelLocally = !it.finishing) }
+        activeGeneratedPrompt?.cancelAuthentication()
+        activeGeneratedPrompt = null
+        runtime.generatedDraftController.discard()
         closeHistorySession()
         pendingPairing?.close()
         super.onDestroy()
