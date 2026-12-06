@@ -942,6 +942,664 @@ export function checkConformanceHygiene(root = DEFAULT_ROOT, violations = []) {
   return violations;
 }
 
+// ---------------------------------------------------------------------------
+// LP-DOC-001: Model & Document Reference Integrity
+// ---------------------------------------------------------------------------
+const DOC_WALK_EXCLUDE_DIRS = new Set([
+  ".git",
+  ".idea",
+  ".codex-attachments",
+  ".localpass-sim",
+  "target",
+  "node_modules",
+  "dist",
+  ".test-dist",
+  ".gradle",
+  "build",
+  "states",
+]);
+
+const KNOWN_FILE_EXT_REGEX =
+  /^[A-Za-z0-9._-]+\.(?:rs|ts|tsx|kt|kts|tla|cfg|mjs|cjs|js|ps1|yml|yaml|json|md|xml)$/;
+
+function stripTlaComments(source) {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "\\" && next === "*") {
+      out += "  ";
+      i += 2;
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") {
+        out += " ";
+        i++;
+      }
+      continue;
+    }
+    if (ch === "(" && next === "*") {
+      let depth = 1;
+      out += "  ";
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "(" && source[i + 1] === "*") {
+          depth++;
+          out += "  ";
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === ")") {
+          depth--;
+          out += "  ";
+          i += 2;
+        } else {
+          out += source[i] === "\n" || source[i] === "\r" ? source[i] : " ";
+          i++;
+        }
+      }
+      continue;
+    }
+    out += source[i++];
+  }
+  return out;
+}
+
+function parseTlaOperators(source) {
+  const cleaned = stripTlaComments(source);
+  const ops = new Set();
+  const defRegex = /^[ \t]*([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)\r\n]*\))?\s*==/gm;
+  let match;
+  while ((match = defRegex.exec(cleaned)) !== null) {
+    ops.add(match[1]);
+  }
+  return ops;
+}
+
+function parseCfgProperties(source) {
+  const cleaned = stripTlaComments(source);
+  const props = new Set();
+  const sectionKeywords = new Set([
+    "SPECIFICATION",
+    "INIT",
+    "NEXT",
+    "CONSTANT",
+    "CONSTANTS",
+    "INVARIANT",
+    "INVARIANTS",
+    "PROPERTY",
+    "PROPERTIES",
+    "SYMMETRY",
+    "CONSTRAINT",
+    "CONSTRAINTS",
+    "ACTION_CONSTRAINT",
+    "ACTION_CONSTRAINTS",
+    "VIEW",
+    "CHECK_DEADLOCK",
+    "ALIAS",
+    "POSTCONDITION",
+  ]);
+  let inPropSection = false;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tokens = line.split(/\s+/);
+    let idx = 0;
+    if (sectionKeywords.has(tokens[0])) {
+      inPropSection =
+        tokens[0] === "INVARIANT" ||
+        tokens[0] === "INVARIANTS" ||
+        tokens[0] === "PROPERTY" ||
+        tokens[0] === "PROPERTIES";
+      idx = 1;
+    }
+    if (inPropSection) {
+      for (; idx < tokens.length; idx++) {
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(tokens[idx])) {
+          props.add(tokens[idx]);
+        }
+      }
+    }
+  }
+  return props;
+}
+
+function collectKnownGuardrailRuleIds(root) {
+  const candidate = path.join(root, "scripts", "guardrails.mjs");
+  const sourcePath = fs.existsSync(candidate) ? candidate : fileURLToPath(import.meta.url);
+  const source = fs.readFileSync(sourcePath, "utf8");
+  const ruleIds = new Set();
+  for (const line of source.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("//") || trimmed.startsWith("*")) continue;
+    for (const match of line.matchAll(/["'](LP-[A-Z]+-\d+)["']/g)) {
+      ruleIds.add(match[1]);
+    }
+  }
+  return ruleIds;
+}
+
+function stripHashCommentsPerLine(text) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      let inSingle = false;
+      let inDouble = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === "'" && !inDouble) inSingle = !inSingle;
+        else if (ch === '"' && !inSingle) inDouble = !inDouble;
+        else if (ch === "#" && !inSingle && !inDouble) return line.slice(0, i);
+      }
+      return line;
+    })
+    .join("\n");
+}
+
+function extractVerifyAllModels(ps1Text) {
+  const cleaned = stripHashCommentsPerLine(ps1Text);
+  const startMatch = /\$models\s*=\s*@\(/i.exec(cleaned);
+  if (!startMatch) {
+    return { foundBlock: false, models: new Set() };
+  }
+  let idx = startMatch.index + startMatch[0].length;
+  let depth = 1;
+  while (idx < cleaned.length && depth > 0) {
+    if (cleaned[idx] === "(") depth++;
+    else if (cleaned[idx] === ")") depth--;
+    idx++;
+  }
+  const block = cleaned.slice(startMatch.index + startMatch[0].length, idx - 1);
+  const models = new Set();
+  for (const match of block.matchAll(/\bname\s*=\s*["']([^"']+)["']/gi)) {
+    models.add(match[1].trim());
+  }
+  return { foundBlock: true, models };
+}
+
+function extractCiTlaModels(ymlText) {
+  const lines = ymlText.split(/\r?\n/);
+  let startIdx = -1;
+  let jobIndent = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const match = /^([ \t]*)formal-tla:\s*(?:#.*)?$/.exec(lines[i]);
+    if (match) {
+      startIdx = i;
+      jobIndent = match[1].length;
+      break;
+    }
+  }
+  if (startIdx < 0) {
+    return { foundJob: false, models: new Set() };
+  }
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const nextJob = /^([ \t]*)[A-Za-z0-9_-]+:\s*(?:#.*)?$/.exec(lines[i]);
+    if (nextJob && nextJob[1].length <= jobIndent) {
+      endIdx = i;
+      break;
+    }
+  }
+  const jobBlock = stripHashCommentsPerLine(lines.slice(startIdx, endIdx).join("\n")).replace(/\\\r?\n/g, " ");
+  const models = new Set();
+  for (const match of jobBlock.matchAll(/\bfor\s+[A-Za-z_]\w*\s+in\s+([^;\r\n]+)/g)) {
+    for (const rawToken of match[1].trim().split(/\s+/)) {
+      const token = rawToken.replace(/^["']|["']$/g, "");
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(token)) {
+        models.add(token);
+      }
+    }
+  }
+  for (const match of jobBlock.matchAll(/(?<![$\w])([A-Za-z_][A-Za-z0-9_]*)\.(?:tla|cfg)\b/g)) {
+    models.add(match[1]);
+  }
+  return { foundJob: true, models };
+}
+
+function splitMarkdownTableRow(line) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("|")) return null;
+  const inner = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  return inner.split("|").map((cell) => cell.trim());
+}
+
+function isMarkdownSeparatorRow(cells) {
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+function parseMarkdownTables(text) {
+  const lines = text.split(/\r?\n/);
+  const tables = [];
+  for (let i = 0; i < lines.length - 1; i++) {
+    const headerCells = splitMarkdownTableRow(lines[i]);
+    const sepCells = splitMarkdownTableRow(lines[i + 1]);
+    if (!headerCells || !sepCells || headerCells.length !== sepCells.length || !isMarkdownSeparatorRow(sepCells)) {
+      continue;
+    }
+    const rows = [];
+    let j = i + 2;
+    while (j < lines.length) {
+      const rowCells = splitMarkdownTableRow(lines[j]);
+      if (!rowCells || rowCells.length < headerCells.length) break;
+      rows.push({ line: j + 1, cells: rowCells });
+      j++;
+    }
+    tables.push({ headers: headerCells, rows });
+    i = j - 1;
+  }
+  return tables;
+}
+
+function compareModelSets(addViolation, filePath, label, actualModels, expectedModels, remediation) {
+  for (const model of [...expectedModels].sort()) {
+    if (!actualModels.has(model)) {
+      addViolation(
+        "LP-DOC-001",
+        filePath,
+        1,
+        `TLA+ model '${model}' (formal/${model}.tla) is missing from ${label}.`,
+        remediation
+      );
+    }
+  }
+  for (const model of [...actualModels].sort()) {
+    if (!expectedModels.has(model)) {
+      addViolation(
+        "LP-DOC-001",
+        filePath,
+        1,
+        `Stale or non-existent TLA+ model '${model}' referenced in ${label} (no matching formal/${model}.tla).`,
+        remediation
+      );
+    }
+  }
+}
+
+function buildRepoBasenameIndex(root) {
+  const basenames = new Set();
+  const stack = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (!DOC_WALK_EXCLUDE_DIRS.has(entry.name)) {
+          stack.push(path.join(dir, entry.name));
+        }
+      } else {
+        basenames.add(entry.name);
+      }
+    }
+  }
+  return basenames;
+}
+
+export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) {
+  const addViolation = createReporter(root, violations);
+  const syncRemediation =
+    "Keep formal/*.tla (with matching .cfg) synchronized across scripts/verify-all.ps1, .github/workflows/ci.yml, docs/FEATURE_MAP.md, and docs/verification/tla-coverage-report.md.";
+
+  const formalDir = path.join(root, "formal");
+  const formalModels = new Set();
+  const formalCfgs = new Set();
+  if (!fs.existsSync(formalDir)) {
+    addViolation("LP-DOC-001", formalDir, 1, "Missing formal/ directory for TLA+ specifications.", syncRemediation);
+  } else {
+    for (const entry of fs.readdirSync(formalDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (entry.name.endsWith(".tla")) {
+        formalModels.add(entry.name.slice(0, -4));
+      } else if (entry.name.endsWith(".cfg")) {
+        formalCfgs.add(entry.name.slice(0, -4));
+      }
+    }
+    if (formalModels.size === 0) {
+      addViolation("LP-DOC-001", formalDir, 1, "No formal/*.tla models discovered.", syncRemediation);
+    }
+    for (const model of [...formalModels].sort()) {
+      if (!formalCfgs.has(model)) {
+        addViolation(
+          "LP-DOC-001",
+          path.join(formalDir, `${model}.tla`),
+          1,
+          `TLA+ model 'formal/${model}.tla' is missing its matching config 'formal/${model}.cfg'.`,
+          `Add formal/${model}.cfg alongside formal/${model}.tla.`
+        );
+      }
+    }
+    for (const cfg of [...formalCfgs].sort()) {
+      if (!formalModels.has(cfg)) {
+        addViolation(
+          "LP-DOC-001",
+          path.join(formalDir, `${cfg}.cfg`),
+          1,
+          `Orphan TLC config 'formal/${cfg}.cfg' has no matching 'formal/${cfg}.tla' model.`,
+          `Remove stale formal/${cfg}.cfg or add formal/${cfg}.tla.`
+        );
+      }
+    }
+  }
+
+  // 1) scripts/verify-all.ps1
+  const verifyAllPath = path.join(root, "scripts", "verify-all.ps1");
+  if (!fs.existsSync(verifyAllPath)) {
+    addViolation("LP-DOC-001", verifyAllPath, 1, "Missing scripts/verify-all.ps1.", syncRemediation);
+  } else {
+    const { foundBlock, models } = extractVerifyAllModels(fs.readFileSync(verifyAllPath, "utf8"));
+    if (!foundBlock) {
+      addViolation(
+        "LP-DOC-001",
+        verifyAllPath,
+        1,
+        "Unable to locate $models = @(...) list in scripts/verify-all.ps1.",
+        syncRemediation
+      );
+    } else {
+      compareModelSets(addViolation, verifyAllPath, "scripts/verify-all.ps1", models, formalModels, syncRemediation);
+    }
+  }
+
+  // 2) .github/workflows/ci.yml
+  const ciPath = path.join(root, ".github", "workflows", "ci.yml");
+  if (!fs.existsSync(ciPath)) {
+    addViolation("LP-DOC-001", ciPath, 1, "Missing .github/workflows/ci.yml.", syncRemediation);
+  } else {
+    const { foundJob, models } = extractCiTlaModels(fs.readFileSync(ciPath, "utf8"));
+    if (!foundJob) {
+      addViolation(
+        "LP-DOC-001",
+        ciPath,
+        1,
+        "Unable to locate formal-tla job in .github/workflows/ci.yml.",
+        syncRemediation
+      );
+    } else {
+      compareModelSets(addViolation, ciPath, ".github/workflows/ci.yml (formal-tla)", models, formalModels, syncRemediation);
+    }
+  }
+
+  // 3) docs/verification/tla-coverage-report.md
+  const coverageReportPath = path.join(root, "docs", "verification", "tla-coverage-report.md");
+  if (!fs.existsSync(coverageReportPath)) {
+    addViolation(
+      "LP-DOC-001",
+      coverageReportPath,
+      1,
+      "Missing docs/verification/tla-coverage-report.md.",
+      syncRemediation
+    );
+  } else {
+    const reportText = fs.readFileSync(coverageReportPath, "utf8");
+    const reportTlaModels = new Set(
+      [...reportText.matchAll(/(?<![A-Za-z0-9_*])([A-Za-z_][A-Za-z0-9_]*)\.tla\b/g)].map((m) => m[1])
+    );
+    compareModelSets(
+      addViolation,
+      coverageReportPath,
+      "docs/verification/tla-coverage-report.md (.tla table)",
+      reportTlaModels,
+      formalModels,
+      syncRemediation
+    );
+
+    const reportTables = parseMarkdownTables(reportText);
+    for (const table of reportTables) {
+      const modelColIdx = table.headers.findIndex((h) => /^TLA\+\s+Model\(s\)$/i.test(h));
+      if (modelColIdx < 0) continue;
+      const featureModels = new Set();
+      for (const row of table.rows) {
+        for (const match of row.cells[modelColIdx].matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
+          featureModels.add(match[1]);
+        }
+      }
+      compareModelSets(
+        addViolation,
+        coverageReportPath,
+        "docs/verification/tla-coverage-report.md (feature coverage table)",
+        featureModels,
+        formalModels,
+        syncRemediation
+      );
+    }
+  }
+
+  // 4) docs/FEATURE_MAP.md — model sync, links, repo paths, rule IDs, and TLA+ actions/properties
+  const featureMapPath = path.join(root, "docs", "FEATURE_MAP.md");
+  if (!fs.existsSync(featureMapPath)) {
+    addViolation("LP-DOC-001", featureMapPath, 1, "Missing docs/FEATURE_MAP.md.", syncRemediation);
+    return violations;
+  }
+
+  const featureMapText = fs.readFileSync(featureMapPath, "utf8");
+  const featureMapDir = path.dirname(featureMapPath);
+  const featureMapTlaModels = new Set(
+    [...featureMapText.matchAll(/(?<![A-Za-z0-9_*])([A-Za-z_][A-Za-z0-9_]*)\.tla\b/g)].map((m) => m[1])
+  );
+  compareModelSets(
+    addViolation,
+    featureMapPath,
+    "docs/FEATURE_MAP.md (.tla references)",
+    featureMapTlaModels,
+    formalModels,
+    syncRemediation
+  );
+
+  const featureMapCfgModels = new Set(
+    [...featureMapText.matchAll(/(?<![A-Za-z0-9_*])([A-Za-z_][A-Za-z0-9_]*)\.cfg\b/g)].map((m) => m[1])
+  );
+  compareModelSets(
+    addViolation,
+    featureMapPath,
+    "docs/FEATURE_MAP.md (.cfg references)",
+    featureMapCfgModels,
+    formalModels,
+    syncRemediation
+  );
+
+  const knownRuleIds = collectKnownGuardrailRuleIds(root);
+  const repoBasenames = buildRepoBasenameIndex(root);
+  const lines = featureMapText.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineNo = i + 1;
+
+    // Relative markdown links: [label](target)
+    for (const match of line.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+      const rawTarget = match[1].trim();
+      if (!rawTarget || /^(?:https?:|mailto:|#)/i.test(rawTarget)) continue;
+      const cleanTarget = rawTarget.split(/[?#]/)[0];
+      if (!cleanTarget) continue;
+      const resolved = path.resolve(featureMapDir, cleanTarget);
+      if (!fs.existsSync(resolved)) {
+        addViolation(
+          "LP-DOC-001",
+          featureMapPath,
+          lineNo,
+          `Broken relative markdown link '${rawTarget}' in docs/FEATURE_MAP.md.`,
+          "Update or remove the broken path so every link in docs/FEATURE_MAP.md points to an existing file or directory."
+        );
+      }
+    }
+
+    // Backticked repo file/directory paths
+    for (const match of line.matchAll(/`([^`]+)`/g)) {
+      const token = match[1].trim();
+      if (!token || /\s/.test(token) || /:\/\/|[<>|]/.test(token)) continue;
+      if (token.includes("/")) {
+        if (token.includes("*")) {
+          const baseDir = token.slice(0, token.indexOf("*")).replace(/\/+$/, "");
+          if (baseDir) {
+            const resolvedBase =
+              baseDir.startsWith("./") || baseDir.startsWith("../")
+                ? path.resolve(featureMapDir, baseDir)
+                : path.join(root, baseDir);
+            if (!fs.existsSync(resolvedBase)) {
+              addViolation(
+                "LP-DOC-001",
+                featureMapPath,
+                lineNo,
+                `Backticked glob path '${token}' references non-existent directory '${baseDir}'.`,
+                "Fix the directory path in docs/FEATURE_MAP.md so it points to an existing repository directory."
+              );
+            }
+          }
+          continue;
+        }
+        const resolved =
+          token.startsWith("./") || token.startsWith("../")
+            ? path.resolve(featureMapDir, token)
+            : path.join(root, token);
+        if (!fs.existsSync(resolved)) {
+          addViolation(
+            "LP-DOC-001",
+            featureMapPath,
+            lineNo,
+            `Backticked repository path '${token}' does not exist on disk.`,
+            "Update docs/FEATURE_MAP.md so every backticked repo path matches an existing file or directory."
+          );
+        }
+      } else if (KNOWN_FILE_EXT_REGEX.test(token)) {
+        const exists =
+          token.endsWith(".tla") || token.endsWith(".cfg")
+            ? fs.existsSync(path.join(formalDir, token))
+            : repoBasenames.has(token);
+        if (!exists) {
+          addViolation(
+            "LP-DOC-001",
+            featureMapPath,
+            lineNo,
+            `Backticked file reference '${token}' does not exist in the repository.`,
+            "Update docs/FEATURE_MAP.md to reference an existing file."
+          );
+        }
+      }
+    }
+
+    // LP-* guardrail rule IDs
+    for (const match of line.matchAll(/\b(LP-[A-Z]+-\d+)\b/g)) {
+      const ruleId = match[1];
+      if (!knownRuleIds.has(ruleId)) {
+        addViolation(
+          "LP-DOC-001",
+          featureMapPath,
+          lineNo,
+          `Unknown guardrail rule ID '${ruleId}' referenced in docs/FEATURE_MAP.md (not defined in scripts/guardrails.mjs).`,
+          `Use a valid guardrail rule ID from scripts/guardrails.mjs (${[...knownRuleIds].sort().join(", ")}).`
+        );
+      }
+    }
+  }
+
+  // Validate TLA+ action/operator names and .cfg invariants/properties in FEATURE_MAP tables
+  const tlaOpsCache = new Map();
+  const cfgPropsCache = new Map();
+  const getTlaOps = (filePath) => {
+    if (!tlaOpsCache.has(filePath)) {
+      tlaOpsCache.set(filePath, fs.existsSync(filePath) ? parseTlaOperators(fs.readFileSync(filePath, "utf8")) : null);
+    }
+    return tlaOpsCache.get(filePath);
+  };
+  const getCfgProps = (filePath) => {
+    if (!cfgPropsCache.has(filePath)) {
+      cfgPropsCache.set(filePath, fs.existsSync(filePath) ? parseCfgProperties(fs.readFileSync(filePath, "utf8")) : null);
+    }
+    return cfgPropsCache.get(filePath);
+  };
+
+  for (const table of parseMarkdownTables(featureMapText)) {
+    const tlaColIdx = table.headers.findIndex((h) => /TLA\+\s+Module/i.test(h));
+    const propColIdx = table.headers.findIndex((h) => /Checked\s+Safety|Liveness\s+Properties/i.test(h));
+
+    for (const row of table.rows) {
+      if (tlaColIdx >= 0) {
+        const cell = row.cells[tlaColIdx];
+        for (const match of cell.matchAll(/\[([^\]\r\n]+\.tla)\]\(([^)\r\n]+)\)\s*\(([^)\r\n]+)\)/g)) {
+          const modelLabel = match[1];
+          const resolvedTla = path.resolve(featureMapDir, match[2].trim().split(/[?#]/)[0]);
+          const ops = getTlaOps(resolvedTla);
+          if (!ops) continue;
+          for (const opMatch of match[3].matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
+            const opName = opMatch[1];
+            if (!ops.has(opName)) {
+              addViolation(
+                "LP-DOC-001",
+                featureMapPath,
+                row.line,
+                `TLA+ action/operator '${opName}' referenced in docs/FEATURE_MAP.md is not defined in ${modelLabel}.`,
+                `Keep action/operator names in docs/FEATURE_MAP.md synchronized with definitions in formal/${modelLabel}.`
+              );
+            }
+          }
+        }
+      }
+
+      if (propColIdx >= 0) {
+        const cell = row.cells[propColIdx];
+        for (const seg of cell.split(";")) {
+          const cfgMatch = /`([A-Za-z_][A-Za-z0-9_]*\.cfg)`\s*:(.*)/.exec(seg);
+          if (!cfgMatch) continue;
+          const cfgName = cfgMatch[1];
+          const cfgPath = path.join(formalDir, cfgName);
+          const props = getCfgProps(cfgPath);
+          if (!props) continue;
+          for (const propMatch of cfgMatch[2].matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
+            const propName = propMatch[1];
+            if (!props.has(propName)) {
+              addViolation(
+                "LP-DOC-001",
+                featureMapPath,
+                row.line,
+                `TLA+ property/invariant '${propName}' referenced in docs/FEATURE_MAP.md is not declared in formal/${cfgName}.`,
+                `Ensure '${propName}' is listed under INVARIANT(S)/PROPERTY in formal/${cfgName} or update docs/FEATURE_MAP.md.`
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
+// ---------------------------------------------------------------------------
+// LP-DOC-002: English-Only Repository Documentation (Except README.ja.md)
+// ---------------------------------------------------------------------------
+const JAPANESE_TEXT_REGEX =
+  /[\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF01-\uFF9F]/;
+const README_JA_SWITCHER_LINK_REGEX = /\[\u65E5\u672C\u8A9E\]\(\s*(?:\.\/)?README\.ja\.md(?:#[^)]*)?\s*\)/g;
+
+export function checkEnglishOnlyDocs(root = DEFAULT_ROOT, violations = []) {
+  const addViolation = createReporter(root, violations);
+  const remediation =
+    "Write all repository Markdown documentation in English; only the root README.ja.md file may contain Japanese text.";
+  const mdFiles = walkFiles(root, [".md"], DOC_WALK_EXCLUDE_DIRS).sort();
+
+  for (const file of mdFiles) {
+    const rel = path.relative(root, file).replace(/\\/g, "/");
+    if (rel === "README.ja.md") continue;
+
+    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const candidate =
+        rel === "README.md"
+          ? lines[i].replace(README_JA_SWITCHER_LINK_REGEX, "")
+          : lines[i];
+      const match = JAPANESE_TEXT_REGEX.exec(candidate);
+      if (match) {
+        addViolation(
+          "LP-DOC-002",
+          file,
+          i + 1,
+          `Non-English (Japanese/CJK) text detected in '${rel}' (matched '${match[0]}'). Repository Markdown docs must be English-only except root README.ja.md.`,
+          remediation
+        );
+      }
+    }
+  }
+
+  return violations;
+}
+
 export function runGuardrails(root = DEFAULT_ROOT) {
   const violations = [];
   checkRustCrateBoundaries(root, violations);
@@ -951,6 +1609,8 @@ export function runGuardrails(root = DEFAULT_ROOT) {
   checkAntiSlopRules(root, violations);
   checkSpecSync(root, violations);
   checkConformanceHygiene(root, violations);
+  checkDocAndModelIntegrity(root, violations);
+  checkEnglishOnlyDocs(root, violations);
   return violations;
 }
 
@@ -973,5 +1633,5 @@ if (isMain) {
     }
     process.exit(1);
   }
-  console.log("[guardrails] OK — all architecture, security, anti-slop, and spec-sync invariants passed.");
+  console.log("[guardrails] OK — all architecture, security, anti-slop, spec-sync, and doc-integrity invariants passed.");
 }

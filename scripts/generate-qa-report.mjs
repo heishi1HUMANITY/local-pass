@@ -56,7 +56,7 @@ const report = `# LocalPass Verification Report
 
 | Layer | Check | Status | Details |
 | :--- | :--- | :--- | :--- |
-| **Layer 2 (Guardrails)** | \`node scripts/guardrails.mjs\` | **${guardrailsStatus}** | \`LP-ARCH-001/002\`, \`LP-SEC-001/002/003/004\`, \`LP-SLOP-001\`, \`LP-SPEC-001\` |
+| **Layer 2 (Guardrails)** | \`node scripts/guardrails.mjs\` | **${guardrailsStatus}** | \`LP-ARCH-001/002\`, \`LP-SEC-001/002/003/004\`, \`LP-SLOP-001\`, \`LP-SPEC-001\`, \`LP-DOC-001/002\` |
 | **Layer 1/2 (Rust Format)** | \`cargo fmt --all -- --check\` | **${fmtStatus}** | Workspace formatting |
 | **Layer 1/2 (Rust Clippy)** | \`cargo clippy --workspace --all-targets -- -D warnings\` | **${clippyStatus}** | \`unsafe_code = "deny"\`, correctness/suspicious/todo/dbg denied |
 | **Layer 3 (Rust Tests)** | \`cargo test --workspace\` | **${rustTestsStatus}** | ${rustSummary} |

@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import {
   checkAndroidInvariants,
   checkConformanceHygiene,
+  checkDocAndModelIntegrity,
+  checkEnglishOnlyDocs,
   checkSpecSync,
   parseManifestActivities,
 } from "./guardrails.mjs";
@@ -653,5 +655,336 @@ test("LP-SEC-004 rejects forbidden secret keys, non-synthetic URLs, and secrets 
 
 test("LP-SEC-004 passes on the real repository", () => {
   const violations = checkConformanceHygiene(REPO_ROOT);
+  assert.deepEqual(violations, []);
+});
+
+function createValidDocModelFixture(root) {
+  writeFixtureFile(
+    root,
+    "formal/AlphaModel.tla",
+    `---- MODULE AlphaModel ----
+(* CommentedOp == TRUE *)
+\\* AlsoCommented == TRUE
+Start == TRUE
+Approve(x) == x = x
+TypeOK == TRUE
+SafeRelease == TRUE
+Terminates == TRUE
+====
+`
+  );
+  writeFixtureFile(
+    root,
+    "formal/AlphaModel.cfg",
+    `SPECIFICATION Spec
+\\* INVARIANT CommentedInv
+INVARIANTS
+    TypeOK
+    SafeRelease
+PROPERTY Terminates
+`
+  );
+  writeFixtureFile(
+    root,
+    "formal/BetaModel.tla",
+    `---- MODULE BetaModel ----
+Init == TRUE
+Commit == TRUE
+TypeOK == TRUE
+NoLeak == TRUE
+====
+`
+  );
+  writeFixtureFile(
+    root,
+    "formal/BetaModel.cfg",
+    `SPECIFICATION Spec
+INVARIANTS
+    TypeOK
+    NoLeak
+`
+  );
+
+  writeFixtureFile(root, "crates/protocol/src/alpha.rs", "pub fn alpha() {}\n");
+  writeFixtureFile(root, "crates/vault/src/beta.rs", "pub fn beta() {}\n");
+  writeFixtureFile(root, "extension/tests/alpha.test.ts", "// test\n");
+  writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/autofill/Filler.kt", "class Filler\n");
+
+  writeFixtureFile(
+    root,
+    "scripts/verify-all.ps1",
+    `$models = @(
+    @{ name = "AlphaModel"; deadlock = $false },
+    @{ name = "BetaModel"; deadlock = $true }
+)
+`
+  );
+
+  writeFixtureFile(
+    root,
+    ".github/workflows/ci.yml",
+    `jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node scripts/guardrails.mjs
+
+  formal-tla:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run TLC
+        run: |
+          for model in AlphaModel; do
+            java -cp ../tla2tools.jar tlc2.TLC -config "$model.cfg" "$model.tla"
+          done
+          for model in BetaModel; do
+            java -cp ../tla2tools.jar tlc2.TLC -deadlock -config "$model.cfg" "$model.tla"
+          done
+
+  formal-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node formal/conformance/self-test.mjs
+`
+  );
+
+  writeFixtureFile(
+    root,
+    "docs/FEATURE_MAP.md",
+    `# Feature Map
+
+Specs live in \`formal/*.tla\` and \`formal/*.cfg\`.
+
+| Feature ID | Feature | Primary Code Paths | TLA+ Module & Actions | Checked Safety / Liveness Properties | Implementation & Conformance Tests | Guardrail Rules |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **FEAT-01** | Alpha | [alpha.rs](../crates/protocol/src/alpha.rs), \`android/app/src/main/java/com/localpass/app/autofill/\` | [AlphaModel.tla](../formal/AlphaModel.tla) (\`Start\`, \`Approve\`) | \`AlphaModel.cfg\`: \`TypeOK\`, \`SafeRelease\`, \`Terminates\` | \`alpha.test.ts\` | \`LP-SPEC-001\`, \`LP-DOC-001\` |
+| **FEAT-02** | Beta | \`crates/vault/src/beta.rs\` | [BetaModel.tla](../formal/BetaModel.tla) (\`Commit\`) | \`BetaModel.cfg\`: \`TypeOK\`, \`NoLeak\` | \`crates/vault/src/beta.rs\` | \`LP-ARCH-001\`, \`LP-DOC-002\` |
+`
+  );
+
+  writeFixtureFile(
+    root,
+    "docs/verification/tla-coverage-report.md",
+    `# TLA+ Coverage Report
+
+| # | Model | Result |
+| :--- | :--- | :--- |
+| 1 | [AlphaModel.tla](../../formal/AlphaModel.tla) | PASS |
+| 2 | [BetaModel.tla](../../formal/BetaModel.tla) | PASS |
+
+| Feature ID | Security Requirement | TLA+ Model(s) |
+| :--- | :--- | :--- |
+| **FEAT-01** | Alpha | \`AlphaModel\` |
+| **FEAT-02** | Beta | \`BetaModel\` |
+`
+  );
+}
+
+test("LP-DOC-001 passes on a valid synchronized doc/model fixture", () => {
+  withTempFixture(createValidDocModelFixture, (root) => {
+    assert.deepEqual(checkDocAndModelIntegrity(root), []);
+  });
+});
+
+test("LP-DOC-001 rejects missing .cfg for a .tla model and orphan .cfg without .tla", () => {
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      fs.unlinkSync(path.join(root, "formal", "BetaModel.cfg"));
+      writeFixtureFile(root, "formal/OrphanModel.cfg", "SPECIFICATION Spec\n");
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /BetaModel\.tla.*missing its matching config/.test(v.message)),
+        `Expected missing .cfg violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /Orphan TLC config 'formal\/OrphanModel\.cfg'/.test(v.message)),
+        `Expected orphan .cfg violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+});
+
+test("LP-DOC-001 detects missing and stale models across verify-all.ps1, ci.yml, FEATURE_MAP.md, and tla-coverage-report.md", () => {
+  const cases = [
+    {
+      name: "verify-all.ps1 missing BetaModel and stale GhostModel",
+      mutate: (root) => {
+        const p = path.join(root, "scripts/verify-all.ps1");
+        fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace("BetaModel", "GhostModel"), "utf8");
+      },
+      file: "scripts/verify-all.ps1",
+    },
+    {
+      name: "ci.yml missing BetaModel and stale GhostModel",
+      mutate: (root) => {
+        const p = path.join(root, ".github/workflows/ci.yml");
+        fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace("BetaModel", "GhostModel"), "utf8");
+      },
+      file: ".github/workflows/ci.yml",
+    },
+    {
+      name: "FEATURE_MAP.md missing BetaModel and stale GhostModel",
+      mutate: (root) => {
+        const p = path.join(root, "docs/FEATURE_MAP.md");
+        fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll("BetaModel", "GhostModel"), "utf8");
+      },
+      file: "docs/FEATURE_MAP.md",
+    },
+    {
+      name: "tla-coverage-report.md missing BetaModel and stale GhostModel",
+      mutate: (root) => {
+        const p = path.join(root, "docs/verification/tla-coverage-report.md");
+        fs.writeFileSync(p, fs.readFileSync(p, "utf8").replaceAll("BetaModel", "GhostModel"), "utf8");
+      },
+      file: "docs/verification/tla-coverage-report.md",
+    },
+  ];
+
+  for (const tc of cases) {
+    withTempFixture(
+      (root) => {
+        createValidDocModelFixture(root);
+        tc.mutate(root);
+      },
+      (root) => {
+        const violations = checkDocAndModelIntegrity(root);
+        assert.ok(
+          violations.some((v) => v.ruleId === "LP-DOC-001" && v.rel === tc.file && /'BetaModel'.*missing/.test(v.message)),
+          `[${tc.name}] expected missing BetaModel violation, got: ${JSON.stringify(violations)}`
+        );
+        assert.ok(
+          violations.some((v) => v.ruleId === "LP-DOC-001" && v.rel === tc.file && /Stale.*'GhostModel'/.test(v.message)),
+          `[${tc.name}] expected stale GhostModel violation, got: ${JSON.stringify(violations)}`
+        );
+      }
+    );
+  }
+});
+
+test("LP-DOC-001 detects broken markdown links, broken backticked paths, and unknown LP-* rule IDs in FEATURE_MAP.md", () => {
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      const fmPath = path.join(root, "docs/FEATURE_MAP.md");
+      const broken = fs
+        .readFileSync(fmPath, "utf8")
+        .replace("[alpha.rs](../crates/protocol/src/alpha.rs)", "[missing.rs](../crates/protocol/src/missing.rs)")
+        .replace("`crates/vault/src/beta.rs`", "`crates/vault/src/gone.rs`")
+        .replace("`alpha.test.ts`", "`missing.test.ts`")
+        .replace("`LP-SPEC-001`", "`LP-FAKE-999`");
+      fs.writeFileSync(fmPath, broken, "utf8");
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /Broken relative markdown link.*missing\.rs/.test(v.message)),
+        `Expected broken markdown link violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /crates\/vault\/src\/gone\.rs/.test(v.message)),
+        `Expected broken backticked repo path violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /missing\.test\.ts/.test(v.message)),
+        `Expected broken backticked file violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /Unknown guardrail rule ID 'LP-FAKE-999'/.test(v.message)),
+        `Expected unknown rule ID violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+});
+
+test("LP-DOC-001 detects missing or commented-out TLA+ actions and .cfg properties in FEATURE_MAP.md", () => {
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      const fmPath = path.join(root, "docs/FEATURE_MAP.md");
+      const broken = fs
+        .readFileSync(fmPath, "utf8")
+        .replace("(`Start`, `Approve`)", "(`Start`, `CommentedOp`, `NonExistentAction`)")
+        .replace("`TypeOK`, `SafeRelease`, `Terminates`", "`TypeOK`, `CommentedInv`, `MissingProp`");
+      fs.writeFileSync(fmPath, broken, "utf8");
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /'CommentedOp'.*AlphaModel\.tla/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /'NonExistentAction'.*AlphaModel\.tla/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /'CommentedInv'.*AlphaModel\.cfg/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /'MissingProp'.*AlphaModel\.cfg/.test(v.message)));
+    }
+  );
+});
+
+test("LP-DOC-001 passes on the real repository", () => {
+  const violations = checkDocAndModelIntegrity(REPO_ROOT);
+  assert.deepEqual(violations, []);
+});
+
+test("LP-DOC-002 allows English docs, root README.ja.md, and README.md language switcher link", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "README.md",
+        "# LocalPass\n\nEnglish | [日本語](README.ja.md)\n\nZero-cloud credential vault.\n"
+      );
+      writeFixtureFile(
+        root,
+        "README.ja.md",
+        "# LocalPass\n\nローカル環境で動作するパスワード管理システムです。ｶﾀｶﾅも許可されます。\n"
+      );
+      writeFixtureFile(root, "docs/GUIDE.md", "# Guide\n\nStrictly English — with standard typography ±30s.\n");
+      writeFixtureFile(root, ".github/PULL_REQUEST_TEMPLATE.md", "## Checklist\n- [ ] Guardrails passed\n");
+      writeFixtureFile(root, "spec/protocol.md", "# Protocol\n\nWire constants and framing.\n");
+      // Ignored build/dependency directories should not be scanned.
+      writeFixtureFile(root, "node_modules/pkg/README.md", "# 日本語のドキュメント\n");
+      writeFixtureFile(root, "target/doc/notes.md", "# ビルド生成物\n");
+    },
+    (root) => {
+      assert.deepEqual(checkEnglishOnlyDocs(root), []);
+    }
+  );
+});
+
+test("LP-DOC-002 rejects Japanese text across README.md, docs/, .github/, spec/, and nested README.ja.md", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "README.md",
+        "# LocalPass\n\nEnglish | [日本語](README.ja.md)\n\nローカル説明文は禁止です。\n"
+      );
+      writeFixtureFile(root, "docs/DEVELOPMENT_FLOW.md", "# Flow\n\nカタカナのメモ\n");
+      writeFixtureFile(root, ".github/PULL_REQUEST_TEMPLATE.md", "## 確認項目\n");
+      writeFixtureFile(root, "spec/protocol.md", "# Protocol\n\nHalfwidth ｶﾀｶﾅ and punctuation。\n");
+      writeFixtureFile(root, "docs/README.ja.md", "# ローカルパス\n");
+    },
+    (root) => {
+      const violations = checkEnglishOnlyDocs(root);
+      for (const expectedRel of [
+        "README.md",
+        "docs/DEVELOPMENT_FLOW.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "spec/protocol.md",
+        "docs/README.ja.md",
+      ]) {
+        assert.ok(
+          violations.some(
+            (v) => v.ruleId === "LP-DOC-002" && v.rel === expectedRel && v.remediation.includes("README.ja.md")
+          ),
+          `Expected LP-DOC-002 violation for ${expectedRel}, got: ${JSON.stringify(violations)}`
+        );
+      }
+    }
+  );
+});
+
+test("LP-DOC-002 passes on the real repository", () => {
+  const violations = checkEnglishOnlyDocs(REPO_ROOT);
   assert.deepEqual(violations, []);
 });
