@@ -10,9 +10,9 @@
 | :--- | :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |
 | 1 | [LocalPassProtocol.tla](../../formal/LocalPassProtocol.tla) | `-deadlock` | 8 | 7 | 0 | 410,036 | 15,339 | 14 | **PASS** |
 | 2 | [LocalPassAutofill.tla](../../formal/LocalPassAutofill.tla) | default (deadlock + temporal) | 16 | 6 | 2 | 113,138 | 39,183 | 14 | **PASS** |
-| 3 | [LocalPassOriginReplay.tla](../../formal/LocalPassOriginReplay.tla) | default (deadlock + temporal) | 6 | 6 | 1 | 103,013 | 20,514 | 9 | **PASS** |
+| 3 | [LocalPassOriginReplay.tla](../../formal/LocalPassOriginReplay.tla) | default (deadlock + temporal) | 6 | 6 | 1 | 85,908 | 17,248 | 9 | **PASS** |
 | 4 | [LocalPassPairing.tla](../../formal/LocalPassPairing.tla) | default (deadlock + temporal) | 15 | 6 | 1 | 3,263 | 1,217 | 20 | **PASS** |
-| 5 | [LocalPassAndroidAutofill.tla](../../formal/LocalPassAndroidAutofill.tla) | default (deadlock + temporal) | 12 | 6 | 1 | 19,889 | 4,822 | 12 | **PASS** |
+| 5 | [LocalPassAndroidAutofill.tla](../../formal/LocalPassAndroidAutofill.tla) | default (deadlock + temporal) | 12 | 6 | 1 | 16,101 | 3,924 | 12 | **PASS** |
 | 6 | [LocalPassVault.tla](../../formal/LocalPassVault.tla) | default (deadlock + temporal) | 13 | 6 | 2 | 5,910 | 1,622 | 15 | **PASS** |
 | 7 | [LocalPassBackup.tla](../../formal/LocalPassBackup.tla) | default (deadlock + temporal) | 8 | 5 | 2 | 4,017 | 819 | 19 | **PASS** |
 | 8 | [LocalPassTransport.tla](../../formal/LocalPassTransport.tla) | default (deadlock + temporal) | 7 | 5 | 2 | 6,000 | 415 | 12 | **PASS** |

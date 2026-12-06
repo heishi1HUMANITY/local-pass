@@ -143,6 +143,7 @@ export function runTlcModule({
   fs.writeFileSync(cfgPath, cfgContent, "utf8");
 
   const args = [
+    `-Djava.io.tmpdir=${tmpDir}`,
     `-DTLA-Library=${formalDir}`,
     "-cp",
     jarPath,
@@ -219,6 +220,7 @@ export function runExistingModel({
   const cfgPath = path.join(formalDir, `${modelName}.cfg`);
 
   const args = [
+    `-Djava.io.tmpdir=${tmpDir}`,
     `-DTLA-Library=${formalDir}`,
     "-cp",
     jarPath,
