@@ -10,5 +10,6 @@
    - Do NOT add `setTimeout`/`setInterval` outside `extension/src/shared/timers.ts`.
    - Do NOT use `println!`/`print!` in non-`main.rs` Rust modules (Native Messaging uses stdout).
    - Do NOT add `std::thread::sleep`, `todo!()`, `dbg!()`, `unsafe` (except justified DPAPI FFI), or `HACK:`/`FIXME:`/`workaround` comments.
-4. **Promote Downward**: When fixing a recurring bug, enforce the fix in types, `scripts/guardrails.mjs`, property tests, or `formal/LocalPassProtocol.tla` rather than adding prose rules here.
+   - Keep repository Markdown docs in English (except `README.ja.md`) and synchronized with `formal/*.tla` (`LP-DOC-001`/`LP-DOC-002`).
+4. **Promote Downward**: When fixing a recurring bug, enforce the fix in types, `scripts/guardrails.mjs`, property tests, or `formal/*.tla` rather than adding prose rules here.
 5. **Single Verification Gate**: Run `powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1` (Windows) and inspect `docs/verification/latest-report.md` before finishing.

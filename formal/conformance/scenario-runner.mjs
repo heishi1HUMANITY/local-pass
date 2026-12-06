@@ -562,7 +562,13 @@ export function deriveAndVerifyScenarios(options = {}) {
 
     if (writeFiles) {
       const outPath = path.join(outDir, `${group.model}.scenarios.json`);
-      fs.writeFileSync(outPath, JSON.stringify(bundle, null, 2) + "\n", "utf8");
+      const nextContent = JSON.stringify(bundle, null, 2) + "\n";
+      const existingContent = fs.existsSync(outPath)
+        ? fs.readFileSync(outPath, "utf8").replace(/\r\n/g, "\n")
+        : null;
+      if (existingContent !== nextContent) {
+        fs.writeFileSync(outPath, nextContent, "utf8");
+      }
     }
   }
 

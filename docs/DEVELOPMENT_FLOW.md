@@ -12,13 +12,16 @@ This repository follows the **Inverted Pyramid** engineering model: invest prima
    - Hard crate/context boundaries: `pc-helper` cannot depend on `localpass-vault`; extension `content` / `background` / `popup` cannot cross-import.
 2. **Layer 2 — Custom Guardrails & Automated Linters (`scripts/guardrails.mjs`)**:
    - `LP-ARCH-001` / `LP-ARCH-002`: Crate & extension context boundary enforcement.
-   - `LP-SEC-001` / `LP-SEC-002`: Zero clipboard/storage/innerHTML in extension; `allowBackup="false"` & `AUTH_BIOMETRIC_STRONG` (`timeout=0`) & `BiometricPrompt.CryptoObject` on Android.
-   - `LP-SLOP-001`: Bans raw `setTimeout`/`setInterval` outside `shared/timers.ts`, `println!`/`print!` in non-CLI Rust modules, `std::thread::sleep`, `todo!()`, `dbg!()`, and excuse comments (`HACK:`, `FIXME:`, `workaround`).
+   - `LP-SEC-001` / `LP-SEC-002` / `LP-SEC-003` / `LP-SEC-004`: Zero clipboard/storage/innerHTML in extension; `allowBackup="false"`, `AUTH_BIOMETRIC_STRONG` (`timeout=0`), `BiometricPrompt.CryptoObject`, sensitive surfaces, and encrypted `PairingStore` on Android; extension sender verification; conformance fixture, scenario, and runner hygiene.
+   - `LP-SLOP-001`: Bans raw `setTimeout`/`setInterval` outside `extension/src/shared/timers.ts`, `println!`/`print!` in non-CLI Rust modules, `std::thread::sleep`, `todo!()`, `dbg!()`, and excuse comments (`HACK:`, `FIXME:`, `workaround`).
    - `LP-SPEC-001`: Verifies protocol constants remain identical across `spec/protocol.md`, Rust, and Android.
+   - `LP-DOC-001`: Model & document reference integrity — keeps all `formal/*.tla` (and matching `.cfg`) models synchronized across `scripts/verify-all.ps1`, `.github/workflows/ci.yml`, `docs/FEATURE_MAP.md`, and `docs/verification/tla-coverage-report.md`, and validates `docs/FEATURE_MAP.md` links, file/directory paths, `LP-*` rule IDs, and referenced TLA+ symbols.
+   - `LP-DOC-002`: English-only repository documentation — enforces English across all repository `.md` files except `README.ja.md`.
 3. **Layer 3 — Multi-Tier Verification**:
    - **Unit & Binary E2E** (`crates/e2e-tests/tests/e2e_security.rs`, extension tests, Android JUnit tests).
    - **Property-Based Testing** (`crates/e2e-tests/tests/property_invariants.rs` via `proptest`, `extension/tests/property.test.ts`).
-   - **Formal & Exhaustive State-Machine Verification** (`formal/LocalPassProtocol.tla` for TLC + executable BFS model in `crates/e2e-tests/tests/state_machine_model.rs`).
+   - **Formal & Exhaustive State-Machine Verification**: All **11** TLA+ models in `formal/*.tla` checked with TLC v1.7.4 (`scripts/verify-all.ps1` and CI `formal-tla`), plus the executable BFS model in `crates/e2e-tests/tests/state_machine_model.rs`.
+   - **Bidirectional TLA+ Conformance** (`formal/conformance/`): Direction 1 validates Rust, Extension, and Android implementation traces against TLA+ adapters via `formal/conformance/trace-checker.mjs`; Direction 2 executes TLC-derived scenario bundles (`formal/conformance/scenarios/*.scenarios.json`) against Rust, Extension, and Android runners (`scripts/verify-all.ps1` and CI `formal-conformance`).
 4. **Layer 4 — Minimal Natural Language (`AGENTS.md`)**:
    - Kept concise (under 75 lines), pointing only to the Feature Map, Spec, and unified verification gate.
 
@@ -44,9 +47,10 @@ This repository follows the **Inverted Pyramid** engineering model: invest prima
 ## 3. Artifact-First Code Review
 
 Reviewers inspect verification artifacts before reading line-by-line diffs:
-- [docs/verification/latest-report.md](verification/latest-report.md): Auto-generated pass/fail report across guardrails, Clippy, Rust unit/property/state-machine/E2E tests, and extension build/tests.
+- [docs/verification/latest-report.md](verification/latest-report.md): Auto-generated pass/fail report from `scripts/verify-all.ps1` across guardrails, Clippy, Rust unit/property/state-machine/E2E/conformance tests, extension build/tests, all 11 TLC v1.7.4 TLA+ models, and bidirectional TLA+ conformance checks.
+- [docs/verification/tla-coverage-report.md](verification/tla-coverage-report.md): Live TLC v1.7.4 state-space metrics and requirement-by-requirement coverage across all 11 TLA+ models (`FEAT-01` through `FEAT-08`).
 - [docs/verification/state-chart.md](verification/state-chart.md): Verified protocol & approval gate state transitions.
-- GitHub Actions CI checks (`guardrails`, `rust-qa` on Ubuntu + Windows, `extension-qa`, `android-unit-tests`, `formal-tla`).
+- GitHub Actions CI checks (`.github/workflows/ci.yml`): `guardrails`, `rust-qa` on Ubuntu + Windows, `extension-qa`, `android-unit-tests`, `formal-tla` (all 11 models), and `formal-conformance` (Rust, Extension, and Android bidirectional TLA+ conformance).
 
 ---
 

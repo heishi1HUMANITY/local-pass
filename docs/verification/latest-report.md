@@ -1,7 +1,7 @@
 # LocalPass Verification Report
 
-- **Generated (UTC)**: `2026-12-06T01:41:06.725Z`
-- **Overall Gate**: **PASS** (555.01s)
+- **Generated (UTC)**: `2026-12-06T10:03:47.763Z`
+- **Overall Gate**: **PASS** (375.86s)
 - **State Machine Artifact**: [docs/verification/state-chart.md](state-chart.md)
 - **TLA+ Coverage Report**: [docs/verification/tla-coverage-report.md](tla-coverage-report.md)
 - **Formal TLA+ Spec**: [formal/LocalPassProtocol.tla](../../formal/LocalPassProtocol.tla)
@@ -10,7 +10,7 @@
 
 | Layer | Check | Status | Details |
 | :--- | :--- | :--- | :--- |
-| **Layer 2 (Guardrails)** | `node scripts/guardrails.mjs` | **PASS** | `LP-ARCH-001/002`, `LP-SEC-001/002/003/004`, `LP-SLOP-001`, `LP-SPEC-001` |
+| **Layer 2 (Guardrails)** | `node scripts/guardrails.mjs` | **PASS** | `LP-ARCH-001/002`, `LP-SEC-001/002/003/004`, `LP-SLOP-001`, `LP-SPEC-001`, `LP-DOC-001/002` |
 | **Layer 1/2 (Rust Format)** | `cargo fmt --all -- --check` | **PASS** | Workspace formatting |
 | **Layer 1/2 (Rust Clippy)** | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** | `unsafe_code = "deny"`, correctness/suspicious/todo/dbg denied |
 | **Layer 3 (Rust Tests)** | `cargo test --workspace` | **PASS** | 78 passed, 0 failed across unit, property, state-machine, and binary E2E suites |
