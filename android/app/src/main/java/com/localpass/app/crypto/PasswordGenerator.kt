@@ -243,14 +243,23 @@ object PasswordGenerator {
         deadlineElapsedMs: Long = Long.MAX_VALUE,
         elapsed: () -> Long = { 0L },
         isCancelled: () -> Boolean = { false },
-    ): CharArray = generate(policy, SecureRandom(), deadlineElapsedMs, elapsed, isCancelled)
+    ): CharArray = generateWithRandom(policy, SecureRandom(), deadlineElapsedMs, elapsed, isCancelled)
 
-    internal fun generate(
+    /** Test-only entry point for deterministic rejection-sampling verification. */
+    internal fun generateForTest(
         policy: PasswordGenerationPolicy,
         random: SecureRandom,
         deadlineElapsedMs: Long = Long.MAX_VALUE,
         elapsed: () -> Long = { 0L },
         isCancelled: () -> Boolean = { false },
+    ): CharArray = generateWithRandom(policy, random, deadlineElapsedMs, elapsed, isCancelled)
+
+    private fun generateWithRandom(
+        policy: PasswordGenerationPolicy,
+        random: SecureRandom,
+        deadlineElapsedMs: Long,
+        elapsed: () -> Long,
+        isCancelled: () -> Boolean,
     ): CharArray {
         val validated = when (val result = validatePolicy(policy)) {
             is PolicyValidationResult.Valid -> result

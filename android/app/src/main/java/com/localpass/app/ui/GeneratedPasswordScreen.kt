@@ -192,12 +192,30 @@ internal fun GeneratedPasswordScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
+        val requiredSummary = buildList {
+            if (policy.uppercase.required) add("Uppercase")
+            if (policy.lowercase.required) add("Lowercase")
+            if (policy.digits.required) add("Digits")
+            if (policy.symbols.required) add("Symbols")
+        }.ifEmpty { listOf("None") }.joinToString(", ")
+
         when (validation) {
             is PolicyValidationResult.Valid -> {
                 Text(
-                    "Strength: ${validation.strengthBits} bits (${validation.alphabetSize} characters)",
+                    "Length: ${policy.length} | Strength: ${validation.strengthBits} bits (${validation.alphabetSize} chars)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    "Required classes: $requiredSummary",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Active alphabet: ${String(validation.alphabet)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             is PolicyValidationResult.Invalid -> {
@@ -225,6 +243,7 @@ internal fun GeneratedPasswordScreen(
             enabled = metadata.origin.scheme == "https" &&
                 state.hasCandidate &&
                 state.usedInDraft &&
+                validation is PolicyValidationResult.Valid &&
                 !state.biometricInProgress,
             modifier = Modifier.fillMaxWidth()
         ) {

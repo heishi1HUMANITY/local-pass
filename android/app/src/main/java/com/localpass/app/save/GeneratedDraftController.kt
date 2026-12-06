@@ -62,10 +62,10 @@ internal class GeneratedDraftController(
     private val vault: VaultRepository,
     private val surfaceCoordinator: SensitiveSurfaceCoordinator,
     private val elapsed: () -> Long,
-    private val random: SecureRandom = SecureRandom(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val onExpiredOrClosed: ((String?) -> Unit)? = null,
 ) : Closeable {
+    private val random = SecureRandom()
 
     private class ActiveDraft(
         val operationId: String,
@@ -120,6 +120,7 @@ internal class GeneratedDraftController(
     ): Boolean = vault.withWriterAuthority {
         expireIfNeeded()
         if (closed || active != null) return@withWriterAuthority false
+        if (!vault.isUnlocked()) return@withWriterAuthority false
         if (metadata.origin.scheme != "https") return@withWriterAuthority false
         if (vault.currentGeneration() != metadata.expectedGeneration) return@withWriterAuthority false
         when (metadata.mode) {
@@ -146,7 +147,6 @@ internal class GeneratedDraftController(
         val generated = try {
             PasswordGenerator.generate(
                 policy = initialPolicy,
-                random = random,
                 deadlineElapsedMs = expiresAt,
                 elapsed = elapsed,
                 isCancelled = { closed },
@@ -176,6 +176,17 @@ internal class GeneratedDraftController(
     fun updatePolicy(newPolicy: PasswordGenerationPolicy): Boolean = vault.withWriterAuthority {
         expireIfNeeded()
         val draft = active ?: return@withWriterAuthority false
+        if (!vault.isUnlocked()) {
+            closeDraft(draft, "Vault locked.")
+            return@withWriterAuthority false
+        }
+        if (draft.biometricLease != null) return@withWriterAuthority false
+        if (newPolicy != draft.policy) {
+            draft.closeBiometric()
+            draft.wipeCandidate()
+            draft.usedInDraft = false
+            draft.revision += 1L
+        }
         draft.policy = newPolicy
         draft.policyValidation = PasswordGenerator.validatePolicy(newPolicy)
         publishState(draft)
@@ -185,6 +196,10 @@ internal class GeneratedDraftController(
     fun regenerate(): Boolean = vault.withWriterAuthority {
         expireIfNeeded()
         val draft = active ?: return@withWriterAuthority false
+        if (!vault.isUnlocked()) {
+            closeDraft(draft, "Vault locked.")
+            return@withWriterAuthority false
+        }
         if (draft.biometricLease != null) return@withWriterAuthority false
         val validation = PasswordGenerator.validatePolicy(draft.policy)
         draft.policyValidation = validation
@@ -195,7 +210,6 @@ internal class GeneratedDraftController(
         val nextChars = try {
             PasswordGenerator.generate(
                 policy = draft.policy,
-                random = random,
                 deadlineElapsedMs = draft.expiresAtElapsedMs,
                 elapsed = elapsed,
                 isCancelled = { closed || active !== draft },
@@ -216,6 +230,10 @@ internal class GeneratedDraftController(
     fun useInDraft(): Boolean = vault.withWriterAuthority {
         expireIfNeeded()
         val draft = active ?: return@withWriterAuthority false
+        if (!vault.isUnlocked()) {
+            closeDraft(draft, "Vault locked.")
+            return@withWriterAuthority false
+        }
         if (draft.candidateChars == null || draft.biometricLease != null) return@withWriterAuthority false
         draft.usedInDraft = true
         publishState(draft)
@@ -233,6 +251,10 @@ internal class GeneratedDraftController(
         vault.withWriterAuthority {
             expireIfNeeded()
             val draft = active ?: return@withWriterAuthority null
+            if (!vault.isUnlocked()) {
+                closeDraft(draft, "Vault locked.")
+                return@withWriterAuthority null
+            }
             val chars = draft.candidateChars ?: return@withWriterAuthority null
             if (!draft.usedInDraft || draft.biometricLease != null) return@withWriterAuthority null
 
@@ -285,6 +307,10 @@ internal class GeneratedDraftController(
             challenge.close()
             return@withWriterAuthority VaultRepository.GeneratedWriteResult.NOT_SAVED
         }
+        if (!vault.isUnlocked()) {
+            closeDraft(draft, "Vault locked.")
+            return@withWriterAuthority VaultRepository.GeneratedWriteResult.NOT_SAVED
+        }
         val result = vault.finishGeneratedWrite(
             challenge = challenge,
             promptIdentity = promptIdentity,
@@ -294,6 +320,7 @@ internal class GeneratedDraftController(
                 val current = active
                 current != null &&
                     !closed &&
+                    vault.isUnlocked() &&
                     source == SOURCE_LOCAL_GENERATOR &&
                     current.operationId == opId &&
                     current.revision == rev &&

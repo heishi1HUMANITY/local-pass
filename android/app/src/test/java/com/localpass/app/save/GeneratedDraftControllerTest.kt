@@ -2,11 +2,11 @@ package com.localpass.app.save
 
 import android.view.MotionEvent
 import com.localpass.app.autofill.BrowserSaveProvenance
+import com.localpass.app.crypto.PasswordGenerationPolicy
 import com.localpass.app.protocol.OriginMatcher
 import com.localpass.app.protocol.OriginValidationResult
 import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.vault.VaultRepository
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -61,7 +61,7 @@ class GeneratedDraftControllerTest {
         val surfaces = SensitiveSurfaceCoordinator()
         var now = 1_000L
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val controller = GeneratedDraftController(repo, surfaces, { now }, SecureRandom(), scope)
+        val controller = GeneratedDraftController(repo, surfaces, { now }, scope)
         try {
             assertTrue(controller.openDraft(metadata(repo)))
             assertTrue(controller.isActive())
@@ -88,7 +88,7 @@ class GeneratedDraftControllerTest {
         var now = 5_000L
         var closedReason: String? = null
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val controller = GeneratedDraftController(repo, surfaces, { now }, SecureRandom(), scope) {
+        val controller = GeneratedDraftController(repo, surfaces, { now }, scope) {
             closedReason = it
         }
         try {
@@ -135,7 +135,7 @@ class GeneratedDraftControllerTest {
         val surfaces = SensitiveSurfaceCoordinator()
         var now = 100L
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val controller = GeneratedDraftController(repo, surfaces, { now }, SecureRandom(), scope)
+        val controller = GeneratedDraftController(repo, surfaces, { now }, scope)
         try {
             assertTrue(controller.openDraft(metadata(repo, VaultRepository.GeneratedWriteMode.REPLACE, "e1")))
             assertTrue(controller.useInDraft())
@@ -162,7 +162,7 @@ class GeneratedDraftControllerTest {
         val surfaces = SensitiveSurfaceCoordinator()
         var now = 100L
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val controller = GeneratedDraftController(repo, surfaces, { now }, SecureRandom(), scope)
+        val controller = GeneratedDraftController(repo, surfaces, { now }, scope)
         try {
             // Metadata edit cancels & wipes draft, releases lease
             assertTrue(controller.openDraft(metadata(repo)))
@@ -194,5 +194,89 @@ class GeneratedDraftControllerTest {
     @Test fun revealControllerRemasksSafely() {
         val controller = SaveRevealController()
         controller.remask()
+    }
+
+    @Test fun updatePolicyWipesCandidateAndRequiresRegenerateAndUse() {
+        val repo = repository()
+        val surfaces = SensitiveSurfaceCoordinator()
+        var now = 100L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = GeneratedDraftController(repo, surfaces, { now }, scope)
+        try {
+            assertTrue(controller.openDraft(metadata(repo)))
+            assertTrue(controller.useInDraft())
+            val before = controller.uiState.value!!
+            assertTrue(before.hasCandidate)
+            assertTrue(before.usedInDraft)
+
+            assertTrue(controller.updatePolicy(PasswordGenerationPolicy(length = 32)))
+            val afterUpdate = controller.uiState.value!!
+            assertFalse(afterUpdate.hasCandidate)
+            assertFalse(afterUpdate.usedInDraft)
+            assertEquals(2L, afterUpdate.revision)
+            assertNull(controller.prepareSave(::unwrap))
+
+            assertTrue(controller.regenerate())
+            assertTrue(controller.useInDraft())
+            val prepared = controller.prepareSave(::unwrap)!!
+            // Rejected while biometricLease != null
+            assertFalse(controller.updatePolicy(PasswordGenerationPolicy(length = 40)))
+            controller.cancelBiometric()
+            assertEquals(
+                VaultRepository.GeneratedWriteResult.DONE,
+                controller.prepareSave(::unwrap)!!.let {
+                    controller.finishSave(it.challenge, it.promptIdentity, it.challenge.cipher)
+                }
+            )
+            prepared.biometricLease.close()
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test fun lockedVaultFailsOpenRegenerateUsePrepareAndFinish() {
+        val repo = repository()
+        val surfaces = SensitiveSurfaceCoordinator()
+        var now = 100L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = GeneratedDraftController(repo, surfaces, { now }, scope)
+        try {
+            repo.lock()
+            assertFalse(repo.isUnlocked())
+            assertFalse(controller.openDraft(metadata(repo)))
+
+            repo.unlockWithDek(dek)
+            assertTrue(controller.openDraft(metadata(repo)))
+            repo.lock()
+            assertFalse(controller.regenerate())
+            assertNull(controller.uiState.value)
+
+            repo.unlockWithDek(dek)
+            assertTrue(controller.openDraft(metadata(repo)))
+            repo.lock()
+            assertFalse(controller.useInDraft())
+            assertNull(controller.uiState.value)
+
+            repo.unlockWithDek(dek)
+            assertTrue(controller.openDraft(metadata(repo)))
+            assertTrue(controller.useInDraft())
+            repo.lock()
+            assertNull(controller.prepareSave(::unwrap))
+            assertNull(controller.uiState.value)
+
+            repo.unlockWithDek(dek)
+            assertTrue(controller.openDraft(metadata(repo)))
+            assertTrue(controller.useInDraft())
+            val prepared = controller.prepareSave(::unwrap)!!
+            repo.lock()
+            assertEquals(
+                VaultRepository.GeneratedWriteResult.NOT_SAVED,
+                controller.finishSave(prepared.challenge, prepared.promptIdentity, prepared.challenge.cipher)
+            )
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
     }
 }
