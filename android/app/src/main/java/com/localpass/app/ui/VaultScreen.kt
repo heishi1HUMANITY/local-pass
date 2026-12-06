@@ -50,7 +50,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import com.localpass.app.protocol.CanonicalOrigin
+import com.localpass.app.protocol.OriginMatcher
+import com.localpass.app.protocol.OriginValidationResult
+import com.localpass.app.save.GeneratedDraftMetadata
 import com.localpass.app.vault.VaultEntryMetadata
+import com.localpass.app.vault.VaultRepository
 
 data class PendingSaveItem(
     val operationIdHex: String,
@@ -58,7 +63,7 @@ data class PendingSaveItem(
 )
 
 @Composable
-fun VaultScreen(
+internal fun VaultScreen(
     isInitialized: Boolean,
     isUnlocked: Boolean,
     isStrongBoxBacked: Boolean,
@@ -88,6 +93,7 @@ fun VaultScreen(
     onDismissPendingSave: (operationIdHex: String) -> Unit = {},
     onEditEntry: (entryId: String, origin: String, username: String, password: String?, totpSecret: String?, clearTotp: Boolean, allowSubdomains: Boolean, generation: Long) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onOpenPasswordHistory: (VaultEntryMetadata) -> Unit = {},
+    onOpenGeneratedPassword: (GeneratedDraftMetadata) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showAddDialog by remember(isUnlocked) { mutableStateOf(false) }
@@ -280,7 +286,12 @@ fun VaultScreen(
 
     if (showAddDialog) {
         AddCredentialDialog(
+            generation = addGeneration,
             onDismiss = { showAddDialog = false },
+            onGenerate = { metadata ->
+                showAddDialog = false
+                onOpenGeneratedPassword(metadata)
+            },
             onSave = { origin, username, password, totp, allowSubdomains ->
                 onAddEntry(origin, username, password, totp, allowSubdomains, addGeneration)
                 showAddDialog = false
@@ -291,7 +302,12 @@ fun VaultScreen(
     editingEntry?.let { current ->
         EditCredentialDialog(
             entry = current,
+            generation = editGeneration,
             onDismiss = { editingEntry = null },
+            onGenerate = { metadata ->
+                editingEntry = null
+                onOpenGeneratedPassword(metadata)
+            },
             onSave = { origin, username, password, totp, clearTotp, allowSubdomains ->
                 onEditEntry(current.entryId, origin, username, password, totp, clearTotp, allowSubdomains, editGeneration)
                 editingEntry = null
@@ -322,9 +338,32 @@ private fun SettingSwitch(
     }
 }
 
+private fun validatedHttpsTarget(
+    rawOrigin: String,
+    rawUsername: String,
+    rawTotp: String?,
+): Pair<CanonicalOrigin, String>? {
+    val originResult = OriginMatcher.canonicalize(rawOrigin.trim(), allowDevLocalhost = false)
+    val canonicalOrigin = (originResult as? OriginValidationResult.Valid)?.origin ?: return null
+    if (canonicalOrigin.scheme != "https") return null
+    val username = rawUsername.trim()
+    val utf8Bytes = username.toByteArray(Charsets.UTF_8)
+    if (utf8Bytes.size !in 1..512) return null
+    val hasControlOrBidi = username.codePoints().anyMatch { code ->
+        Character.isISOControl(code) || code == 0x061c || code == 0x200e || code == 0x200f ||
+            code in 0x202a..0x202e || code in 0x2066..0x2069
+    }
+    if (hasControlOrBidi) return null
+    val cleanTotp = rawTotp?.trim()?.ifEmpty { null }
+    if (cleanTotp != null && !VaultRepository.isValidTotpSecret(cleanTotp)) return null
+    return canonicalOrigin to username
+}
+
 @Composable
 private fun AddCredentialDialog(
+    generation: Long,
     onDismiss: () -> Unit,
+    onGenerate: (GeneratedDraftMetadata) -> Unit,
     onSave: (origin: String, username: String, password: String, totp: String?, allowSubdomains: Boolean) -> Unit
 ) {
     var origin by remember { mutableStateOf("https://") }
@@ -332,6 +371,7 @@ private fun AddCredentialDialog(
     var password by remember { mutableStateOf("") }
     var totp by remember { mutableStateOf("") }
     var allowSubdomains by remember { mutableStateOf(false) }
+    val validTarget = validatedHttpsTarget(origin, username, totp)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -374,6 +414,27 @@ private fun AddCredentialDialog(
                     )
                     Text("Allow subdomains (eTLD+1 safe)")
                 }
+                OutlinedButton(
+                    onClick = {
+                        val target = validTarget ?: return@OutlinedButton
+                        val cleanTotp = totp.trim().ifEmpty { null }
+                        onGenerate(
+                            GeneratedDraftMetadata(
+                                origin = target.first,
+                                username = target.second,
+                                mode = VaultRepository.GeneratedWriteMode.CREATE,
+                                expectedEntryId = null,
+                                allowSubdomains = allowSubdomains,
+                                totpAction = if (cleanTotp != null) VaultRepository.GeneratedTotpAction.Set(cleanTotp) else VaultRepository.GeneratedTotpAction.Keep,
+                                expectedGeneration = generation,
+                            )
+                        )
+                    },
+                    enabled = validTarget != null,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Generate strong password")
+                }
                 Spacer(Modifier.height(2.dp))
             }
         },
@@ -405,7 +466,9 @@ private fun AddCredentialDialog(
 @Composable
 private fun EditCredentialDialog(
     entry: VaultEntryMetadata,
+    generation: Long,
     onDismiss: () -> Unit,
+    onGenerate: (GeneratedDraftMetadata) -> Unit,
     onSave: (origin: String, username: String, password: String?, totp: String?, clearTotp: Boolean, allowSubdomains: Boolean) -> Unit
 ) {
     var origin by remember(entry.entryId) { mutableStateOf(entry.canonicalOrigin) }
@@ -414,6 +477,8 @@ private fun EditCredentialDialog(
     var totp by remember(entry.entryId) { mutableStateOf("") }
     var clearTotp by remember(entry.entryId) { mutableStateOf(false) }
     var allowSubdomains by remember(entry.entryId) { mutableStateOf(entry.allowSubdomains) }
+    val validTarget = validatedHttpsTarget(origin, username, if (clearTotp) null else totp)
+        ?.takeIf { it.first.canonicalString == entry.canonicalOrigin && it.second == entry.username }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -475,6 +540,32 @@ private fun EditCredentialDialog(
                         onCheckedChange = { allowSubdomains = it }
                     )
                     Text("Allow subdomains (eTLD+1 safe)")
+                }
+                OutlinedButton(
+                    onClick = {
+                        val target = validTarget ?: return@OutlinedButton
+                        val cleanTotp = totp.trim().ifEmpty { null }
+                        val totpAction = when {
+                            clearTotp -> VaultRepository.GeneratedTotpAction.Clear
+                            cleanTotp != null -> VaultRepository.GeneratedTotpAction.Set(cleanTotp)
+                            else -> VaultRepository.GeneratedTotpAction.Keep
+                        }
+                        onGenerate(
+                            GeneratedDraftMetadata(
+                                origin = target.first,
+                                username = target.second,
+                                mode = VaultRepository.GeneratedWriteMode.REPLACE,
+                                expectedEntryId = entry.entryId,
+                                allowSubdomains = allowSubdomains,
+                                totpAction = totpAction,
+                                expectedGeneration = generation,
+                            )
+                        )
+                    },
+                    enabled = validTarget != null,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Generate replacement password")
                 }
                 Spacer(Modifier.height(2.dp))
             }

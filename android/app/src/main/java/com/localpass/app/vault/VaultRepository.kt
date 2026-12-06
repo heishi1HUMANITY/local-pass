@@ -210,7 +210,8 @@ class VaultRepository internal constructor(
                     lock()
                     return AutomaticWriteResult.DONE
                 }
-                val history = previous.history.displace(previous.credential.secret, password, nowEpochSec)
+                val history = previous.history.displaceStrict(previous.credential.secret, password, nowEpochSec)
+                    ?: return AutomaticWriteResult.NOT_SAVED
                 val metadata = existing.metadata.copy(updatedAt = nowEpochSec)
                 val replacement = encryptEntry(dek, metadata, previous.credential.copy(secret = password), history)
                 writeVault(dek, wrap, entries.map { if (it === existing) replacement else it }) {
@@ -233,6 +234,223 @@ class VaultRepository internal constructor(
             return AutomaticWriteResult.UNKNOWN
         } catch (_: Exception) {
             return AutomaticWriteResult.NOT_SAVED
+        } finally {
+            dek?.zeroize()
+            snapshot.password.zeroize()
+        }
+    }
+
+    internal enum class GeneratedWriteMode { CREATE, REPLACE }
+    internal sealed class GeneratedTotpAction {
+        data object Keep : GeneratedTotpAction()
+        data class Set(val secret: String) : GeneratedTotpAction()
+        data object Clear : GeneratedTotpAction()
+    }
+    internal enum class GeneratedWriteResult {
+        DONE, NOT_SAVED, TARGET_CONFLICT, HISTORY_CAPACITY_EXCEEDED, STALE_VERSION, UNKNOWN
+    }
+
+    private data class GeneratedSnapshot(
+        val operationId: String,
+        val revision: Long,
+        val source: String,
+        val origin: String,
+        val username: String,
+        val mode: GeneratedWriteMode,
+        val expectedEntryId: String?,
+        val password: ByteArray,
+        val allowSubdomains: Boolean,
+        val totpAction: GeneratedTotpAction,
+        val expectedGeneration: Long,
+        val expiresAtElapsedMs: Long,
+        val wrapper: DeviceWrap,
+        val promptIdentity: Any
+    )
+
+    private val generatedChallenges = IdentityHashMap<GeneratedWriteChallenge, GeneratedSnapshot>()
+
+    internal inner class GeneratedWriteChallenge internal constructor(val cipher: Cipher) : AutoCloseable {
+        override fun close() = synchronized(this@VaultRepository) {
+            generatedChallenges.remove(this)?.password?.zeroize()
+            Unit
+        }
+
+        fun <T> reviewValue(block: (ByteArray) -> T): T = synchronized(this@VaultRepository) {
+            val copy = checkNotNull(generatedChallenges[this]).password.copyOf()
+            try {
+                block(copy)
+            } finally {
+                copy.zeroize()
+            }
+        }
+    }
+
+    @Synchronized
+    internal fun prepareGeneratedWrite(
+        operationId: String,
+        revision: Long,
+        source: String,
+        origin: String,
+        username: String,
+        mode: GeneratedWriteMode,
+        expectedEntryId: String?,
+        password: ByteArray,
+        allowSubdomains: Boolean,
+        totpAction: GeneratedTotpAction,
+        expectedGeneration: Long,
+        expiresAtElapsedMs: Long,
+        elapsedNowMs: Long,
+        promptIdentity: Any,
+        createCipher: (DeviceWrap) -> Cipher
+    ): GeneratedWriteChallenge {
+        try {
+            checkGeneration(expectedGeneration)
+            require(source.isNotEmpty() && operationId.isNotEmpty() && revision > 0L)
+            require(expiresAtElapsedMs > elapsedNowMs)
+            require(password.size in 1..1024)
+            validateAutomaticDescriptor(origin, username, password)
+            when (mode) {
+                GeneratedWriteMode.CREATE -> require(expectedEntryId == null)
+                GeneratedWriteMode.REPLACE -> {
+                    require(expectedEntryId != null)
+                    validateEntryId(expectedEntryId)
+                }
+            }
+            if (totpAction is GeneratedTotpAction.Set) {
+                decodeBase32(totpAction.secret).zeroize()
+            }
+            check(generatedChallenges.size < 4) { "Too many vault challenges" }
+            val current = checkNotNull(readDeviceWrap())
+            val wrapper = DeviceWrap(current.bytes.copyOf(), current.keyId)
+            val cipher = createCipher(DeviceWrap(wrapper.bytes.copyOf(), wrapper.keyId))
+            val challenge = GeneratedWriteChallenge(cipher)
+            generatedChallenges[challenge] = GeneratedSnapshot(
+                operationId = operationId,
+                revision = revision,
+                source = source,
+                origin = origin,
+                username = username,
+                mode = mode,
+                expectedEntryId = expectedEntryId,
+                password = password.copyOf(),
+                allowSubdomains = allowSubdomains,
+                totpAction = totpAction,
+                expectedGeneration = expectedGeneration,
+                expiresAtElapsedMs = expiresAtElapsedMs,
+                wrapper = wrapper,
+                promptIdentity = promptIdentity
+            )
+            return challenge
+        } finally {
+            password.zeroize()
+        }
+    }
+
+    /** Must be called only from the successful callback for the bound CryptoObject. */
+    @Synchronized
+    internal fun finishGeneratedWrite(
+        challenge: GeneratedWriteChallenge,
+        promptIdentity: Any,
+        authenticatedCipher: Cipher,
+        elapsedNowMs: Long,
+        sourceStillValid: (String, String, Long) -> Boolean,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+    ): GeneratedWriteResult {
+        val snapshot = generatedChallenges.remove(challenge) ?: return GeneratedWriteResult.NOT_SAVED
+        var dek: ByteArray? = null
+        try {
+            if (snapshot.promptIdentity !== promptIdentity ||
+                challenge.cipher !== authenticatedCipher ||
+                elapsedNowMs >= snapshot.expiresAtElapsedMs ||
+                !sourceStillValid(snapshot.source, snapshot.operationId, snapshot.revision)
+            ) {
+                return GeneratedWriteResult.NOT_SAVED
+            }
+            if (snapshot.expectedGeneration != generation) {
+                return GeneratedWriteResult.STALE_VERSION
+            }
+            val wrap = readDeviceWrap() ?: return GeneratedWriteResult.NOT_SAVED
+            if (wrap.keyId != snapshot.wrapper.keyId || !wrap.bytes.contentEquals(snapshot.wrapper.bytes)) {
+                return GeneratedWriteResult.NOT_SAVED
+            }
+            dek = authenticatedCipher.doFinal(wrap.bytes, 12, wrap.bytes.size - 12)
+            require(dek.size == VaultCrypto.KEY_SIZE_BYTES)
+            val password = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(snapshot.password))
+                .toString()
+            val entries = loadEntries(dek)
+            val sameOriginAccount = entries.filter {
+                it.metadata.canonicalOrigin == snapshot.origin && it.metadata.username == snapshot.username
+            }
+            if (snapshot.mode == GeneratedWriteMode.CREATE) {
+                if (sameOriginAccount.isNotEmpty()) {
+                    return GeneratedWriteResult.TARGET_CONFLICT
+                }
+                val totpSecret = when (val action = snapshot.totpAction) {
+                    is GeneratedTotpAction.Set -> action.secret
+                    GeneratedTotpAction.Keep, GeneratedTotpAction.Clear -> null
+                }
+                val metadata = VaultEntryMetadata(
+                    entryId = UUID.randomUUID().toString(),
+                    canonicalOrigin = snapshot.origin,
+                    allowSubdomains = snapshot.allowSubdomains,
+                    username = snapshot.username,
+                    hasTotp = totpSecret != null,
+                    createdAt = nowEpochSec,
+                    updatedAt = nowEpochSec
+                )
+                val entry = encryptEntry(dek, metadata, VaultEntrySecret(snapshot.username, password, totpSecret))
+                writeVault(dek, wrap, entries + entry) {
+                    sourceStillValid(snapshot.source, snapshot.operationId, snapshot.revision)
+                }
+            } else {
+                val existing = entries.singleOrNull { it.metadata.entryId == snapshot.expectedEntryId }
+                    ?: return GeneratedWriteResult.TARGET_CONFLICT
+                if (existing.metadata.canonicalOrigin != snapshot.origin ||
+                    existing.metadata.username != snapshot.username ||
+                    sameOriginAccount.size != 1 ||
+                    sameOriginAccount.single() !== existing
+                ) {
+                    return GeneratedWriteResult.TARGET_CONFLICT
+                }
+                val previous = decryptStoredSecret(dek, existing)
+                val nextTotp = when (val action = snapshot.totpAction) {
+                    GeneratedTotpAction.Keep -> previous.credential.totpSecret
+                    is GeneratedTotpAction.Set -> action.secret
+                    GeneratedTotpAction.Clear -> null
+                }
+                val history = if (previous.credential.secret == password) {
+                    previous.history
+                } else {
+                    previous.history.displaceStrict(previous.credential.secret, password, nowEpochSec)
+                        ?: return GeneratedWriteResult.HISTORY_CAPACITY_EXCEEDED
+                }
+                val metadata = existing.metadata.copy(
+                    allowSubdomains = snapshot.allowSubdomains,
+                    hasTotp = nextTotp != null,
+                    updatedAt = nowEpochSec
+                )
+                val replacement = encryptEntry(
+                    dek,
+                    metadata,
+                    previous.credential.copy(secret = password, totpSecret = nextTotp),
+                    history
+                )
+                writeVault(dek, wrap, entries.map { if (it === existing) replacement else it }) {
+                    sourceStillValid(snapshot.source, snapshot.operationId, snapshot.revision)
+                }
+            }
+            generation++
+            lock()
+            return GeneratedWriteResult.DONE
+        } catch (_: UncertainVaultWriteException) {
+            generation++
+            lock()
+            return GeneratedWriteResult.UNKNOWN
+        } catch (_: Exception) {
+            return GeneratedWriteResult.NOT_SAVED
         } finally {
             dek?.zeroize()
             snapshot.password.zeroize()
@@ -376,6 +594,8 @@ class VaultRepository internal constructor(
     fun lock() {
         automaticChallenges.values.forEach { it.password.zeroize() }
         automaticChallenges.clear()
+        generatedChallenges.values.forEach { it.password.zeroize() }
+        generatedChallenges.clear()
         recoveryChallenges.clear()
         unlockedDek?.zeroize()
         unlockedDek = null
@@ -825,6 +1045,9 @@ class VaultRepository internal constructor(
         private val VAULT_MAGIC = byteArrayOf(0x4c, 0x50, 0x56, 0x41, 1, 0)
         private val RECOVERED_VAULT_MAGIC = byteArrayOf(0x4c, 0x50, 0x56, 0x41, 2, 0)
         private const val WRAPPED_KEY_BYTES = 60
+
+        fun isValidTotpSecret(secret: String): Boolean =
+            runCatching { decodeBase32(secret).zeroize(); true }.getOrDefault(false)
         /**
          * Generates an RFC 6238 6-digit TOTP code from a Base32-encoded TOTP secret.
          */

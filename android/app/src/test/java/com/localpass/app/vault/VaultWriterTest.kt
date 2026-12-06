@@ -327,4 +327,182 @@ class VaultWriterTest {
         assertEquals("third", repository.exportSnapshot().entries.single().secret)
         assertTrue(listHistory().isEmpty())
     }
+
+    @Test fun generatedWriterCreateReplaceMetadataAndRelock() {
+        val repository = repository()
+        val prompt = Any()
+        val create = repository.prepareGeneratedWrite(
+            operationId = "op-1", revision = 1L, source = "local-generator",
+            origin = "https://example.com", username = "alice",
+            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
+            password = "gen-password-1".toByteArray(), allowSubdomains = true,
+            totpAction = VaultRepository.GeneratedTotpAction.Set("JBSWY3DPEHPK3PXQ"),
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.DONE,
+            repository.finishGeneratedWrite(create, prompt, create.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+        assertFalse(repository.isUnlocked())
+        repository.unlockWithDek(dek)
+        val created = repository.exportSnapshot().entries.single()
+        assertEquals("gen-password-1", created.secret)
+        assertEquals("JBSWY3DPEHPK3PXQ", created.totpSecret)
+        assertTrue(created.allowSubdomains)
+
+        // Replace with Clear TOTP and Keep subdomains=false
+        val replace = repository.prepareGeneratedWrite(
+            operationId = "op-2", revision = 1L, source = "local-generator",
+            origin = "https://example.com", username = "alice",
+            mode = VaultRepository.GeneratedWriteMode.REPLACE, expectedEntryId = created.entryId,
+            password = "gen-password-2".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Clear,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.DONE,
+            repository.finishGeneratedWrite(replace, prompt, replace.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+        assertFalse(repository.isUnlocked())
+        repository.unlockWithDek(dek)
+        val updated = repository.exportSnapshot().entries.single()
+        assertEquals("gen-password-2", updated.secret)
+        assertNull(updated.totpSecret)
+        assertFalse(updated.allowSubdomains)
+    }
+
+    @Test fun generatedWriterRejectsTwinEqualPasswordDistinctEntriesWrongCipherPromptStaleAndExpired() {
+        val repository = repository()
+        val g0 = repository.currentGeneration()
+        repository.addOrUpdateEntry("https://example.com", "alice", "same-secret", entryId = "a", expectedGeneration = g0)
+        repository.addOrUpdateEntry("https://example.com", "alice", "same-secret", entryId = "b", expectedGeneration = repository.currentGeneration())
+
+        val prompt = Any()
+        // Twin equal-password distinct entries -> TARGET_CONFLICT for both CREATE and REPLACE
+        val dupReplace = repository.prepareGeneratedWrite(
+            operationId = "op-dup-r", revision = 1L, source = "local-generator",
+            origin = "https://example.com", username = "alice",
+            mode = VaultRepository.GeneratedWriteMode.REPLACE, expectedEntryId = "a",
+            password = "new-secret".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.TARGET_CONFLICT,
+            repository.finishGeneratedWrite(dupReplace, prompt, dupReplace.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+        val dupCreate = repository.prepareGeneratedWrite(
+            operationId = "op-dup-c", revision = 1L, source = "local-generator",
+            origin = "https://example.com", username = "alice",
+            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
+            password = "new-secret".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.TARGET_CONFLICT,
+            repository.finishGeneratedWrite(dupCreate, prompt, dupCreate.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+
+        // Wrong promptIdentity, wrong cipher, expired deadline, stale version
+        val c1 = repository.prepareGeneratedWrite(
+            operationId = "op-w1", revision = 1L, source = "local-generator",
+            origin = "https://other.com", username = "bob",
+            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
+            password = "p1".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 10_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.NOT_SAVED,
+            repository.finishGeneratedWrite(c1, Any(), c1.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+
+        val c2 = repository.prepareGeneratedWrite(
+            operationId = "op-w2", revision = 1L, source = "local-generator",
+            origin = "https://other.com", username = "bob",
+            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
+            password = "p2".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 10_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.NOT_SAVED,
+            repository.finishGeneratedWrite(c2, prompt, c2.cipher, elapsedNowMs = 10_000L, { _, _, _ -> true })
+        )
+
+        val c3 = repository.prepareGeneratedWrite(
+            operationId = "op-w3", revision = 1L, source = "local-generator",
+            origin = "https://other.com", username = "bob",
+            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
+            password = "p3".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        val c4 = repository.prepareGeneratedWrite(
+            operationId = "op-w4", revision = 1L, source = "local-generator",
+            origin = "https://other.com", username = "bob",
+            mode = VaultRepository.GeneratedWriteMode.CREATE, expectedEntryId = null,
+            password = "p4".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.DONE,
+            repository.finishGeneratedWrite(c3, prompt, c3.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.STALE_VERSION,
+            repository.finishGeneratedWrite(c4, prompt, c4.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+    }
+
+    @Test fun strictHistoryCapacityAbortsBothRemoteAndGeneratedReplacementWithoutMutatingVault() {
+        val repository = repository()
+        repository.addOrUpdateEntry("https://example.com", "alice", "anchor", entryId = "a", expectedGeneration = repository.currentGeneration())
+        val prompt = Any()
+        // Displace "anchor" into pinned
+        val firstReplace = prepare(repository, VaultRepository.AutomaticWriteMode.REPLACE, "x".repeat(4080).toByteArray(), prompt)
+        assertEquals(VaultRepository.AutomaticWriteResult.DONE,
+            repository.finishAutomaticWrite(firstReplace, prompt, firstReplace.cipher, { _, _ -> true }))
+
+        // Now pinned="anchor", active="x"*4080. Displacing active exceeds 4096 bytes -> must abort!
+        val remoteFail = prepare(repository, VaultRepository.AutomaticWriteMode.REPLACE, "new-remote".toByteArray(), prompt)
+        assertEquals(VaultRepository.AutomaticWriteResult.NOT_SAVED,
+            repository.finishAutomaticWrite(remoteFail, prompt, remoteFail.cipher, { _, _ -> true }))
+
+        val genFail = repository.prepareGeneratedWrite(
+            operationId = "op-cap", revision = 1L, source = "local-generator",
+            origin = "https://example.com", username = "alice",
+            mode = VaultRepository.GeneratedWriteMode.REPLACE, expectedEntryId = "a",
+            password = "new-gen".toByteArray(), allowSubdomains = false,
+            totpAction = VaultRepository.GeneratedTotpAction.Keep,
+            expectedGeneration = repository.currentGeneration(),
+            expiresAtElapsedMs = 60_000L, elapsedNowMs = 1_000L, promptIdentity = prompt,
+            createCipher = ::unwrap
+        )
+        assertEquals(
+            VaultRepository.GeneratedWriteResult.HISTORY_CAPACITY_EXCEEDED,
+            repository.finishGeneratedWrite(genFail, prompt, genFail.cipher, elapsedNowMs = 2_000L, { _, _, _ -> true })
+        )
+
+        repository.unlockWithDek(dek)
+        assertEquals("x".repeat(4080), repository.exportSnapshot().entries.single().secret)
+    }
 }
