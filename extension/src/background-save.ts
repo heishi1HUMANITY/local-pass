@@ -220,9 +220,10 @@ export class SaveBroker {
     }
     if (typeof message.phoneId !== "string" || !message.phoneId ||
         (message.mode !== "create" && message.mode !== "replace") ||
+        message.targetModeConfirmed !== true ||
         message.recoveryConfirmed !== true ||
         !validAccount(message.account)) {
-      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Confirm phone, mode, exact account, and recovery access first." };
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Confirm phone, mode, exact account, target rules, and recovery access first." };
     }
     const policyCheck = validatePasswordPolicy(message.policy);
     if (!policyCheck.ok) {
@@ -561,7 +562,15 @@ export class SaveBroker {
   }
   private async status(): Promise<object> {
     const arm = this.arm;
-    if (arm && !arm.handoff) return { ok: true, data: { status: "READY", expiresAt: arm.expiresAt } };
+    if (arm && !arm.handoff) {
+      if (this.genBinding?.operationId === arm.operationId && this.genBinding.state === "FILLED") {
+        return { ok: true, data: { status: "FILLED", expiresAt: arm.expiresAt, operationId: arm.operationId } };
+      }
+      return { ok: true, data: { status: "READY", expiresAt: arm.expiresAt } };
+    }
+    if (this.genOutcome === "PARTIALLY_FILLED" && !this.receipt) {
+      return { ok: true, data: { status: "PARTIALLY_FILLED" } };
+    }
     const receipt = this.receipt;
     if (!receipt) return { ok: true, data: { status: "UNKNOWN" } };
     if (receipt.status === "DONE" || receipt.status === "NOT_SAVED") return { ok: true, data: { status: receipt.status } };

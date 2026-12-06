@@ -70,7 +70,7 @@ export function createDefaultPasswordPolicy(): PasswordPolicy {
       uppercase: { enabled: true, required: true },
       lowercase: { enabled: true, required: true },
       digits: { enabled: true, required: true },
-      punctuation: { enabled: true, required: false },
+      punctuation: { enabled: true, required: true },
     },
     excluded: [],
   };

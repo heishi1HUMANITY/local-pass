@@ -42,6 +42,7 @@ export interface GenPrepareAndFillMessage {
   mode: SaveMode;
   account: string;
   policy: PasswordPolicy;
+  targetModeConfirmed: boolean;
   recoveryConfirmed: boolean;
 }
 export interface GenFillMessage {

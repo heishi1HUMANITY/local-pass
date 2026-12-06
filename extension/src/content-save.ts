@@ -183,10 +183,16 @@ function abort(snapshot: Armed): void {
   showIndicator(snapshot.fields.passwords[0]!, "LocalPass did not save");
   void chrome.runtime.sendMessage({ type: "LOCALPASS_SAVE_ABORT", operationId: snapshot.request.operationId }).catch(() => undefined);
 }
+function currentCanonicalHttpsOrigin(): string | null {
+  const rawUrl = String(documentUrl?.call(document) ?? window.location.href);
+  const res = extractCanonicalOrigin(rawUrl, { allowDevLocalhost: false });
+  return res.ok && res.scheme === "https" ? res.origin : null;
+}
+
 function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | null): void {
   if (armed !== snapshot || snapshot.used || snapshot.expired || Date.now() >= snapshot.request.expiresAt ||
       window.top !== window || visibility?.call(document) !== "visible" || !Document.prototype.hasFocus.call(document) ||
-      window.location.origin !== snapshot.request.origin || !connected?.call(snapshot.fields.form) ||
+      currentCanonicalHttpsOrigin() !== snapshot.request.origin || !connected?.call(snapshot.fields.form) ||
       !sameFields(snapshot.fields, fieldsFor(snapshot.fields.form))) return;
   const destination = submissionDestination(event, snapshot.fields.form, submitter, snapshot.generatedMode);
   if (!destination) { abort(snapshot); return; }
@@ -253,9 +259,11 @@ function handleGenFill(request: GenFillMessage): GenFillAck {
   if (typeof request.operationId !== "string" || !request.operationId || consumedGenOperations.has(request.operationId)) {
     return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
   }
-  const docOrigin = extractCanonicalOrigin(String(documentUrl?.call(document) ?? ""), { allowDevLocalhost: false });
+  consumedGenOperations.add(request.operationId);
+
+  const docOrigin = currentCanonicalHttpsOrigin();
   if (window.top !== window || visibility?.call(document) !== "visible" ||
-      !docOrigin.ok || docOrigin.scheme !== "https" || docOrigin.origin !== request.origin ||
+      docOrigin !== request.origin ||
       !["create", "replace"].includes(request.mode) ||
       typeof request.expiresAt !== "number" || Date.now() >= request.expiresAt ||
       typeof request.fillDeadlineMs !== "number" || Date.now() >= request.fillDeadlineMs) {
@@ -302,8 +310,6 @@ function handleGenFill(request: GenFillMessage): GenFillAck {
     }
   }
 
-  consumedGenOperations.add(request.operationId);
-
   let generated = "";
   try {
     generated = generatePassword(policyCheck.policy, { deadlineMs: request.fillDeadlineMs });
@@ -322,19 +328,20 @@ function handleGenFill(request: GenFillMessage): GenFillAck {
 
   if (fields.passwords.length === 2) {
     const target2 = fields.passwords[1]!;
-    const recheckOrigin = extractCanonicalOrigin(String(documentUrl?.call(document) ?? ""), { allowDevLocalhost: false });
+    const recheckOrigin = currentCanonicalHttpsOrigin();
     const recheckFields = fieldsFor(fields.form);
-    const accountOk = recheckFields !== null && recheckFields.account === fields.account &&
+    const accountOk = recheckFields !== null && sameFields(fields, recheckFields) &&
       (request.mode === "create"
         ? (recheckFields.account !== null && typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)
         : (recheckFields.account === null || (typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)));
     const ml2 = maxLengthOf(target2);
     const contextOk = Date.now() < request.fillDeadlineMs && Date.now() < request.expiresAt &&
       window.top === window && visibility?.call(document) === "visible" &&
-      recheckOrigin.ok && recheckOrigin.origin === request.origin &&
+      recheckOrigin === request.origin &&
       connected?.call(fields.form) === true && connected?.call(target2) === true &&
       visible(target2) && isRequiredAndEmpty(target2) &&
-      (ml2 < 0 || ml2 >= policyCheck.policy.length) && accountOk;
+      (ml2 < 0 || ml2 >= policyCheck.policy.length) && accountOk &&
+      formSupportsGenerationSubmission(fields.form);
 
     if (!contextOk) {
       generated = "";
@@ -413,7 +420,7 @@ export function handleSaveContentMessage(message: unknown): { ok: boolean } | Ge
   }
   if (type !== "LOCALPASS_SAVE_ARM") return null;
   const request = message as SaveArm;
-  if (window.top !== window || window.location.origin !== request.origin || !request.origin.startsWith("https://") ||
+  if (window.top !== window || currentCanonicalHttpsOrigin() !== request.origin || !request.origin.startsWith("https://") ||
       typeof request.operationId !== "string" || !["create", "replace"].includes(request.mode) ||
       typeof request.expiresAt !== "number" || request.expiresAt <= Date.now()) return { ok: false };
   const forms = Array.from(Document.prototype.querySelectorAll.call(document, "form")) as HTMLFormElement[];

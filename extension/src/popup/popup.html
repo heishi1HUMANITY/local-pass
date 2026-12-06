@@ -98,14 +98,16 @@
         <div class="gen-class-row">
           <span>Punctuation</span>
           <label><input id="gen-punct-en" type="checkbox" checked /> Allow</label>
-          <label><input id="gen-punct-req" type="checkbox" /> Require</label>
+          <label><input id="gen-punct-req" type="checkbox" checked /> Require</label>
         </div>
       </div>
       <p id="gen-policy-summary" class="sub"></p>
+      <div id="gen-alphabet" class="origin-box" aria-label="Active alphabet"></div>
       <p id="gen-policy-error" class="feedback err hidden" role="alert"></p>
+      <p class="sub">Note: The site can accept the new password even if your phone disconnects or you revoke. <strong>Create</strong> requires 0 existing logins and <strong>Replace</strong> requires 1 for this exact origin and account; aliases, email-vs-username mismatches, or duplicates prevent saving after site acceptance—check your unlocked phone first if unsure.</p>
       <label class="confirm-row">
         <input id="gen-confirm-rules" type="checkbox" />
-        <span>I confirmed this HTTPS origin, exact account string, and Create/Replace mode match the service and vault.</span>
+        <span>I confirmed this HTTPS origin, exact account string, and Create/Replace mode rules (0 existing for Create, 1 exact match for Replace) on my unlocked phone.</span>
       </label>
       <label class="confirm-row">
         <input id="gen-confirm-recovery" type="checkbox" />
