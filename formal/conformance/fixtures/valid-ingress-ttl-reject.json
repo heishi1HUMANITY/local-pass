@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-ingress-ttl-reject",
+  "model": "LocalPassPasswordSaveIngress",
+  "feature": "password-save-ingress",
+  "events": [
+    { "step": 0, "action": "Enable", "decision": "allow", "logicalTime": 1 },
+    { "step": 1, "action": "Arm", "decision": "allow", "logicalTime": 2, "params": { "gesture": true } },
+    { "step": 2, "action": "Capture", "decision": "allow", "logicalTime": 3 },
+    { "step": 3, "action": "Tick", "decision": "noop", "logicalTime": 4 },
+    { "step": 4, "action": "Tick", "decision": "noop", "logicalTime": 5 },
+    { "step": 5, "action": "Tick", "decision": "noop", "logicalTime": 6 },
+    { "step": 6, "action": "Tick", "decision": "noop", "logicalTime": 7 },
+    { "step": 7, "action": "Tick", "decision": "timeout", "logicalTime": 8, "expectedState": { "phase": "closed" } },
+    { "step": 8, "action": "Deliver", "decision": "reject", "logicalTime": 9, "expectedState": { "phase": "closed" } }
+  ]
+}

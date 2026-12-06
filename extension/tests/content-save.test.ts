@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { SCHEMA_VERSION, runTraceChecker } from "./conformance-helpers.js";
 
 // Lightweight DOM prototype harness set up before importing ../src/content-save.js so
 // its captured prototype getters (HTMLInputElement, Document, Node, SubmitEvent) bind cleanly.
@@ -559,4 +560,47 @@ test("post-capture status indicator is not overwritten after original quote expi
   await new Promise<void>((resolve) => queueMicrotask(resolve));
   assert.equal(latestIndicatorText(), "LocalPass saved after phone approval");
   sendMessageReply = { ok: true, data: { status: "PENDING" } };
+});
+
+test("FEAT-08 conformance: content-save capture and delivery emit valid LocalPassPasswordSaveIngress trace", async () => {
+  mockDoc.reset();
+  sentMessages.length = 0;
+  sentMessageSnapshots.length = 0;
+  sendMessageReply = { ok: true, data: { status: "PENDING" } };
+
+  const form = new MockFormElement({ method: "post", action: "/finish" });
+  const userInput = new MockInputElement({ form, type: "email", autocomplete: "username", value: "acct@example.com" });
+  const newPw = new MockInputElement({ form, type: "password", autocomplete: "new-password", value: "synthetic-save-value" });
+  const submitter = new MockButtonElement(form);
+  mockDoc.forms = [form];
+  mockDoc.inputs = [userInput, newPw];
+
+  assert.deepEqual(handleSaveContentMessage({
+    type: "LOCALPASS_SAVE_ARM",
+    operationId: "op-ingress-deliver",
+    origin: "https://example.com",
+    mode: "create",
+    account: "",
+    expiresAt: Date.now() + 10_000,
+  }), { ok: true });
+
+  mockDoc.dispatch("click", { isTrusted: true, target: submitter });
+  mockDoc.dispatch("submit", new MockSubmitEvent({ target: form, submitter }));
+  assert.equal(sentMessageSnapshots.length, 1);
+  assert.equal(sentMessageSnapshots[0]?.type, "LOCALPASS_SAVE_CANDIDATE");
+
+  const traceCheck = runTraceChecker({
+    schemaVersion: SCHEMA_VERSION,
+    traceId: "ext-content-save-ingress-01",
+    model: "LocalPassPasswordSaveIngress",
+    feature: "password-save-ingress",
+    events: [
+      { step: 0, action: "Enable", decision: "allow", logicalTime: 1 },
+      { step: 1, action: "PageFocus", decision: "allow", logicalTime: 2 },
+      { step: 2, action: "Arm", decision: "allow", logicalTime: 3, params: { gesture: true } },
+      { step: 3, action: "Capture", decision: "allow", logicalTime: 4 },
+      { step: 4, action: "Deliver", decision: "complete", logicalTime: 5, expectedState: { phase: "phone" } },
+    ],
+  });
+  assert.equal(traceCheck.ok, true, traceCheck.summary);
 });

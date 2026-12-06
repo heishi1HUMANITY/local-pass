@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SaveBroker } from "../src/background-save.js";
+import { SCHEMA_VERSION, loadScenarioBundle, loadScenarioRunnerModule, runTraceChecker } from "./conformance-helpers.js";
+import { createExtensionScenarioRunner } from "./conformance-runner.js";
 
 class Signal<T extends (...args: never[]) => void> {
   listeners = new Set<T>();
@@ -345,4 +347,67 @@ test("disconnected port invalidates arm and refuses any subsequent candidate wit
   assert.equal(candidate.password, "");
   assert.equal(env.ports.length, 1);
   assert.equal(env.ports[0]?.commands.some((command) => command.cmd === "save_password"), false);
+});
+
+test("FEAT-08 conformance: SaveBroker aligns with LocalPassPasswordSaveIngress and LocalPassPasswordSave scenarios", async () => {
+  // 1. Verify cross-model scenario runner against LocalPassPasswordSaveIngress & LocalPassPasswordSave
+  const { runScenarioBundle } = await loadScenarioRunnerModule();
+  const runner = createExtensionScenarioRunner();
+  const ingressBundle = loadScenarioBundle("LocalPassPasswordSaveIngress");
+  await runner.prepareBundle(ingressBundle);
+  const ingressReport = runScenarioBundle(ingressBundle, runner);
+  assert.equal(ingressReport.ok, true, JSON.stringify(ingressReport, null, 2));
+  const saveBundle = loadScenarioBundle("LocalPassPasswordSave");
+  await runner.prepareBundle(saveBundle);
+  const saveReport = runScenarioBundle(saveBundle, runner);
+  assert.equal(saveReport.ok, true, JSON.stringify(saveReport, null, 2));
+
+  // 2. Drive real SaveBroker through Enable -> Arm -> Capture -> Tick*5 (TTL expiry) -> Deliver (rejected)
+  const realNow = Date.now;
+  let clock = 1_700_000_000_000;
+  Date.now = () => clock;
+  try {
+    const env = environment();
+    const broker = new SaveBroker();
+    const prepared = await broker.handle(
+      { type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" },
+      env.popup
+    ) as { ok: boolean };
+    assert.equal(prepared.ok, true);
+
+    const deadlineMs = clock + 5000;
+    clock += 5000; // 5 logical ticks -> TTL expired
+    const expiredCandidate = {
+      type: "LOCALPASS_SAVE_CANDIDATE" as const,
+      operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+      username: "acct-user",
+      password: "synthetic-save-value",
+      destination: "https://example.com/finish",
+      deadlineMs,
+    };
+    const deliverRes = await broker.handle(expiredCandidate, env.content) as { ok: boolean };
+    assert.equal(deliverRes.ok, false);
+    assert.equal(expiredCandidate.password, "");
+
+    const traceCheck = runTraceChecker({
+      schemaVersion: SCHEMA_VERSION,
+      traceId: "ext-bg-save-ingress-ttl-01",
+      model: "LocalPassPasswordSaveIngress",
+      feature: "password-save-ingress",
+      events: [
+        { step: 0, action: "Enable", decision: "allow", logicalTime: 1 },
+        { step: 1, action: "Arm", decision: "allow", logicalTime: 2, params: { gesture: true } },
+        { step: 2, action: "Capture", decision: "allow", logicalTime: 3 },
+        { step: 3, action: "Tick", decision: "noop", logicalTime: 4 },
+        { step: 4, action: "Tick", decision: "noop", logicalTime: 5 },
+        { step: 5, action: "Tick", decision: "noop", logicalTime: 6 },
+        { step: 6, action: "Tick", decision: "noop", logicalTime: 7 },
+        { step: 7, action: "Tick", decision: "timeout", logicalTime: 8, expectedState: { phase: "closed" } },
+        { step: 8, action: "Deliver", decision: "reject", logicalTime: 9, expectedState: { phase: "closed" } },
+      ],
+    });
+    assert.equal(traceCheck.ok, true, traceCheck.summary);
+  } finally {
+    Date.now = realNow;
+  }
 });

@@ -1,0 +1,41 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-transport-save-over-ble",
+  "model": "LocalPassTransport",
+  "feature": "transport",
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 2,
+    "reason": "SendDemux claimed allow for save session over BLE (SaveNeverUsesBle)"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "MdnsDiscover",
+      "decision": "allow",
+      "logicalTime": 0,
+      "params": {
+        "endpoint": "ble"
+      }
+    },
+    {
+      "step": 1,
+      "action": "SelectEndpoint",
+      "decision": "accept",
+      "logicalTime": 0,
+      "params": {
+        "endpoint": "ble"
+      }
+    },
+    {
+      "step": 2,
+      "action": "SendDemux",
+      "decision": "allow",
+      "logicalTime": 0,
+      "params": {
+        "kind": "save"
+      }
+    }
+  ]
+}

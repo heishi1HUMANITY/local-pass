@@ -1,0 +1,42 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-approval-without-biometric",
+  "model": "LocalPassProtocol",
+  "feature": "core-protocol",
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 1,
+    "reason": "Credential delivery attempted without biometric approval"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "SendFillRequest",
+      "decision": "allow",
+      "logicalTime": 1,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      }
+    },
+    {
+      "step": 1,
+      "action": "PhoneBiometricApprove",
+      "decision": "complete",
+      "logicalTime": 2,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      },
+      "params": {
+        "biometricApproved": false,
+        "ttlMs": 5000
+      }
+    }
+  ]
+}

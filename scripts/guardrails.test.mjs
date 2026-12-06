@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   checkAndroidInvariants,
+  checkConformanceHygiene,
   checkSpecSync,
   parseManifestActivities,
 } from "./guardrails.mjs";
@@ -549,5 +550,108 @@ test("LP-SPEC-001 does not let substring identifiers or #[cfg(test)] satisfy sav
 
 test("LP-SPEC-001 passes on the real repository", () => {
   const violations = checkSpecSync(REPO_ROOT);
+  assert.deepEqual(violations, []);
+});
+
+test("LP-SEC-004 accepts valid synthetic conformance fixture, scenario, and runner", () => {
+  withTempFixture(
+    (root) => {
+      const validTrace = {
+        schemaVersion: "1.0.0",
+        traceId: "valid-001",
+        model: "LocalPassProtocol",
+        feature: "core-protocol",
+        events: [
+          {
+            step: 0,
+            action: "SendFillRequest",
+            decision: "allow",
+            logicalTime: 1,
+            ids: { peerId: "pc1", reqId: "1", originId: "origin-bank", targetId: "origin-bank" },
+          },
+        ],
+      };
+      writeFixtureFile(root, "formal/conformance/fixtures/valid-001.json", JSON.stringify(validTrace));
+      writeFixtureFile(
+        root,
+        "formal/conformance/fixtures/neg-hygiene-leak.json",
+        JSON.stringify({
+          ...validTrace,
+          traceId: "neg-hygiene-leak",
+          metadata: { expectedPhase: "hygiene" },
+          events: [{ ...validTrace.events[0], params: { password: "LPBK-AAAA-BBBB-CCCC-DDDD" } }],
+        })
+      );
+      writeFixtureFile(
+        root,
+        "formal/conformance/scenarios/LocalPassProtocol.scenarios.json",
+        JSON.stringify({ model: "LocalPassProtocol", scenarios: [{ scenarioId: "s1", trace: validTrace }] })
+      );
+      writeFixtureFile(
+        root,
+        "formal/conformance/runners/rust/run-scenarios.mjs",
+        'const origin = "https://bank.example/login";\n'
+      );
+    },
+    (root) => {
+      assert.deepEqual(checkConformanceHygiene(root), []);
+    }
+  );
+});
+
+test("LP-SEC-004 rejects forbidden secret keys, non-synthetic URLs, and secrets in runners", () => {
+  withTempFixture(
+    (root) => {
+      const badTrace = {
+        schemaVersion: "1.0.0",
+        traceId: "bad-001",
+        model: "LocalPassProtocol",
+        feature: "core-protocol",
+        events: [
+          {
+            step: 0,
+            action: "SendFillRequest",
+            decision: "allow",
+            logicalTime: 1,
+            ids: { peerId: "pc1", reqId: "1" },
+            params: { password: "x" },
+          },
+        ],
+      };
+      writeFixtureFile(root, "formal/conformance/fixtures/valid-bad.json", JSON.stringify(badTrace));
+      writeFixtureFile(
+        root,
+        "formal/conformance/scenarios/LocalPassProtocol.scenarios.json",
+        JSON.stringify({
+          model: "LocalPassProtocol",
+          scenarios: [
+            {
+              scenarioId: "s1",
+              trace: {
+                ...badTrace,
+                events: [{ ...badTrace.events[0], params: { note: "https://accounts.google.com/login" } }],
+              },
+            },
+          ],
+        })
+      );
+      writeFixtureFile(
+        root,
+        "formal/conformance/runners/rust/run-scenarios.mjs",
+        'const k = "LPBK-ABCD-EFGH-IJKL-MNOP";\nconst u = "https://real-bank.com";\n'
+      );
+    },
+    (root) => {
+      const violations = checkConformanceHygiene(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-004" && v.rel.endsWith("valid-bad.json")));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-004" && v.rel.endsWith("LocalPassProtocol.scenarios.json")));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-004" && v.rel.endsWith("run-scenarios.mjs") && /LPBK/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-004" && v.rel.endsWith("run-scenarios.mjs") && /real-bank\.com/.test(v.message)));
+    }
+  );
+});
+
+test("LP-SEC-004 passes on the real repository", () => {
+  const violations = checkConformanceHygiene(REPO_ROOT);
   assert.deepEqual(violations, []);
 });

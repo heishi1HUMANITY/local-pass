@@ -2,6 +2,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateHygiene } from "../formal/conformance/hygiene.mjs";
+import { validateSchema } from "../formal/conformance/schema.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(__dirname, "..");
@@ -827,6 +829,119 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
   return violations;
 }
 
+// ---------------------------------------------------------------------------
+// LP-SEC-004: Conformance Fixture, Scenario & Runner Hygiene
+// ---------------------------------------------------------------------------
+const RUNNER_SYNTHETIC_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "example", "test", "invalid"]);
+const RUNNER_SYNTHETIC_SUFFIXES = [".example", ".example.com", ".example.org", ".example.net", ".test", ".invalid", ".local"];
+
+function isSyntheticRunnerHost(host) {
+  const lower = host.toLowerCase().replace(/^\[|\]$/g, "");
+  if (RUNNER_SYNTHETIC_HOSTS.has(lower)) return true;
+  return RUNNER_SYNTHETIC_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
+export function checkConformanceHygiene(root = DEFAULT_ROOT, violations = []) {
+  const addViolation = createReporter(root, violations);
+  const conformanceDir = path.join(root, "formal", "conformance");
+  const remediation =
+    "Use synthetic IDs/hosts (.example/.invalid) and omit secret keys/values in formal/conformance/ artifacts.";
+
+  const fixturesDir = path.join(conformanceDir, "fixtures");
+  for (const file of walkFiles(fixturesDir, [".json"])) {
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (err) {
+      addViolation("LP-SEC-004", file, 1, `Invalid JSON in conformance fixture: ${err.message}`, remediation);
+      continue;
+    }
+
+    const base = path.basename(file);
+    const isIntentionalHygieneNeg =
+      base.startsWith("neg-hygiene-") && data?.metadata?.expectedPhase === "hygiene";
+    const isIntentionalSchemaNeg =
+      base.startsWith("neg-schema-") && data?.metadata?.expectedPhase === "schema";
+    if (!isIntentionalHygieneNeg && !isIntentionalSchemaNeg) {
+      const hygiene = validateHygiene(data);
+      for (const v of hygiene.violations) {
+        addViolation("LP-SEC-004", file, 1, `[${v.rule}] ${v.path}: ${v.message}`, remediation);
+      }
+    }
+
+    if (!isIntentionalSchemaNeg) {
+      const schema = validateSchema(data);
+      for (const e of schema.errors) {
+        addViolation("LP-SEC-004", file, 1, `[SCHEMA] ${e.path}: ${e.message}`, remediation);
+      }
+    }
+  }
+
+  const scenariosDir = path.join(conformanceDir, "scenarios");
+  for (const file of walkFiles(scenariosDir, [".json"])) {
+    let bundle;
+    try {
+      bundle = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (err) {
+      addViolation("LP-SEC-004", file, 1, `Invalid JSON in conformance scenario bundle: ${err.message}`, remediation);
+      continue;
+    }
+
+    const bundleHygiene = validateHygiene(bundle);
+    for (const v of bundleHygiene.violations) {
+      addViolation("LP-SEC-004", file, 1, `[${v.rule}] ${v.path}: ${v.message}`, remediation);
+    }
+
+    if (Array.isArray(bundle?.scenarios)) {
+      for (let i = 0; i < bundle.scenarios.length; i++) {
+        const trace = bundle.scenarios[i]?.trace;
+        const schema = validateSchema(trace);
+        for (const e of schema.errors) {
+          addViolation(
+            "LP-SEC-004",
+            file,
+            1,
+            `[SCHEMA] scenarios[${i}].trace.${e.path}: ${e.message}`,
+            remediation
+          );
+        }
+      }
+    }
+  }
+
+  const runnersDir = path.join(conformanceDir, "runners");
+  const runnerSecretPatterns = [
+    { regex: /\bLPBK[-_A-Za-z0-9]{8,}\b/i, message: "Conformance runner must not embed LPBK recovery key literals." },
+    { regex: /\bBearer\s+[A-Za-z0-9\-._~+/]{8,}=*\b/i, message: "Conformance runner must not embed raw Bearer token literals." },
+    { regex: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/, message: "Conformance runner must not embed JWT literals." },
+    { regex: /-----BEGIN\s+[A-Z0-9 ]+-----/, message: "Conformance runner must not embed PEM key/certificate headers." },
+  ];
+  for (const file of walkFiles(runnersDir, [".mjs", ".js"])) {
+    const content = fs.readFileSync(file, "utf8");
+    scanLines(addViolation, file, content, runnerSecretPatterns, "LP-SEC-004", remediation);
+
+    const lines = content.split(/\r?\n/);
+    const urlRegex = /\bhttps?:\/\/([^\s/:?#"'`]+)(?::\d+)?(?:[/?#][^\s"'`]*)?/gi;
+    for (let i = 0; i < lines.length; i++) {
+      urlRegex.lastIndex = 0;
+      let match;
+      while ((match = urlRegex.exec(lines[i])) !== null) {
+        if (!isSyntheticRunnerHost(match[1])) {
+          addViolation(
+            "LP-SEC-004",
+            file,
+            i + 1,
+            `Conformance runner contains non-synthetic URL host "${match[1]}".`,
+            remediation
+          );
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
 export function runGuardrails(root = DEFAULT_ROOT) {
   const violations = [];
   checkRustCrateBoundaries(root, violations);
@@ -835,6 +950,7 @@ export function runGuardrails(root = DEFAULT_ROOT) {
   checkAndroidInvariants(root, violations);
   checkAntiSlopRules(root, violations);
   checkSpecSync(root, violations);
+  checkConformanceHygiene(root, violations);
   return violations;
 }
 

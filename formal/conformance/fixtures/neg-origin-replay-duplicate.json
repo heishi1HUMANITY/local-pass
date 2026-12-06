@@ -1,0 +1,58 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-origin-replay-duplicate",
+  "model": "LocalPassOriginReplay",
+  "feature": "origin-replay",
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 2,
+    "reason": "AdmitRequest claimed allow on a duplicate reqId already recorded in replayCache"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "AdmitRequest",
+      "decision": "allow",
+      "logicalTime": 0,
+      "ids": {
+        "peerId": "paired1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      },
+      "params": {
+        "noiseAuth": true
+      }
+    },
+    {
+      "step": 1,
+      "action": "BiometricApprove",
+      "decision": "complete",
+      "logicalTime": 0,
+      "ids": {
+        "reqId": "1",
+        "originId": "origin-bank"
+      },
+      "params": {
+        "entryOrigin": "origin-bank",
+        "allowSubdomains": false
+      }
+    },
+    {
+      "step": 2,
+      "action": "AdmitRequest",
+      "decision": "allow",
+      "logicalTime": 0,
+      "ids": {
+        "peerId": "paired1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      },
+      "params": {
+        "noiseAuth": true
+      }
+    }
+  ]
+}

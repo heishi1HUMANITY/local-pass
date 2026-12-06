@@ -1,0 +1,44 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-protocol-biometric-fill",
+  "model": "LocalPassProtocol",
+  "feature": "core-protocol",
+  "events": [
+    {
+      "step": 0,
+      "action": "SendFillRequest",
+      "decision": "allow",
+      "logicalTime": 1,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      },
+      "expectedState": {
+        "pendingReq": "active"
+      }
+    },
+    {
+      "step": 1,
+      "action": "PhoneBiometricApprove",
+      "decision": "complete",
+      "logicalTime": 2,
+      "ids": {
+        "peerId": "pc1",
+        "reqId": "1",
+        "originId": "origin-bank",
+        "targetId": "origin-bank"
+      },
+      "params": {
+        "biometricApproved": true,
+        "ttlMs": 5000
+      },
+      "expectedState": {
+        "deliveredCount": 1,
+        "pendingReq": "none",
+        "vaultLocked": true
+      }
+    }
+  ]
+}
