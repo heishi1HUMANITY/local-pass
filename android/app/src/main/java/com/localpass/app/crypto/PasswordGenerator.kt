@@ -243,7 +243,7 @@ object PasswordGenerator {
         deadlineElapsedMs: Long = Long.MAX_VALUE,
         elapsed: () -> Long = { 0L },
         isCancelled: () -> Boolean = { false },
-    ): CharArray = generateWithRandom(policy, SecureRandom(), deadlineElapsedMs, elapsed, isCancelled)
+    ): CharArray = samplePassword(policy, SecureRandom(), deadlineElapsedMs, elapsed, isCancelled)
 
     /** Test-only entry point for deterministic rejection-sampling verification. */
     internal fun generateForTest(
@@ -252,9 +252,9 @@ object PasswordGenerator {
         deadlineElapsedMs: Long = Long.MAX_VALUE,
         elapsed: () -> Long = { 0L },
         isCancelled: () -> Boolean = { false },
-    ): CharArray = generateWithRandom(policy, random, deadlineElapsedMs, elapsed, isCancelled)
+    ): CharArray = samplePassword(policy, random, deadlineElapsedMs, elapsed, isCancelled)
 
-    private fun generateWithRandom(
+    private fun samplePassword(
         policy: PasswordGenerationPolicy,
         random: SecureRandom,
         deadlineElapsedMs: Long,
