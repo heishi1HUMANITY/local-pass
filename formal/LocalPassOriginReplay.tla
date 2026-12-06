@@ -141,17 +141,13 @@ Init ==
 \*   replay guard (clock skew + replay window) -> pending-slot exclusivity -> pendingSlot
 AdmitRequest(peer, noiseAuth, reqId, ts, origin, topOrigin) ==
     /\ attempts < MaxAttempts
+    /\ now + ApprovalTimeout <= MaxTime
     /\ peer \in Peers
     /\ noiseAuth \in BOOLEAN
     /\ reqId \in ReqIds
-    /\ (peer = "paired1" \/ (noiseAuth /\ ts = now /\ origin = "https://bank.example" /\ topOrigin = origin))
-    /\ (noiseAuth \/ (ts = now /\ origin = "https://bank.example" /\ topOrigin = origin))
-    /\ (topOrigin = origin \/ origin = "https://bank.example")
-    /\ (ts = now \/ (peer = "paired1" /\ noiseAuth /\ origin = "https://bank.example" /\ topOrigin = origin))
-    /\ (reqId = 1 \/ replayCache[1] /= -1)
-    /\ ts \in {now, now + MaxSkew + 1}
+    /\ ts \in Int
     /\ origin \in Origins
-    /\ topOrigin \in {origin, "https://evilbank.example"}
+    /\ topOrigin \in Origins
     /\ attempts' = attempts + 1
     /\ LET cache1 == PrunedCache(replayCache, now)
        IN IF peer \notin PairedPeers
@@ -237,14 +233,23 @@ Tick ==
 \* Terminal stuttering step so TLC can verify termination properties without -deadlock.
 TerminalStutter ==
     /\ pendingSlot = NoPending
-    /\ attempts = MaxAttempts
+    /\ (attempts = MaxAttempts \/ now + ApprovalTimeout > MaxTime)
     /\ UNCHANGED vars
 
+\* State-space symmetry/pruning wrapper for TLC model checking (kept outside AdmitRequest so trace checking stays unrestricted).
+ModelAdmitRequest ==
+    \E p \in Peers, na \in BOOLEAN, r \in ReqIds, ts \in {now, now + MaxSkew + 1},
+       o \in Origins :
+       \E t \in {o, "https://evilbank.example"} :
+       /\ (p = "paired1" \/ (na /\ ts = now /\ o = "https://bank.example" /\ t = o))
+       /\ (na \/ (ts = now /\ o = "https://bank.example" /\ t = o))
+       /\ (t = o \/ o = "https://bank.example")
+       /\ (ts = now \/ (p = "paired1" /\ na /\ o = "https://bank.example" /\ t = o))
+       /\ (r = 1 \/ replayCache[1] /= -1)
+       /\ AdmitRequest(p, na, r, ts, o, t)
+
 Next ==
-    \/ \E p \in Peers, na \in BOOLEAN, r \in ReqIds, ts \in {now, now + MaxSkew + 1},
-          o \in Origins :
-          \E t \in {o, "https://evilbank.example"} :
-          AdmitRequest(p, na, r, ts, o, t)
+    \/ ModelAdmitRequest
     \/ \E eo \in EntryOrigins, sub \in BOOLEAN : BiometricApprove(eo, sub)
     \/ BiometricDeny
     \/ ExpirePending
@@ -255,7 +260,6 @@ Spec ==
     Init /\ [][Next]_vars
          /\ WF_vars(Tick)
          /\ WF_vars(ExpirePending)
-         /\ WF_vars(BiometricDeny)
 
 \* ---------------------------------------------------------------------------
 \* Safety Invariants

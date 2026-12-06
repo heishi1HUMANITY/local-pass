@@ -138,12 +138,12 @@ RotateWrapEpoch ==
 ReceiveFillRequest(app, cert, fields) ==
     /\ ~ActiveRequest
     /\ reqCounter < MaxRequests
-    /\ clock < MaxClock
+    /\ clock + RequestTtl < MaxClock
     /\ app \in AppIds
     /\ cert \in Certs
     /\ fields \in FieldIds
     /\ LET rid == reqCounter + 1
-           exp == IF clock + RequestTtl <= MaxClock THEN clock + RequestTtl ELSE MaxClock
+           exp == clock + RequestTtl
        IN /\ reqCounter' = rid
           /\ currentApp' = app
           /\ currentCert' = cert
@@ -266,16 +266,10 @@ Next ==
     \/ ExpireRequest
     \/ TerminalStutter
 
-\* Progress actions under explicit WF_vars assumptions ensure every active autofill request terminates
-ProgressActions ==
-    \/ TickClock
-    \/ LaunchFillActivity
-    \/ BiometricApprove
-    \/ BiometricCancelOrError
-    \/ DeliverCredential
-    \/ ExpireRequest
-
-Fairness == WF_vars(ProgressActions)
+\* System clock/expiry fairness only (no user/UI actions): every active request must terminate via timeout even if the user never interacts.
+Fairness ==
+    /\ WF_vars(TickClock)
+    /\ WF_vars(ExpireRequest)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
