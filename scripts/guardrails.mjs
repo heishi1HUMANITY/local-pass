@@ -57,6 +57,55 @@ function stripRustTestSection(content) {
   return lines.join("\n");
 }
 
+function stripTsComments(source) {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += source[i++];
+      while (i < n) {
+        const c = source[i++];
+        out += c;
+        if (c === "\\" && i < n) {
+          out += source[i++];
+        } else if (c === quote) {
+          break;
+        }
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      out += "  ";
+      i += 2;
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") {
+        out += " ";
+        i++;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      i += 2;
+      while (i < n) {
+        if (source[i] === "*" && source[i + 1] === "/") {
+          out += "  ";
+          i += 2;
+          break;
+        }
+        out += source[i] === "\n" || source[i] === "\r" ? source[i] : " ";
+        i++;
+      }
+      continue;
+    }
+    out += source[i++];
+  }
+  return out;
+}
+
 function stripKotlinComments(source) {
   let out = "";
   let i = 0;
@@ -1600,12 +1649,115 @@ export function checkEnglishOnlyDocs(root = DEFAULT_ROOT, violations = []) {
   return violations;
 }
 
+// ---------------------------------------------------------------------------
+// LP-SEC-005: CSPRNG & Test-RNG Production Guardrail
+// ---------------------------------------------------------------------------
+export function checkCsprngAndTestRngGuardrails(root = DEFAULT_ROOT, violations = []) {
+  const addViolation = createReporter(root, violations);
+  const tsRemediation =
+    "Use crypto.getRandomValues() for production randomness and never import or re-export test RNG hooks in extension/src/.";
+  const ktRemediation =
+    "Use OS-seeded java.security.SecureRandom for production randomness and never import or reference java.util.Random, kotlin.random.Random, or test RNG hooks in android/app/src/main/.";
+
+  const extSrcDir = path.join(root, "extension", "src");
+  const extFiles = walkFiles(extSrcDir, [".ts"]);
+  const tsPatterns = [
+    {
+      regex: /\bMath\s*\.\s*random\b/,
+      message: "Non-cryptographic Math.random is prohibited in production extension code.",
+    },
+    {
+      regex: /\bMath\s*\[\s*["'`]random["'`]\s*\]/,
+      message: "Bracket-indexed Math['random'] is prohibited in production extension code.",
+    },
+    {
+      regex: /\{[^}]*\brandom\b[^}]*\}\s*=\s*(?:(?:globalThis|window)\s*\.\s*)?Math\b/,
+      message: "Destructuring/aliasing Math.random is prohibited in production extension code.",
+    },
+    {
+      regex: /\bReflect\.get\s*\(\s*(?:(?:globalThis|window)\s*\.\s*)?Math\s*,\s*["'`]random["'`]\s*\)/,
+      message: "Reflect.get(Math, 'random') is prohibited in production extension code.",
+    },
+    {
+      regex: /\b(?:TestRng|DeterministicRng|setTestRng|withTestRng)\b/,
+      message: "Deterministic test RNG hooks are prohibited in production extension code.",
+    },
+    {
+      regex: /["'][^"']*test-rng[^"']*["']|\btest-rng\b/,
+      message: "Test RNG module references ('test-rng') are prohibited in production extension code.",
+    },
+    {
+      regex: /(?:import|export)\b[^;\r\n]*\bfrom\s+["'][^"']*(?:^|[/.])(?:tests|src\/test)(?:\/|["'])/,
+      message: "Production extension code must not import or re-export from tests/ or src/test/.",
+    },
+    {
+      regex: /\b(?:import|require)\s*\(\s*["'][^"']*(?:^|[/.])(?:tests|src\/test)(?:\/|["'])\s*\)/,
+      message: "Production extension code must not dynamically import or require from tests/ or src/test/.",
+    },
+  ];
+
+  for (const file of extFiles) {
+    const cleaned = stripTsComments(fs.readFileSync(file, "utf8"));
+    scanLines(addViolation, file, cleaned, tsPatterns, "LP-SEC-005", tsRemediation);
+  }
+
+  const androidMainDir = path.join(root, "android", "app", "src", "main");
+  const ktFiles = walkFiles(androidMainDir, [".kt"]);
+  const ktBasePatterns = [
+    {
+      regex: /\bjava\.util\.Random\b/,
+      message: "java.util.Random (direct, aliased, or qualified) is prohibited in production Android code.",
+    },
+    {
+      regex: /\bkotlin\.random\.Random\b/,
+      message: "kotlin.random.Random (direct, aliased, or qualified) is prohibited in production Android code.",
+    },
+    {
+      regex: /\bRandom\.Default\b/,
+      message: "kotlin.random.Random.Default is prohibited in production Android code.",
+    },
+    {
+      regex: /\b(?:TestRng|DeterministicRng|setTestRng|withTestRng)\b/,
+      message: "Deterministic test RNG hooks are prohibited in production Android code.",
+    },
+    {
+      regex: /test-rng/,
+      message: "Test RNG references ('test-rng') are prohibited in production Android code.",
+    },
+    {
+      regex: /^[ \t]*import[ \t]+[^\r\n]*(?:\.test\.|tests\/|src\/test\/)/,
+      message: "Production Android code must not import from test packages or test directories.",
+    },
+  ];
+
+  for (const file of ktFiles) {
+    const cleaned = stripKotlinComments(fs.readFileSync(file, "utf8"));
+    const patterns = [...ktBasePatterns];
+    if (/^[ \t]*import[ \t]+java\.util\.\*/m.test(cleaned)) {
+      patterns.push({
+        regex: /\bRandom\s*(?:\(|::|\.)|:\s*Random\b/,
+        message: "Wildcard import java.util.* with Random usage is prohibited in production Android code.",
+      });
+    }
+    if (/^[ \t]*import[ \t]+kotlin\.random\.\*/m.test(cleaned)) {
+      patterns.push({
+        regex: /\bRandom\b/,
+        message: "Wildcard import kotlin.random.* with Random usage is prohibited in production Android code.",
+      });
+    }
+    scanLines(addViolation, file, cleaned, patterns, "LP-SEC-005", ktRemediation);
+  }
+
+  return violations;
+}
+
 export function runGuardrails(root = DEFAULT_ROOT) {
   const violations = [];
   checkRustCrateBoundaries(root, violations);
   checkExtensionGuardrails(root, violations);
   checkExtensionSenderAuth(root, violations);
   checkAndroidInvariants(root, violations);
+  checkCsprngAndTestRngGuardrails(root, violations);
   checkAntiSlopRules(root, violations);
   checkSpecSync(root, violations);
   checkConformanceHygiene(root, violations);
