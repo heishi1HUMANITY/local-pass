@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-android-autofill-target-change",
+  "model": "LocalPassAndroidAutofill",
+  "feature": "android-autofill",
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 4,
+    "reason": "DeliverCredential claimed complete after foreground target app changed to appB"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "ReceiveFillRequest",
+      "decision": "allow",
+      "logicalTime": 0,
+      "ids": {
+        "appId": "appA",
+        "targetId": "fields1"
+      },
+      "params": {
+        "cert": "cert1"
+      }
+    },
+    {
+      "step": 1,
+      "action": "LaunchFillActivity",
+      "decision": "allow",
+      "logicalTime": 0
+    },
+    {
+      "step": 2,
+      "action": "BiometricApprove",
+      "decision": "allow",
+      "logicalTime": 0
+    },
+    {
+      "step": 3,
+      "action": "ChangeTargetApp",
+      "decision": "noop",
+      "logicalTime": 0,
+      "ids": {
+        "appId": "appB"
+      }
+    },
+    {
+      "step": 4,
+      "action": "DeliverCredential",
+      "decision": "complete",
+      "logicalTime": 0
+    }
+  ]
+}

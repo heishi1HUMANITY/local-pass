@@ -1,0 +1,42 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-backup-expired-session",
+  "model": "LocalPassBackup",
+  "feature": "backup-restore",
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 3,
+    "reason": "CompletePicker claimed allow after LockSession invalidated the unlock session"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "UnlockSession",
+      "decision": "allow",
+      "logicalTime": 0
+    },
+    {
+      "step": 1,
+      "action": "LaunchPicker",
+      "decision": "allow",
+      "logicalTime": 1
+    },
+    {
+      "step": 2,
+      "action": "LockSession",
+      "decision": "complete",
+      "logicalTime": 2
+    },
+    {
+      "step": 3,
+      "action": "CompletePicker",
+      "decision": "allow",
+      "logicalTime": 3,
+      "params": {
+        "lpbkAuth": "valid",
+        "valueTag": "b1"
+      }
+    }
+  ]
+}

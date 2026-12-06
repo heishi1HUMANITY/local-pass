@@ -1,0 +1,60 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-autofill-late-response",
+  "model": "LocalPassAutofill",
+  "feature": "autofill",
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 5,
+    "reason": "ReceivePhoneResponse claimed allow after ExpireRequest timed out the request"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "StartFillRequest",
+      "decision": "allow",
+      "logicalTime": 0,
+      "ids": {
+        "reqId": "1",
+        "originId": "origin-bank"
+      },
+      "params": {
+        "credentialKind": "login"
+      }
+    },
+    {
+      "step": 1,
+      "action": "Tick",
+      "decision": "noop",
+      "logicalTime": 1
+    },
+    {
+      "step": 2,
+      "action": "Tick",
+      "decision": "noop",
+      "logicalTime": 2
+    },
+    {
+      "step": 3,
+      "action": "ExpireRequest",
+      "decision": "timeout",
+      "logicalTime": 2
+    },
+    {
+      "step": 4,
+      "action": "PhoneApprove",
+      "decision": "accept",
+      "logicalTime": 2,
+      "ids": {
+        "accountId": "acc1"
+      }
+    },
+    {
+      "step": 5,
+      "action": "ReceivePhoneResponse",
+      "decision": "allow",
+      "logicalTime": 2
+    }
+  ]
+}

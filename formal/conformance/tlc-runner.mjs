@@ -7,22 +7,35 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const FORMAL_DIR = path.resolve(__dirname, "..");
 
-const DEFAULT_JAVA = "C:\\Users\\iwann\\tools\\jdk17\\bin\\java.exe";
-const DEFAULT_TLA_JAR = "C:\\Users\\iwann\\tools\\tla2tools-1.7.4.jar";
+const DEFAULT_JAVA = process.env.USERPROFILE
+  ? path.join(process.env.USERPROFILE, "tools", "jdk17", "bin", "java.exe")
+  : null;
+const DEFAULT_TLA_JAR = process.env.USERPROFILE
+  ? path.join(process.env.USERPROFILE, "tools", "tla2tools-1.7.4.jar")
+  : null;
+
+function findExecutableOnPath(binaryName) {
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, binaryName);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
 
 /**
  * Resolve Java executable path (JDK 17+ preferred).
  */
 export function resolveJavaPath() {
+  const javaBin = process.platform === "win32" ? "java.exe" : "java";
   if (process.env.JAVA_HOME) {
-    const candidate = path.join(
-      process.env.JAVA_HOME,
-      "bin",
-      process.platform === "win32" ? "java.exe" : "java"
-    );
+    const candidate = path.join(process.env.JAVA_HOME, "bin", javaBin);
     if (fs.existsSync(candidate)) return candidate;
   }
-  if (fs.existsSync(DEFAULT_JAVA)) return DEFAULT_JAVA;
+  const onPath = findExecutableOnPath(javaBin);
+  if (onPath) return onPath;
+  if (DEFAULT_JAVA && fs.existsSync(DEFAULT_JAVA)) return DEFAULT_JAVA;
   return "java";
 }
 
@@ -33,11 +46,13 @@ export function resolveTlcJarPath() {
   if (process.env.TLA2TOOLS_JAR && fs.existsSync(process.env.TLA2TOOLS_JAR)) {
     return process.env.TLA2TOOLS_JAR;
   }
-  if (fs.existsSync(DEFAULT_TLA_JAR)) return DEFAULT_TLA_JAR;
   const repoJar = path.resolve(FORMAL_DIR, "..", "tla2tools.jar");
   if (fs.existsSync(repoJar)) return repoJar;
+  const repoPinnedJar = path.resolve(FORMAL_DIR, "..", "tla2tools-1.7.4.jar");
+  if (fs.existsSync(repoPinnedJar)) return repoPinnedJar;
+  if (DEFAULT_TLA_JAR && fs.existsSync(DEFAULT_TLA_JAR)) return DEFAULT_TLA_JAR;
   throw new Error(
-    `Cannot locate tla2tools-1.7.4.jar. Checked TLA2TOOLS_JAR and ${DEFAULT_TLA_JAR}.`
+    "Cannot locate tla2tools-1.7.4.jar. Set TLA2TOOLS_JAR or place tla2tools.jar in the repo root."
   );
 }
 
