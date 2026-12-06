@@ -72,6 +72,36 @@ class PasswordGeneratorTest {
     }
 
     @Test fun inclusionExclusionAndMinimumLengthMatchExact128BitFloor() {
+        // Default 4-required-class 157-bit policy
+        val defaultPolicy = PasswordGenerator.validatePolicy(PasswordGenerationPolicy()) as PolicyValidationResult.Valid
+        assertEquals(157, defaultPolicy.strengthBits)
+        assertEquals(94, defaultPolicy.alphabetSize)
+
+        // Exact 2^128 floor vectors: [16],(),32 == 2^128 vs [15,1],(1,),32 < 2^128
+        assertEquals(BigInteger.ONE.shiftLeft(128), PasswordGenerator.countValidWords(32, 16, emptyList()))
+        val exactFloor = PasswordGenerator.countValidWords(32, 16, listOf(1))
+        assertTrue(exactFloor < BigInteger.ONE.shiftLeft(128))
+        assertEquals(127, exactFloor.bitLength() - 1)
+
+        // [26,0,10,0],(),32 == 36^32
+        val upperDigits32 = PasswordGenerator.countValidWords(32, 36, emptyList())
+        assertEquals(BigInteger.valueOf(36L).pow(32), upperDigits32)
+
+        // Impossible minSatisfyingLength == null (only 1 digit remaining)
+        val impossible = PasswordGenerationPolicy(
+            length = 24,
+            uppercase = CharacterClassPolicy(false, false),
+            lowercase = CharacterClassPolicy(false, false),
+            digits = CharacterClassPolicy(true, true),
+            symbols = CharacterClassPolicy(false, false),
+            excludedChars = "012345678",
+        )
+        assertNull(PasswordGenerator.minimumSatisfyingLength(impossible))
+
+        // 16 and 128 length bounds
+        assertTrue(PasswordGenerator.validatePolicy(PasswordGenerationPolicy(length = 16)) is PolicyValidationResult.Invalid)
+        assertTrue(PasswordGenerator.validatePolicy(PasswordGenerationPolicy(length = 128)) is PolicyValidationResult.Valid)
+
         // Digits only (10 chars): 10^38 < 2^128 <= 10^39
         val digitsOnly = PasswordGenerationPolicy(
             length = 38,
@@ -102,6 +132,32 @@ class PasswordGeneratorTest {
         assertEquals(28, minLower)
     }
 
+    @Test fun sharedSixByteVectorsForAlphabet94() {
+        // Shared vectors for n = 94: [(0,0),(127,33),(128,34),(187,93),(188,null),(255,null)]
+        val policy = PasswordGenerationPolicy(
+            length = 24,
+            uppercase = CharacterClassPolicy(true, false),
+            lowercase = CharacterClassPolicy(true, false),
+            digits = CharacterClassPolicy(true, false),
+            symbols = CharacterClassPolicy(true, false),
+        )
+        val alphabet = PasswordGenerator.CANONICAL_ASCII_CHARS
+        val expectedAccepted = listOf(0 to 0, 127 to 33, 128 to 34, 187 to 93)
+        for ((byteVal, idx) in expectedAccepted) {
+            val out = PasswordGenerator.generateForTest(policy, ScriptedSecureRandom(intArrayOf(byteVal)))
+            try {
+                assertEquals(alphabet[idx], out[0])
+            } finally {
+                out.fill('\u0000')
+            }
+        }
+        for (rejected in listOf(188, 255)) {
+            assertThrows(PasswordGenerationException::class.java) {
+                PasswordGenerator.generateForTest(policy, ScriptedSecureRandom(intArrayOf(rejected)))
+            }
+        }
+    }
+
     @Test fun rejectionSamplingSkipsBiasedBytesAndRetriesWholeWordWithoutPatching() {
         // Digits only length 39: alphabet size n = 10, limit = 256 - (256 % 10) = 250.
         // Byte 250..255 must be rejected.
@@ -126,7 +182,7 @@ class PasswordGeneratorTest {
             }
         }
         val rng = ScriptedSecureRandom(script)
-        val generated = PasswordGenerator.generate(policy, rng)
+        val generated = PasswordGenerator.generateForTest(policy, rng)
         try {
             assertEquals(28, generated.size)
             assertTrue(generated.any { it in 'A'..'Z' })
@@ -144,27 +200,27 @@ class PasswordGeneratorTest {
 
         // Draw budget exceeded (> 128 rejected bytes for position 0; n=94, limit=188)
         assertThrows(PasswordGenerationException::class.java) {
-            PasswordGenerator.generate(policy, ScriptedSecureRandom(intArrayOf(250)))
+            PasswordGenerator.generateForTest(policy, ScriptedSecureRandom(intArrayOf(250)))
         }
 
         // Attempt budget exceeded (always draws 'A', never satisfies lowercase/digits/symbols)
         assertThrows(PasswordGenerationException::class.java) {
-            PasswordGenerator.generate(policy, ScriptedSecureRandom(intArrayOf(32))) // index 32 in 0x21..0x7E is 'A'
+            PasswordGenerator.generateForTest(policy, ScriptedSecureRandom(intArrayOf(32))) // index 32 in 0x21..0x7E is 'A'
         }
 
         // Provider error
         assertThrows(PasswordGenerationException::class.java) {
-            PasswordGenerator.generate(policy, ScriptedSecureRandom(intArrayOf(0), failAtCall = 5))
+            PasswordGenerator.generateForTest(policy, ScriptedSecureRandom(intArrayOf(0), failAtCall = 5))
         }
 
         // Deadline exceeded
         assertThrows(PasswordGenerationException::class.java) {
-            PasswordGenerator.generate(policy, ScriptedSecureRandom(intArrayOf(0, 1, 2)), deadlineElapsedMs = 10L, elapsed = { 10L })
+            PasswordGenerator.generateForTest(policy, ScriptedSecureRandom(intArrayOf(0, 1, 2)), deadlineElapsedMs = 10L, elapsed = { 10L })
         }
 
         // Cancelled
         assertThrows(CancellationException::class.java) {
-            PasswordGenerator.generate(policy, ScriptedSecureRandom(intArrayOf(0, 1, 2)), isCancelled = { true })
+            PasswordGenerator.generateForTest(policy, ScriptedSecureRandom(intArrayOf(0, 1, 2)), isCancelled = { true })
         }
     }
 }
