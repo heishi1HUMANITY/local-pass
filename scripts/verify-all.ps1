@@ -195,7 +195,7 @@ try {
         $androidTraceSummary = "Android ($traceCount traces validated)"
     }
     $conformanceStatus = "PASS"
-    $conformanceSummary = "self-test.mjs (10 fixtures, 3 bundles) + Rust scenario runner + Extension conformance; $androidTraceSummary"
+    $conformanceSummary = "self-test.mjs (15 fixtures, 4 bundles) + Rust scenario runner + Extension conformance; $androidTraceSummary"
 } finally {
     $sw.Stop()
     $dur = [math]::Round($sw.Elapsed.TotalSeconds, 2)

@@ -18,7 +18,7 @@
 | **Layer 1 (Ext Bundle)** | `npm.cmd run build` | **PASS** | Bundled MV3 extension in `extension/dist/` |
 | **Layer 3 (Ext Tests)** | `npm.cmd test` | **PASS** | 60 passed, 0 failed across unit, property, and conformance suites |
 | **Formal TLA+ Model Checks** | `tlc2.TLC` (11 specs, v1.7.4) | **PASS** | 11/11 TLA+ models passed with TLC v1.7.4 ([tla-coverage-report.md](tla-coverage-report.md)) |
-| **Implementation Conformance** | Bidirectional TLA+ Conformance | **PASS** | self-test.mjs (10 fixtures, 3 bundles) + Rust scenario runner + Extension conformance; Android (18 traces validated) |
+| **Implementation Conformance** | Bidirectional TLA+ Conformance | **PASS** | self-test.mjs (15 fixtures, 4 bundles) + Rust scenario runner + Extension conformance; Android (18 traces validated) |
 
 ## 2. Feature Coverage Matrix
 
