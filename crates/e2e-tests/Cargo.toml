@@ -7,18 +7,19 @@ license.workspace = true
 [dependencies]
 localpass-protocol = { path = "../protocol" }
 localpass-vault = { path = "../vault" }
+localpass-pc-helper = { path = "../pc-helper" }
+localpass-phone-sim = { path = "../phone-sim" }
 anyhow.workspace = true
 tokio.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 quircs = "0.10"
-localpass-pc-helper = { path = "../pc-helper" }
-localpass-phone-sim = { path = "../phone-sim" }
 ciborium.workspace = true
 rand.workspace = true
 proptest.workspace = true
-tempfile = "3"
 
 [lints]
 workspace = true

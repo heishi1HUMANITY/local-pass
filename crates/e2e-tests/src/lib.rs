@@ -1,1 +1,4 @@
-//! Integration and security test suite for LocalPass (implemented in QA phase).
+//! LocalPass E2E conformance trace types and deterministic scenario executor.
+
+pub mod scenario_exec;
+pub mod trace;
