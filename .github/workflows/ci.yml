@@ -19,6 +19,7 @@ jobs:
         with:
           node-version: "22"
       - run: node scripts/guardrails.mjs
+      - run: node --test scripts/guardrails.test.mjs
 
   rust-qa:
     name: Rust QA (${{ matrix.os }})
@@ -90,9 +91,55 @@ jobs:
         run: |
           curl --fail --silent --show-error --location --output tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           printf '%s  %s\n' '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' tla2tools.jar | sha256sum --check
-      - name: Run TLC model checker
+      - name: Run TLC model checker (all 11 models)
         working-directory: formal
         run: |
           for model in LocalPassProtocol LocalPassPasswordSave LocalPassPasswordSaveIngress LocalPassPasswordSaveAdmission; do
-            java -cp ../tla2tools.jar tlc2.TLC -deadlock -config "$model.cfg" "$model.tla"
+            java -cp ../tla2tools.jar tlc2.TLC -workers auto -deadlock -config "$model.cfg" "$model.tla"
           done
+          for model in LocalPassAutofill LocalPassOriginReplay LocalPassPairing LocalPassAndroidAutofill LocalPassVault LocalPassBackup LocalPassTransport; do
+            java -cp ../tla2tools.jar tlc2.TLC -workers auto -config "$model.cfg" "$model.tla"
+          done
+
+  formal-conformance:
+    name: Bidirectional TLA+ Conformance (Rust / Extension / Android)
+    needs: guardrails
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Download pinned TLA+ Tools (TLC v1.7.4)
+        run: |
+          curl --fail --silent --show-error --location --output tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          printf '%s  %s\n' '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' tla2tools.jar | sha256sum --check
+          echo "TLA2TOOLS_JAR=$GITHUB_WORKSPACE/tla2tools.jar" >> "$GITHUB_ENV"
+      - name: Direction 1 & 2 harness self-test
+        run: node formal/conformance/self-test.mjs
+      - name: Rust scenario runner conformance
+        run: node formal/conformance/runners/rust/run-scenarios.mjs
+      - name: Extension conformance tests
+        working-directory: extension
+        run: |
+          npm ci
+          npm run build
+          node build.mjs --test
+          node --test .test-dist/conformance-autofill.test.mjs .test-dist/conformance-scenarios.test.mjs
+      - name: Android conformance trace generation & TLC validation
+        run: |
+          gradle -p android testDebugUnitTest --tests "com.localpass.app.conformance.*" --no-daemon
+          node formal/conformance/runners/android/validate-android-traces.mjs

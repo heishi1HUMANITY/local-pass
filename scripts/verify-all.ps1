@@ -1,11 +1,13 @@
 ﻿<#
 .SYNOPSIS
     Unified LocalPass Inverted-Pyramid quality gate:
-    1) Custom Guardrails linter
+    1) Custom Guardrails linter + unit tests
     2) Rust fmt + Clippy (-D warnings)
-    3) Rust workspace tests (unit + property + state-machine model + binary E2E)
-    4) Extension TypeScript strict check, build, and tests (unit + property)
-    5) Verification report generation (docs/verification/latest-report.md)
+    3) Rust workspace tests (unit + property + state-machine model + binary E2E + TLA conformance)
+    4) Extension TypeScript strict check, build, and tests (unit + property + conformance)
+    5) Formal TLA+ model checks (all 11 models with TLC v1.7.4)
+    6) Bidirectional TLA+ conformance checks (self-test, Rust scenario runner, Android traces if present)
+    7) Verification report generation (docs/verification/latest-report.md)
 #>
 [CmdletBinding()]
 param()
@@ -25,16 +27,56 @@ $extTypecheckStatus = "FAIL"
 $extBuildStatus = "FAIL"
 $extTestStatus = "FAIL"
 $extSummary = "failed"
+$tlaStatus = "FAIL"
+$tlaSummary = "failed"
+$conformanceStatus = "FAIL"
+$conformanceSummary = "failed"
+
+function Resolve-JavaExe {
+    if ($env:JAVA_HOME) {
+        $candidate = Join-Path $env:JAVA_HOME "bin\java.exe"
+        if (Test-Path $candidate) { return $candidate }
+    }
+    $defaultJdk = "C:\Users\iwann\tools\jdk17"
+    $defaultCandidate = Join-Path $defaultJdk "bin\java.exe"
+    if (Test-Path $defaultCandidate) {
+        $env:JAVA_HOME = $defaultJdk
+        return $defaultCandidate
+    }
+    $cmd = Get-Command java -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "Cannot locate java.exe. Set JAVA_HOME or install JDK 17."
+}
+
+function Resolve-TlcJar {
+    param([string]$Root)
+    if ($env:TLA2TOOLS_JAR -and (Test-Path $env:TLA2TOOLS_JAR)) {
+        return $env:TLA2TOOLS_JAR
+    }
+    $defaultJar = "C:\Users\iwann\tools\tla2tools-1.7.4.jar"
+    if (Test-Path $defaultJar) {
+        $env:TLA2TOOLS_JAR = $defaultJar
+        return $defaultJar
+    }
+    $repoJar = Join-Path $Root "tla2tools.jar"
+    if (Test-Path $repoJar) {
+        $env:TLA2TOOLS_JAR = $repoJar
+        return $repoJar
+    }
+    throw "Cannot locate tla2tools-1.7.4.jar. Set TLA2TOOLS_JAR or place it at $defaultJar."
+}
 
 try {
     Push-Location $RepoRoot
 
-    Write-Host "=== [1/5] Running Architecture & Security Guardrails ===" -ForegroundColor Cyan
+    Write-Host "=== [1/7] Running Architecture & Security Guardrails ===" -ForegroundColor Cyan
     & node scripts/guardrails.mjs
     if ($LASTEXITCODE -ne 0) { throw "guardrails failed" }
+    & node --test scripts/guardrails.test.mjs
+    if ($LASTEXITCODE -ne 0) { throw "guardrails.test.mjs failed" }
     $guardrailsStatus = "PASS"
 
-    Write-Host "=== [2/5] Running Rust fmt & Clippy (-D warnings) ===" -ForegroundColor Cyan
+    Write-Host "=== [2/7] Running Rust fmt & Clippy (-D warnings) ===" -ForegroundColor Cyan
     & cargo fmt --all -- --check
     if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
     $fmtStatus = "PASS"
@@ -43,7 +85,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
     $clippyStatus = "PASS"
 
-    Write-Host "=== [3/5] Running Rust workspace tests (Unit + Property + State-Machine + E2E) ===" -ForegroundColor Cyan
+    Write-Host "=== [3/7] Running Rust workspace tests (Unit + Property + State-Machine + E2E) ===" -ForegroundColor Cyan
     $ErrorActionPreference = "Continue"
     $rustLines = & cargo test --workspace 2>&1
     $rustExit = $LASTEXITCODE
@@ -59,7 +101,7 @@ try {
     $rustTestsStatus = "PASS"
     $rustSummary = "$passedSum passed, 0 failed across unit, property, state-machine, and binary E2E suites"
 
-    Write-Host "=== [4/5] Running Browser Extension Typecheck, Build & Tests ===" -ForegroundColor Cyan
+    Write-Host "=== [4/7] Running Browser Extension Typecheck, Build & Tests ===" -ForegroundColor Cyan
     $ExtDir = Join-Path $RepoRoot "extension"
     Push-Location $ExtDir
     try {
@@ -88,14 +130,74 @@ try {
             }
         }
         $extTestStatus = "PASS"
-        $extSummary = "$extPassCount passed, 0 failed across unit and property suites"
+        $extSummary = "$extPassCount passed, 0 failed across unit, property, and conformance suites"
     } finally {
         Pop-Location
     }
+
+    Write-Host "=== [5/7] Running Formal TLA+ Model Checks (All 11 TLC v1.7.4 Models) ===" -ForegroundColor Cyan
+    $javaExe = Resolve-JavaExe
+    $tlcJar = Resolve-TlcJar -Root $RepoRoot
+    $FormalDir = Join-Path $RepoRoot "formal"
+    $models = @(
+        @{ name = "LocalPassProtocol"; deadlock = $true },
+        @{ name = "LocalPassAutofill"; deadlock = $false },
+        @{ name = "LocalPassOriginReplay"; deadlock = $false },
+        @{ name = "LocalPassPairing"; deadlock = $false },
+        @{ name = "LocalPassAndroidAutofill"; deadlock = $false },
+        @{ name = "LocalPassVault"; deadlock = $false },
+        @{ name = "LocalPassBackup"; deadlock = $false },
+        @{ name = "LocalPassTransport"; deadlock = $false },
+        @{ name = "LocalPassPasswordSave"; deadlock = $true },
+        @{ name = "LocalPassPasswordSaveIngress"; deadlock = $true },
+        @{ name = "LocalPassPasswordSaveAdmission"; deadlock = $true }
+    )
+    Push-Location $FormalDir
+    try {
+        foreach ($m in $models) {
+            Write-Host "  -> Checking $($m.name)..." -ForegroundColor Gray
+            $tlcArgs = @("-cp", $tlcJar, "tlc2.TLC", "-workers", "auto")
+            if ($m.deadlock) { $tlcArgs += "-deadlock" }
+            $tlcArgs += @("-config", "$($m.name).cfg", "$($m.name).tla")
+            $ErrorActionPreference = "Continue"
+            $tlcOut = & $javaExe @tlcArgs 2>&1
+            $tlcExit = $LASTEXITCODE
+            $ErrorActionPreference = "Stop"
+            $tlcOut | Select-String -Pattern "states generated|distinct states|depth|Model checking completed|Error:" | ForEach-Object { Write-Host "     $_" }
+            if ($tlcExit -ne 0) { throw "TLC model check failed for $($m.name)" }
+        }
+        $tlaStatus = "PASS"
+        $tlaSummary = "11/11 TLA+ models passed with TLC v1.7.4"
+    } finally {
+        $statesDir = Join-Path $FormalDir "states"
+        if (Test-Path $statesDir) {
+            Remove-Item -Path $statesDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Pop-Location
+    }
+
+    Write-Host "=== [6/7] Running Bidirectional Implementation Conformance ===" -ForegroundColor Cyan
+    & node formal/conformance/self-test.mjs
+    if ($LASTEXITCODE -ne 0) { throw "formal/conformance/self-test.mjs failed" }
+
+    & node formal/conformance/runners/rust/run-scenarios.mjs
+    if ($LASTEXITCODE -ne 0) { throw "formal/conformance/runners/rust/run-scenarios.mjs failed" }
+
+    $androidTraceDir = Join-Path $RepoRoot "android\app\build\conformance-traces"
+    $androidTraceSummary = "Android traces not generated locally"
+    $hasAndroidTraces = (Test-Path $androidTraceDir) -and ((Get-ChildItem -Path $androidTraceDir -Filter "*.json" -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0)
+    if ($hasAndroidTraces) {
+        & node formal/conformance/runners/android/validate-android-traces.mjs
+        if ($LASTEXITCODE -ne 0) { throw "validate-android-traces.mjs failed" }
+        $traceCount = (Get-ChildItem -Path $androidTraceDir -Filter "*.json").Count
+        $androidTraceSummary = "Android ($traceCount traces validated)"
+    }
+    $conformanceStatus = "PASS"
+    $conformanceSummary = "self-test.mjs (10 fixtures, 3 bundles) + Rust scenario runner + Extension conformance; $androidTraceSummary"
 } finally {
     $sw.Stop()
     $dur = [math]::Round($sw.Elapsed.TotalSeconds, 2)
-    Write-Host "=== [5/5] Generating Verification Report ===" -ForegroundColor Cyan
+    Write-Host "=== [7/7] Generating Verification Report ===" -ForegroundColor Cyan
     & node scripts/generate-qa-report.mjs `
         --guardrails $guardrailsStatus `
         --fmt $fmtStatus `
@@ -106,6 +208,10 @@ try {
         --ext-build $extBuildStatus `
         --ext-tests $extTestStatus `
         --ext-summary $extSummary `
+        --tla-status $tlaStatus `
+        --tla-summary $tlaSummary `
+        --conformance-status $conformanceStatus `
+        --conformance-summary $conformanceSummary `
         --duration $dur
     Pop-Location
 }
