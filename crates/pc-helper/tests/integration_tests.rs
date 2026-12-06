@@ -1775,3 +1775,297 @@ async fn save_native_rejects_all_http_origins_even_when_dev_localhost_enabled() 
         drop(input);
     }
 }
+
+#[tokio::test]
+async fn save_quote_and_save_lifecycle_rejects_trailing_dot_and_writes_zero_canaries() {
+    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
+    use localpass_protocol::ReplayGuard;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    // 1) SaveCommand::Quote carries only request_id and timestamp_ms (no origin/password/username).
+    let quote_cmd = SaveCommand::Quote {
+        request_id: [0x42; 16],
+        timestamp_ms: 1_700_000_000_000,
+    };
+    let quote_cbor = quote_cmd.to_cbor().unwrap();
+    for forbidden in [
+        b"origin".as_slice(),
+        b"password",
+        b"username",
+        b"example.com",
+    ] {
+        assert!(
+            !quote_cbor.windows(forbidden.len()).any(|w| w == forbidden),
+            "SaveCommand::Quote CBOR must not contain {:?}",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+
+    // 2) Trailing-dot URLs are rejected by SaveCommand::validate.
+    for trailing_dot in ["https://example.com.", "https://sub.example.com.:8443"] {
+        let cmd = SaveCommand::Password {
+            request_id: [0x43; 16],
+            timestamp_ms: ReplayGuard::now_ms(),
+            operation_id: [0x44; 16],
+            origin: trailing_dot.into(),
+            top_level_origin: trailing_dot.into(),
+            mode: SaveMode::Create,
+            username: "alice".into(),
+            new_password: "CANARY_PW_validate_check".into(),
+        };
+        assert!(
+            cmd.validate().is_err(),
+            "SaveCommand::validate must reject trailing-dot URL {trailing_dot}"
+        );
+    }
+
+    // 3) Live pc-helper quote + trailing-dot rejection + valid save canary check (disk/logs/stdout/stderr).
+    let (dir, _svc, phone, pc_pub, listener) = setup_save_fixture(false).await;
+    let canary_user = "CANARY_USER_9f8e7d6c5b4a";
+    let canary_pw = "CANARY_PW_3a2b1c0d9e8f7a6b5c4d";
+    let canary_origin = "https://canary-origin-42.example.com";
+
+    // 3a) Trailing-dot URL rejected identically by pc-helper native binary without wire transmission.
+    {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+            .arg("--data-dir")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        write_native_frame(
+            &mut input,
+            br#"{"cmd":"save_quote","phone_id":"phone-save"}"#,
+        )
+        .unwrap();
+
+        let (mut transport, mut noise) = accept_save_session(&listener, &phone, &pc_pub).await;
+        let request_id = match recv_save_command(&mut transport, &mut noise).await {
+            SaveCommand::Quote { request_id, .. } => request_id,
+            _ => panic!("expected quote"),
+        };
+        send_save_reply(
+            &mut transport,
+            &mut noise,
+            &SaveReply::Quote {
+                request_id,
+                status: QuoteStatus::Ready,
+                operation_id: Some([0x81; 16]),
+                ttl_ms: Some(10_000),
+            },
+        )
+        .await;
+
+        let (mut output, ready_frame) = tokio::task::spawn_blocking(move || {
+            let frame = read_native_frame(&mut output).unwrap().unwrap();
+            (output, frame)
+        })
+        .await
+        .unwrap();
+        let ready: NativeResponse = serde_json::from_slice(&ready_frame).unwrap();
+        assert_eq!(ready.data["status"], "READY");
+
+        let bad_save = serde_json::json!({
+            "cmd": "save_password",
+            "origin": "https://example.com.",
+            "top_level_origin": "https://example.com.",
+            "mode": "create",
+            "username": canary_user,
+            "new_password": canary_pw,
+            "deadline_ms": ReplayGuard::now_ms() + 4_500,
+        });
+        write_native_frame(&mut input, &serde_json::to_vec(&bad_save).unwrap()).unwrap();
+
+        let (mut output, reply_frame) = tokio::task::spawn_blocking(move || {
+            let frame = read_native_frame(&mut output).unwrap().unwrap();
+            (output, frame)
+        })
+        .await
+        .unwrap();
+        let reply: NativeResponse = serde_json::from_slice(&reply_frame).unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.error.as_deref(), Some("save unavailable"));
+
+        let wire_after = tokio::time::timeout(Duration::from_secs(2), transport.recv_frame())
+            .await
+            .unwrap();
+        assert!(wire_after.is_err());
+
+        drop(input);
+        let mut extra_stdout = Vec::new();
+        output.read_to_end(&mut extra_stdout).unwrap();
+        let mut stderr_bytes = Vec::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr_bytes)
+            .unwrap();
+        let exited = child.wait().unwrap();
+        assert!(exited.success());
+        for buf in [&ready_frame, &reply_frame, &extra_stdout, &stderr_bytes] {
+            let text = String::from_utf8_lossy(buf);
+            assert!(!text.contains(canary_pw));
+            assert!(!text.contains(canary_user));
+        }
+    }
+
+    // 3b) Full quote + save lifecycle writes zero secret canaries to disk, stdout, or stderr.
+    {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+            .arg("--data-dir")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        write_native_frame(
+            &mut input,
+            br#"{"cmd":"save_quote","phone_id":"phone-save"}"#,
+        )
+        .unwrap();
+
+        let (mut transport, mut noise) = accept_save_session(&listener, &phone, &pc_pub).await;
+        let quote_raw = noise
+            .decrypt(&transport.recv_frame().await.unwrap())
+            .unwrap();
+        let quote_parsed = SaveCommand::from_cbor(&quote_raw).unwrap();
+        let quote_req_id = match quote_parsed {
+            SaveCommand::Quote { request_id, .. } => request_id,
+            _ => panic!("expected quote"),
+        };
+        assert!(!String::from_utf8_lossy(&quote_raw).contains(canary_origin));
+        assert!(!String::from_utf8_lossy(&quote_raw).contains(canary_pw));
+
+        let op_id = [0x82; 16];
+        send_save_reply(
+            &mut transport,
+            &mut noise,
+            &SaveReply::Quote {
+                request_id: quote_req_id,
+                status: QuoteStatus::Ready,
+                operation_id: Some(op_id),
+                ttl_ms: Some(10_000),
+            },
+        )
+        .await;
+
+        let (mut output, ready_frame) = tokio::task::spawn_blocking(move || {
+            let frame = read_native_frame(&mut output).unwrap().unwrap();
+            (output, frame)
+        })
+        .await
+        .unwrap();
+        let ready: NativeResponse = serde_json::from_slice(&ready_frame).unwrap();
+        assert_eq!(ready.data["status"], "READY");
+
+        let save_req = serde_json::json!({
+            "cmd": "save_password",
+            "origin": canary_origin,
+            "top_level_origin": canary_origin,
+            "mode": "create",
+            "username": canary_user,
+            "new_password": canary_pw,
+            "deadline_ms": ReplayGuard::now_ms() + 4_500,
+        });
+        write_native_frame(&mut input, &serde_json::to_vec(&save_req).unwrap()).unwrap();
+
+        let save_req_id = match recv_save_command(&mut transport, &mut noise).await {
+            SaveCommand::Password {
+                request_id,
+                operation_id,
+                ref origin,
+                ref username,
+                ref new_password,
+                ..
+            } => {
+                assert_eq!(operation_id, op_id);
+                assert_eq!(origin, canary_origin);
+                assert_eq!(username, canary_user);
+                assert_eq!(new_password, canary_pw);
+                request_id
+            }
+            _ => panic!("expected save"),
+        };
+        send_save_reply(
+            &mut transport,
+            &mut noise,
+            &SaveReply::Password {
+                request_id: save_req_id,
+                operation_id: op_id,
+                status: SaveStatus::Pending,
+            },
+        )
+        .await;
+
+        let (mut output, save_frame) = tokio::task::spawn_blocking(move || {
+            let frame = read_native_frame(&mut output).unwrap().unwrap();
+            (output, frame)
+        })
+        .await
+        .unwrap();
+        let save_resp: NativeResponse = serde_json::from_slice(&save_frame).unwrap();
+        assert!(save_resp.ok);
+        assert_eq!(save_resp.data["status"], "PENDING");
+
+        drop(input);
+        let mut extra_stdout = Vec::new();
+        output.read_to_end(&mut extra_stdout).unwrap();
+        let mut stderr_bytes = Vec::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr_bytes)
+            .unwrap();
+        let exited = child.wait().unwrap();
+        assert!(exited.success());
+
+        for buf in [&ready_frame, &save_frame, &extra_stdout, &stderr_bytes] {
+            let text = String::from_utf8_lossy(buf);
+            assert!(!text.contains(canary_pw), "stdout/stderr leaked canary_pw");
+            assert!(
+                !text.contains(canary_user),
+                "stdout/stderr leaked canary_user"
+            );
+            assert!(
+                !text.contains(canary_origin),
+                "stdout/stderr leaked canary_origin"
+            );
+        }
+    }
+
+    // Scan every file in pc-helper data_dir to confirm zero canary persistence.
+    let mut stack = vec![dir.path().to_path_buf()];
+    while let Some(path) = stack.pop() {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let bytes = std::fs::read(&p).unwrap();
+                for canary in [
+                    canary_pw.as_bytes(),
+                    canary_user.as_bytes(),
+                    canary_origin.as_bytes(),
+                ] {
+                    assert!(
+                        !bytes.windows(canary.len()).any(|w| w == canary),
+                        "disk file {} leaked canary",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+}

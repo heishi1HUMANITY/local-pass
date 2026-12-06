@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   checkAndroidInvariants,
   checkConformanceHygiene,
+  checkCsprngAndTestRngGuardrails,
   checkDocAndModelIntegrity,
   checkEnglishOnlyDocs,
   checkSpecSync,
@@ -986,5 +987,136 @@ test("LP-DOC-002 rejects Japanese text across README.md, docs/, .github/, spec/,
 
 test("LP-DOC-002 passes on the real repository", () => {
   const violations = checkEnglishOnlyDocs(REPO_ROOT);
+  assert.deepEqual(violations, []);
+});
+
+test("LP-SEC-005 rejects Math.random, aliased Math.random, and production test-RNG imports in extension/src", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "extension/src/bad-direct.ts",
+        `export function bad() { return Math.random(); }\n`
+      );
+      writeFixtureFile(
+        root,
+        "extension/src/bad-bracket.ts",
+        `export function bad1() { return Math["random"](); }\nexport function bad2() { return Math['random'](); }\n`
+      );
+      writeFixtureFile(
+        root,
+        "extension/src/bad-alias.ts",
+        `const { random: rand } = Math;\nexport const x = rand();\n`
+      );
+      writeFixtureFile(
+        root,
+        "extension/src/bad-reexport.ts",
+        `export { DeterministicRng, withTestRng } from "../tests/test-rng.js";\nimport { setTestRng } from "../src/test/rng.js";\n`
+      );
+    },
+    (root) => {
+      const violations = checkCsprngAndTestRngGuardrails(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-005" && v.rel === "extension/src/bad-direct.ts"));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-005" && v.rel === "extension/src/bad-bracket.ts" && v.line === 1));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-005" && v.rel === "extension/src/bad-bracket.ts" && v.line === 2));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-005" && v.rel === "extension/src/bad-alias.ts"));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-005" && v.rel === "extension/src/bad-reexport.ts" && /DeterministicRng|withTestRng|test-rng/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-005" && v.rel === "extension/src/bad-reexport.ts" && /src\/test/.test(v.message)));
+    }
+  );
+});
+
+test("LP-SEC-005 rejects java.util.Random, kotlin.random.Random, aliased/wildcard variants, and test-RNG hooks in android/app/src/main", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadJavaDirect.kt",
+        `package com.localpass.app\nimport java.util.Random\nclass BadJavaDirect { val r = Random() }\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadJavaAlias.kt",
+        `package com.localpass.app\nimport java.util.Random as JRandom\nclass BadJavaAlias { val r = JRandom() }\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadJavaWildcard.kt",
+        `package com.localpass.app\nimport java.util.*\nclass BadJavaWildcard { val r = Random() }\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadJavaQualified.kt",
+        `package com.localpass.app\nclass BadJavaQualified { val r = java.util.Random() }\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadKotlinDirect.kt",
+        `package com.localpass.app\nimport kotlin.random.Random as KRandom\nclass BadKotlinDirect { val r = KRandom(1) }\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadKotlinWildcard.kt",
+        `package com.localpass.app\nimport kotlin.random.*\nclass BadKotlinWildcard { val x = Random.Default.nextInt() }\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/BadTestHook.kt",
+        `package com.localpass.app\nimport com.localpass.app.test.TestRng\nclass BadTestHook { val r = DeterministicRng() }\n`
+      );
+    },
+    (root) => {
+      const violations = checkCsprngAndTestRngGuardrails(root);
+      for (const file of [
+        "BadJavaDirect.kt",
+        "BadJavaAlias.kt",
+        "BadJavaWildcard.kt",
+        "BadJavaQualified.kt",
+        "BadKotlinDirect.kt",
+        "BadKotlinWildcard.kt",
+        "BadTestHook.kt",
+      ]) {
+        assert.ok(
+          violations.some((v) => v.ruleId === "LP-SEC-005" && v.rel.endsWith(file)),
+          `Expected LP-SEC-005 violation for ${file}, got: ${JSON.stringify(violations)}`
+        );
+      }
+    }
+  );
+});
+
+test("LP-SEC-005 allows CSPRNG in production, comments, and test-only RNG fixtures in extension/tests and android/app/src/test", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "extension/src/good-csprng.ts",
+        `// Never use Math.random or test-rng here.\n/* Also avoid DeterministicRng */\nexport function good(): Uint8Array { return crypto.getRandomValues(new Uint8Array(16)); }\n`
+      );
+      writeFixtureFile(
+        root,
+        "extension/tests/test-rng.ts",
+        `export class DeterministicRng {}\nexport function withTestRng() { return Math.random(); }\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/GoodSecureRandom.kt",
+        `package com.localpass.app\nimport java.security.SecureRandom\nimport java.util.*\n// Never use java.util.Random or kotlin.random.Random or TestRng\nclass GoodSecureRandom { private val rng = SecureRandom() }\n`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/test/java/com/localpass/app/TestRng.kt",
+        `package com.localpass.app\nimport java.util.Random\nimport kotlin.random.Random as KRandom\nclass TestRng { val a = Random(1); val b = KRandom(2) }\n`
+      );
+    },
+    (root) => {
+      const violations = checkCsprngAndTestRngGuardrails(root);
+      assert.deepEqual(violations, []);
+    }
+  );
+});
+
+test("LP-SEC-005 passes on the real repository", () => {
+  const violations = checkCsprngAndTestRngGuardrails(REPO_ROOT);
   assert.deepEqual(violations, []);
 });
