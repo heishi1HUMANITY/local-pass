@@ -122,6 +122,8 @@ class ConformanceTraceBuilder(
 }
 
 object ConformanceTraceWriter {
+    private val initializedDirs = mutableSetOf<String>()
+
     fun resolveTraceDir(): File {
         val override = System.getProperty("localpass.conformance.traceDir")
         if (!override.isNullOrBlank()) {
@@ -138,10 +140,16 @@ object ConformanceTraceWriter {
         return File("build/conformance-traces")
     }
 
+    @Synchronized
     fun write(traceId: String, traceJson: JSONObject): File {
         val dir = resolveTraceDir()
         if (!dir.exists()) {
             dir.mkdirs()
+        }
+        val key = dir.canonicalPath
+        if (initializedDirs.add(key)) {
+            dir.listFiles { file -> file.isFile && file.name.endsWith(".json") }
+                ?.forEach { it.delete() }
         }
         val out = File(dir, "$traceId.json")
         out.writeText(traceJson.toString(2) + "\n", Charsets.UTF_8)
