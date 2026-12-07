@@ -67,6 +67,7 @@ internal fun GeneratedPasswordScreen(
         }
     }
 
+    val strings = LocalAppStrings.current
     val metadata = state.metadata
     val policy = state.policy
     val validation = state.policyValidation
@@ -78,32 +79,32 @@ internal fun GeneratedPasswordScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Generate strong password", style = MaterialTheme.typography.headlineMedium)
+        Text(strings.genTitle, style = MaterialTheme.typography.headlineMedium)
 
-        Text("Service", style = MaterialTheme.typography.labelMedium)
+        Text(strings.genServiceLabel, style = MaterialTheme.typography.labelMedium)
         Text("\u2068${metadata.origin.canonicalString}\u2069", fontFamily = FontFamily.Monospace)
         if (metadata.origin.idnWarning) {
             Text(
-                "Internationalized domain: the raw Punycode host is shown above.",
+                strings.genIdnWarning,
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall
             )
         }
 
-        Text("Account", style = MaterialTheme.typography.labelMedium)
+        Text(strings.genAccountLabel, style = MaterialTheme.typography.labelMedium)
         Text("\u2068${metadata.username}\u2069")
 
-        Text("Operation", style = MaterialTheme.typography.labelMedium)
+        Text(strings.genOperationLabel, style = MaterialTheme.typography.labelMedium)
         Text(
-            if (metadata.mode == VaultRepository.GeneratedWriteMode.CREATE) "Create login"
-            else "Replace password"
+            if (metadata.mode == VaultRepository.GeneratedWriteMode.CREATE) strings.genOpCreate
+            else strings.genOpReplace
         )
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        Text("Generated candidate", style = MaterialTheme.typography.titleMedium)
+        Text(strings.genCandidateTitle, style = MaterialTheme.typography.titleMedium)
         Text(
-            "Hold to reveal for up to 5 seconds. The draft expires automatically 60 seconds after first generation.",
+            strings.genCandidateDesc,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -127,9 +128,9 @@ internal fun GeneratedPasswordScreen(
                 enabled = state.hasCandidate && !state.usedInDraft && !state.biometricInProgress,
                 modifier = Modifier.weight(1f)
             ) {
-                Text(if (state.usedInDraft) "Using in draft" else "Use in this draft")
+                Text(if (state.usedInDraft) strings.genUsingInDraft else strings.genUseInDraft)
             }
-            OutlinedButton(
+            LocalPassOutlinedButton(
                 onClick = {
                     revealController.remask()
                     onRegenerate()
@@ -137,13 +138,13 @@ internal fun GeneratedPasswordScreen(
                 enabled = validation is PolicyValidationResult.Valid && !state.biometricInProgress,
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Regenerate")
+                Text(strings.genRegenerate)
             }
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        Text("Policy (${policy.length} characters)", style = MaterialTheme.typography.titleMedium)
+        Text(strings.genPolicyTitle(policy.length), style = MaterialTheme.typography.titleMedium)
         Slider(
             value = policy.length.toFloat(),
             onValueChange = { value ->
@@ -157,25 +158,25 @@ internal fun GeneratedPasswordScreen(
         )
 
         ClassPolicyRow(
-            label = "Uppercase (A-Z)",
+            label = strings.genUpperLabel,
             classPolicy = policy.uppercase,
             enabled = !state.biometricInProgress,
             onChange = { onPolicyChange(policy.copy(uppercase = it)) }
         )
         ClassPolicyRow(
-            label = "Lowercase (a-z)",
+            label = strings.genLowerLabel,
             classPolicy = policy.lowercase,
             enabled = !state.biometricInProgress,
             onChange = { onPolicyChange(policy.copy(lowercase = it)) }
         )
         ClassPolicyRow(
-            label = "Digits (0-9)",
+            label = strings.genDigitsLabel,
             classPolicy = policy.digits,
             enabled = !state.biometricInProgress,
             onChange = { onPolicyChange(policy.copy(digits = it)) }
         )
         ClassPolicyRow(
-            label = "Symbols (!@#...)",
+            label = strings.genSymbolsLabel,
             classPolicy = policy.symbols,
             enabled = !state.biometricInProgress,
             onChange = { onPolicyChange(policy.copy(symbols = it)) }
@@ -186,18 +187,18 @@ internal fun GeneratedPasswordScreen(
             onValueChange = { raw ->
                 onPolicyChange(policy.copy(excludedChars = PasswordGenerator.sanitizeExclusions(raw)))
             },
-            label = { Text("Exclude characters (visible ASCII)") },
+            label = { Text(strings.genExcludeLabel) },
             singleLine = true,
             enabled = !state.biometricInProgress,
             modifier = Modifier.fillMaxWidth()
         )
 
         val requiredSummary = buildList {
-            if (policy.uppercase.required) add("Uppercase")
-            if (policy.lowercase.required) add("Lowercase")
-            if (policy.digits.required) add("Digits")
-            if (policy.symbols.required) add("Symbols")
-        }.ifEmpty { listOf("None") }.joinToString(", ")
+            if (policy.uppercase.required) add(strings.genUpperLabel)
+            if (policy.lowercase.required) add(strings.genLowerLabel)
+            if (policy.digits.required) add(strings.genDigitsLabel)
+            if (policy.symbols.required) add(strings.genSymbolsLabel)
+        }.ifEmpty { listOf(strings.genNone) }.joinToString(", ")
 
         when (validation) {
             is PolicyValidationResult.Valid -> {
@@ -207,12 +208,12 @@ internal fun GeneratedPasswordScreen(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    "Required classes: $requiredSummary",
+                    "Required: $requiredSummary",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    "Active alphabet: ${String(validation.alphabet)}",
+                    "Alphabet: ${String(validation.alphabet)}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -230,7 +231,7 @@ internal fun GeneratedPasswordScreen(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
         Text(
-            "Saving updates the LocalPass vault on this phone.",
+            strings.genSaveNote,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -247,10 +248,10 @@ internal fun GeneratedPasswordScreen(
                 !state.biometricInProgress,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Save to LocalPass")
+            Text(strings.genSaveButton)
         }
 
-        OutlinedButton(
+        LocalPassOutlinedButton(
             onClick = {
                 revealController.remask()
                 onDiscard()
@@ -258,7 +259,7 @@ internal fun GeneratedPasswordScreen(
             enabled = !state.biometricInProgress,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Discard")
+            Text(strings.genDiscardButton)
         }
     }
 }
@@ -270,6 +271,7 @@ private fun ClassPolicyRow(
     enabled: Boolean,
     onChange: (CharacterClassPolicy) -> Unit,
 ) {
+    val strings = LocalAppStrings.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -277,7 +279,7 @@ private fun ClassPolicyRow(
     ) {
         Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Allow", style = MaterialTheme.typography.labelSmall)
+            Text(strings.genAllowLabel, style = MaterialTheme.typography.labelSmall)
             Switch(
                 checked = classPolicy.enabled,
                 enabled = enabled,
@@ -292,7 +294,7 @@ private fun ClassPolicyRow(
                     onChange(classPolicy.copy(required = req))
                 }
             )
-            Text("Req", style = MaterialTheme.typography.labelSmall)
+            Text(strings.genReqLabel, style = MaterialTheme.typography.labelSmall)
         }
     }
 }

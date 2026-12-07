@@ -7,8 +7,10 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -47,6 +49,40 @@ internal fun LocalPassButton(
             containerColor = colors.primary,
             disabledContainerColor = colors.surfaceVariant,
             contentColor = colors.onPrimary,
+            disabledContentColor = colors.onSurface.copy(alpha = 0.46f)
+        ),
+        content = content
+    )
+}
+
+@Composable
+internal fun LocalPassOutlinedButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    isDestructive: Boolean = false,
+    content: @Composable RowScope.() -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val shape = MaterialTheme.shapes.small
+    val borderColor = when {
+        !enabled -> colors.outlineVariant
+        isDestructive -> colors.error.copy(alpha = 0.55f)
+        else -> colors.outline
+    }
+    val textColor = when {
+        !enabled -> colors.onSurface.copy(alpha = 0.46f)
+        isDestructive -> colors.error
+        else -> colors.onSurface
+    }
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = shape,
+        modifier = modifier.heightIn(min = 48.dp),
+        border = BorderStroke(1.dp, borderColor),
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = textColor,
             disabledContentColor = colors.onSurface.copy(alpha = 0.46f)
         ),
         content = content

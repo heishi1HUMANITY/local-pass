@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,27 +18,43 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.ripple.RippleAlpha
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RippleConfiguration
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
@@ -50,6 +67,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.localpass.app.R
 
 private val Black = Color(0xFF111111)
@@ -148,13 +167,24 @@ private val LocalPassTypography = Typography(
     labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.25.sp)
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LocalPassTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
 ) {
+    val colors = if (darkTheme) LocalPassDark else LocalPassLight
+    val rippleConfig = RippleConfiguration(
+        color = colors.onSurface,
+        rippleAlpha = RippleAlpha(
+            draggedAlpha = 0.08f,
+            focusedAlpha = 0.0f,
+            hoveredAlpha = 0.04f,
+            pressedAlpha = 0.10f
+        )
+    )
     MaterialTheme(
-        colorScheme = if (darkTheme) LocalPassDark else LocalPassLight,
+        colorScheme = colors,
         typography = LocalPassTypography,
         shapes = Shapes(
             extraSmall = RoundedCornerShape(8.dp),
@@ -162,16 +192,11 @@ internal fun LocalPassTheme(
             medium = RoundedCornerShape(16.dp),
             large = RoundedCornerShape(14.dp),
             extraLarge = RoundedCornerShape(18.dp)
-        ),
-        content = content
-    )
+        )
+    ) {
+        CompositionLocalProvider(LocalRippleConfiguration provides rippleConfig, content = content)
+    }
 }
-
-private val destinations = listOf(
-    "Vault" to Icons.Outlined.Lock,
-    "Pair PC" to Icons.Outlined.QrCodeScanner,
-    "Backup" to Icons.Outlined.Inventory2
-)
 
 @Composable
 internal fun LocalPassScaffold(
@@ -180,6 +205,13 @@ internal fun LocalPassScaffold(
     content: @Composable () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val strings = LocalAppStrings.current
+    val destinations = listOf(
+        strings.navVault to Icons.Outlined.Lock,
+        strings.navDevices to Icons.Outlined.QrCodeScanner,
+        strings.navBackup to Icons.Outlined.Inventory2,
+        strings.navSettings to Icons.Outlined.Settings
+    )
     Scaffold(
         topBar = { LocalPassBrandBar(Modifier.statusBarsPadding()) },
         bottomBar = {
@@ -187,7 +219,7 @@ internal fun LocalPassScaffold(
                 HorizontalDivider(color = colors.outlineVariant)
                 Row(
                     Modifier.align(Alignment.CenterHorizontally).widthIn(max = 560.dp)
-                        .fillMaxWidth().padding(horizontal = 20.dp, vertical = 5.dp).selectableGroup(),
+                        .fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp).selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     destinations.forEachIndexed { index, (label, icon) ->
@@ -210,7 +242,7 @@ internal fun LocalPassScaffold(
                                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
                             ) {
                                 Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = foreground)
-                                    Text(label, style = MaterialTheme.typography.labelMedium, color = foreground)
+                                Text(label, style = MaterialTheme.typography.labelMedium, color = foreground, maxLines = 1)
                             }
                         }
                     }
@@ -265,19 +297,39 @@ internal fun FeatureSymbol(icon: ImageVector) {
 }
 
 @Composable
-internal fun Panel(content: @Composable ColumnScope.() -> Unit) {
+internal fun Panel(
+    onClick: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
     val colors = MaterialTheme.colorScheme
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
-        color = colors.surface,
-        border = BorderStroke(1.dp, colors.outlineVariant)
-    ) {
-        Column(
-            Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            content = content
-        )
+    val border = BorderStroke(1.dp, colors.outlineVariant)
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = colors.surface,
+            border = border
+        ) {
+            Column(
+                Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                content = content
+            )
+        }
+    } else {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = colors.surface,
+            border = border
+        ) {
+            Column(
+                Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                content = content
+            )
+        }
     }
 }
 
@@ -310,7 +362,22 @@ internal fun FeaturePanel(
             border = BorderStroke(1.dp, colors.outlineVariant)
         ) {
             Column(
-                Modifier.padding(horizontal = 18.dp, vertical = 19.dp),
+                Modifier
+                    .drawBehind {
+                        val stepPx = 12.dp.toPx()
+                        val dotRadius = 0.9.dp.toPx()
+                        val dotColor = Color(0xFFF4F4F4).copy(alpha = 0.11f)
+                        var x = stepPx / 2f
+                        while (x < size.width) {
+                            var y = stepPx / 2f
+                            while (y < size.height) {
+                                drawCircle(color = dotColor, radius = dotRadius, center = Offset(x, y))
+                                y += stepPx
+                            }
+                            x += stepPx
+                        }
+                    }
+                    .padding(horizontal = 18.dp, vertical = 19.dp),
                 verticalArrangement = Arrangement.spacedBy(13.dp)
             ) {
                 Row(
@@ -335,4 +402,195 @@ internal fun FeaturePanel(
             }
         }
     }
+}
+
+@Composable
+internal fun BackButtonRow(onBack: () -> Unit, modifier: Modifier = Modifier) {
+    val strings = LocalAppStrings.current
+    Row(
+        modifier = modifier
+            .clip(MaterialTheme.shapes.small)
+            .clickable(
+                role = Role.Button,
+                onClick = onBack
+            )
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            Icons.AutoMirrored.Outlined.ArrowBack,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.secondary
+        )
+        Text(
+            strings.back,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.secondary
+        )
+    }
+}
+
+@Composable
+internal fun LocalPassSegmentedControl(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.small,
+        color = colors.background,
+        border = BorderStroke(1.dp, colors.outlineVariant)
+    ) {
+        Row(
+            modifier = Modifier.padding(4.dp).selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEachIndexed { index, label ->
+                val selected = index == selectedIndex
+                Surface(
+                    modifier = Modifier.weight(1f),
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = if (selected) colors.secondaryContainer else Color.Transparent
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .selectable(selected = selected, role = Role.Tab, onClick = { onSelect(index) })
+                            .heightIn(min = 38.dp)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) colors.primary else colors.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun LocalPassConfirmDialog(
+    title: String,
+    description: String,
+    targetDetail: String? = null,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val strings = LocalAppStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        shape = MaterialTheme.shapes.extraLarge,
+        title = { Text(title, style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(description, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                if (!targetDetail.isNullOrBlank()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.small,
+                        color = colors.background,
+                        border = BorderStroke(1.dp, colors.outlineVariant)
+                    ) {
+                        Text(
+                            targetDetail,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            OutlinedButton(
+                onClick = onConfirm,
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(1.dp, colors.error),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.errorContainer,
+                    contentColor = colors.onErrorContainer
+                )
+            ) {
+                Text(confirmLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(strings.cancel)
+            }
+        },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
+    )
+}
+
+@Composable
+internal fun <T> LocalPassSelectionDialog(
+    title: String,
+    options: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val strings = LocalAppStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        shape = MaterialTheme.shapes.extraLarge,
+        title = { Text(title, style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                options.forEach { (value, label) ->
+                    val active = value == selected
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable { onSelect(value) },
+                        shape = MaterialTheme.shapes.small,
+                        color = if (active) colors.secondaryContainer else colors.background,
+                        border = BorderStroke(1.dp, if (active) colors.secondary else colors.outlineVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.onSurface
+                            )
+                            if (active) {
+                                Icon(
+                                    Icons.Outlined.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = colors.secondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(strings.cancel)
+            }
+        },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
+    )
 }

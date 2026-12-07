@@ -20,34 +20,35 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -65,6 +66,8 @@ import com.localpass.app.vault.PendingPairingHandshake
 import java.util.Base64
 import java.util.concurrent.Executors
 
+internal enum class DevicesSubpage { HUB, SCAN_QR, DETAIL }
+
 /**
  * QR code pairing screen using CameraX + ZXing, displaying the 6-digit SAS
  * for out-of-band confirmation before trusting the PC static key.
@@ -80,8 +83,11 @@ fun QrPairingScreen(
     onRemovePc: (String) -> Unit,
     savePeerKeys: Set<String> = emptySet(),
     onSetPeerSaveGrant: (pcId: String, enabled: Boolean) -> Unit = { _, _ -> },
+    startInScan: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
+    val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -89,78 +95,99 @@ fun QrPairingScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
-    var scanningActive by remember { mutableStateOf(false) }
+    var subpage by remember(startInScan) {
+        mutableStateOf(if (startInScan) DevicesSubpage.SCAN_QR else DevicesSubpage.HUB)
+    }
+    var selectedPcId by remember { mutableStateOf<String?>(null) }
+    var scanningActive by remember(startInScan) { mutableStateOf(startInScan && hasCameraPermission) }
     var manualInputVisible by remember { mutableStateOf(false) }
     var manualJson by remember { mutableStateOf("") }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(pendingHandshake, pairingStatus) {
-        if (pendingHandshake != null || pairingStatus != null) listState.scrollToItem(0)
-    }
+    var pendingUnpairPc by remember { mutableStateOf<PairedPcRecord?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
-        if (granted) scanningActive = true
+        if (granted) {
+            scanningActive = true
+            subpage = DevicesSubpage.SCAN_QR
+        }
     }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        state = listState,
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        if (pairingStatus != null) item { StatusNote(pairingStatus) }
-        if (pendingHandshake != null) {
-            item {
-                Panel {
-                    Text("Verify the pairing code", style = MaterialTheme.typography.headlineSmall)
-                    Text(
-                        "Check that ‘${pendingHandshake.qrPayload.pcName}’ shows the same six digits.",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Text(
-                        text = pendingHandshake.sas.chunked(3).joinToString(" "),
-                        style = MaterialTheme.typography.displaySmall,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+    if (pendingHandshake != null) {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (pairingStatus != null) StatusNote(pairingStatus)
+            Panel {
+                Text(strings.verifySasTitle, style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    strings.verifySasDesc(pendingHandshake.qrPayload.pcName),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    text = pendingHandshake.sas.chunked(3).joinToString(" "),
+                    style = MaterialTheme.typography.displaySmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.primary
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LocalPassButton(
-                        onClick = { onConfirmSas(pendingHandshake) },
+                        onClick = {
+                            subpage = DevicesSubpage.HUB
+                            onConfirmSas(pendingHandshake)
+                        },
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text("Confirm match") }
-                    OutlinedButton(
-                        shape = MaterialTheme.shapes.extraSmall,
-                        onClick = onCancelSas,
+                    ) { Text(strings.confirmMatch) }
+                    LocalPassOutlinedButton(
+                        onClick = {
+                            subpage = DevicesSubpage.HUB
+                            onCancelSas()
+                        },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Mismatch / Cancel")
+                        Text(strings.mismatchCancel)
                     }
                 }
             }
-        } else {
-            item {
-                FeaturePanel(
-                    title = "Pair a PC",
-                    description = "Open the LocalPass browser extension on your PC and display its pairing QR code.",
-                    artwork = { FeatureSymbol(Icons.Outlined.QrCodeScanner) }
-                ) {
+        }
+        return
+    }
+
+    when (subpage) {
+        DevicesSubpage.SCAN_QR -> {
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                BackButtonRow(onBack = {
+                    scanningActive = false
+                    subpage = DevicesSubpage.HUB
+                })
+                if (pairingStatus != null) StatusNote(pairingStatus)
+                Text(strings.scanPairingQr, style = MaterialTheme.typography.headlineMedium)
+                Panel {
                     if (scanningActive && hasCameraPermission) {
                         QrCameraPreview(
                             onCodeDetected = { raw ->
                                 scanningActive = false
                                 onQrScanned(raw)
                             },
-                            modifier = Modifier.fillMaxWidth().height(218.dp).clip(MaterialTheme.shapes.medium)
+                            modifier = Modifier.fillMaxWidth().height(230.dp).clip(MaterialTheme.shapes.medium)
                         )
-                        OutlinedButton(
-                            shape = MaterialTheme.shapes.extraSmall,
+                        LocalPassOutlinedButton(
                             onClick = { scanningActive = false },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Stop camera")
+                            Text(strings.stopCamera)
                         }
                     } else {
                         LocalPassButton(
@@ -172,19 +199,17 @@ fun QrPairingScreen(
                         ) {
                             Icon(Icons.Outlined.QrCodeScanner, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Scan pairing QR code")
+                            Text(strings.scanPairingQr)
                         }
                     }
                 }
-            }
-            item {
-                Panel {
-                    Text("Pair manually", style = MaterialTheme.typography.titleMedium)
-                    if (manualInputVisible) {
+                if (manualInputVisible) {
+                    Panel {
+                        Text(strings.pairManually, style = MaterialTheme.typography.titleMedium)
                         OutlinedTextField(
                             value = manualJson,
                             onValueChange = { manualJson = it },
-                            label = { Text("Pairing JSON") },
+                            label = { Text(strings.pairingJsonLabel) },
                             maxLines = 3,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -192,67 +217,158 @@ fun QrPairingScreen(
                             onClick = { onQrScanned(manualJson.trim()) },
                             enabled = manualJson.isNotBlank(),
                             modifier = Modifier.fillMaxWidth()
-                        ) { Text("Pair from JSON") }
-                    } else {
-                        Text(
-                            "Use the pairing JSON from the extension.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedButton(
-                            shape = MaterialTheme.shapes.extraSmall,
-                            onClick = { manualInputVisible = true }
-                        ) {
-                            Text("Enter pairing JSON")
-                        }
+                        ) { Text(strings.pairFromJson) }
+                    }
+                } else {
+                    TextButton(
+                        onClick = { manualInputVisible = true },
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    ) {
+                        Text(strings.enterPairingJson)
                     }
                 }
             }
         }
 
-        item { Text("Paired devices (${pairedPcs.size})", style = MaterialTheme.typography.titleLarge) }
-        if (pairedPcs.isEmpty()) item {
-            Panel { Text("No PCs paired yet.", style = MaterialTheme.typography.bodyMedium) }
-        }
-        items(pairedPcs, key = { it.pcId }) { pc ->
-            val key = remember(pc.pcId, pc.pcPub) { Base64.getEncoder().encodeToString(pc.pcPub) }
-            val saveAllowed = key in savePeerKeys
-            Panel {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconTile(Icons.Outlined.Laptop)
-                    Column(Modifier.weight(1f)) {
-                        Text(pc.pcName, style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            pc.pcId,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(onClick = { onRemovePc(pc.pcId) }) {
-                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Unpair PC")
-                    }
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    modifier = Modifier.fillMaxWidth()
-                        .toggleable(value = saveAllowed, role = Role.Switch, onValueChange = { onSetPeerSaveGrant(pc.pcId, it) })
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+        DevicesSubpage.DETAIL -> {
+            val pc = pairedPcs.firstOrNull { it.pcId == selectedPcId }
+            if (pc == null) {
+                subpage = DevicesSubpage.HUB
+            } else {
+                val key = remember(pc.pcId, pc.pcPub) { Base64.getEncoder().encodeToString(pc.pcPub) }
+                val saveAllowed = key in savePeerKeys
+                Column(
+                    modifier = modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Allow password saving", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "Let this PC propose passwords for you to review.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    BackButtonRow(onBack = { subpage = DevicesSubpage.HUB })
+                    if (pairingStatus != null) StatusNote(pairingStatus)
+                    Text(pc.pcName, style = MaterialTheme.typography.headlineMedium)
+                    Panel {
+                        Text("PC ID", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                        Text(pc.pcId, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                        HorizontalDivider(color = colors.outlineVariant)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .toggleable(
+                                    value = saveAllowed,
+                                    role = Role.Switch,
+                                    onValueChange = { onSetPeerSaveGrant(pc.pcId, it) }
+                                )
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(strings.allowPasswordSaving, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    strings.allowPasswordSavingDesc,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant
+                                )
+                            }
+                            Switch(checked = saveAllowed, onCheckedChange = null)
+                        }
                     }
-                    Switch(checked = saveAllowed, onCheckedChange = null)
+                    LocalPassOutlinedButton(
+                        onClick = { pendingUnpairPc = pc },
+                        isDestructive = true,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(strings.unpairPc)
+                    }
                 }
             }
         }
+
+        DevicesSubpage.HUB -> {
+            LazyColumn(
+                modifier = modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (pairingStatus != null) item { StatusNote(pairingStatus) }
+                item {
+                    FeaturePanel(
+                        title = strings.pairPcTitle,
+                        description = strings.pairPcDesc,
+                        artwork = { FeatureSymbol(Icons.Outlined.QrCodeScanner) }
+                    ) {
+                        LocalPassButton(
+                            onClick = {
+                                if (hasCameraPermission) scanningActive = true
+                                subpage = DevicesSubpage.SCAN_QR
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Outlined.QrCodeScanner, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(strings.scanPairingQr)
+                        }
+                    }
+                }
+                item {
+                    Text(strings.pairedDevicesCount(pairedPcs.size), style = MaterialTheme.typography.titleLarge)
+                }
+                if (pairedPcs.isEmpty()) {
+                    item {
+                        Panel { Text(strings.noPcsPaired, style = MaterialTheme.typography.bodyMedium) }
+                    }
+                }
+                items(pairedPcs, key = { it.pcId }) { pc ->
+                    val key = remember(pc.pcId, pc.pcPub) { Base64.getEncoder().encodeToString(pc.pcPub) }
+                    val saveAllowed = key in savePeerKeys
+                    Panel(onClick = {
+                        selectedPcId = pc.pcId
+                        subpage = DevicesSubpage.DETAIL
+                    }) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconTile(Icons.Outlined.Laptop)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(pc.pcName, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "${pc.pcId} · ${if (saveAllowed) strings.saveAllowed else strings.fillOnly}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = colors.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                                tint = colors.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingUnpairPc?.let { pc ->
+        LocalPassConfirmDialog(
+            title = strings.unpairPcTitle,
+            description = strings.unpairPcDesc,
+            targetDetail = "${pc.pcName} (${pc.pcId})",
+            confirmLabel = strings.unpairPc,
+            onConfirm = {
+                pendingUnpairPc = null
+                onRemovePc(pc.pcId)
+                subpage = DevicesSubpage.HUB
+            },
+            onDismiss = { pendingUnpairPc = null }
+        )
     }
 }
 

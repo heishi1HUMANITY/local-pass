@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,21 +52,28 @@ import com.localpass.app.save.SaveReviewMode
 import com.localpass.app.save.SaveReviewScreen
 import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.security.SensitiveWindow
+import com.localpass.app.ui.AppLanguage
+import com.localpass.app.ui.AppPreferences
 import com.localpass.app.ui.ApprovalGateScreen
 import com.localpass.app.ui.BackupRestoreScreen
 import com.localpass.app.ui.GeneratedPasswordScreen
+import com.localpass.app.ui.LocalAppStrings
 import com.localpass.app.ui.LocalPassScaffold
 import com.localpass.app.ui.LocalPassTheme
+import com.localpass.app.ui.OnboardingScreen
 import com.localpass.app.ui.PasswordHistoryDialog
 import com.localpass.app.ui.PasswordHistoryItem
 import com.localpass.app.ui.PendingSaveItem
 import com.localpass.app.ui.QrPairingScreen
+import com.localpass.app.ui.SettingsScreen
 import com.localpass.app.ui.VaultRecoveryDialog
 import com.localpass.app.ui.VaultScreen
+import com.localpass.app.ui.stringsFor
 import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PendingPairingHandshake
 import com.localpass.app.vault.VaultEntryMetadata
 import com.localpass.app.vault.VaultRepository
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.UUID
@@ -142,6 +150,10 @@ class MainActivity : FragmentActivity() {
     private var recoveryFileUri by mutableStateOf<Uri?>(null)
     private var recoveryGeneration: Long? = null
 
+    private lateinit var uiPrefs: AppPreferences
+    private var appLanguage by mutableStateOf(AppLanguage.EN)
+    private var showOnboarding by mutableStateOf(false)
+    private var startDevicesInScan by mutableStateOf(false)
     private var activeTab by mutableIntStateOf(0)
     private var pairedPcs by mutableStateOf<List<PairedPcRecord>>(emptyList())
     private var pendingPairing by mutableStateOf<PendingPairingHandshake?>(null)
@@ -172,6 +184,15 @@ class MainActivity : FragmentActivity() {
         window.decorView.filterTouchesWhenObscured = true
 
         pairedPcs = pairingStore.listPairedPcs()
+        uiPrefs = AppPreferences(File(filesDir, "ui_prefs.json"))
+        appLanguage = uiPrefs.loadLanguage()
+        if (savedInstanceState != null) {
+            showOnboarding = savedInstanceState.getBoolean(KEY_SHOW_ONBOARDING, false)
+            activeTab = savedInstanceState.getInt(KEY_ACTIVE_TAB, 0)
+            startDevicesInScan = savedInstanceState.getBoolean(KEY_START_DEVICES_SCAN, false)
+        } else {
+            showOnboarding = !vaultRepository.isInitialized() && !uiPrefs.isOnboardingCompleted()
+        }
 
         lifecycleScope.launch {
             model.reviewClosed.collect { closedId ->
@@ -193,7 +214,8 @@ class MainActivity : FragmentActivity() {
         }
 
         setContent {
-            LocalPassTheme {
+            CompositionLocalProvider(LocalAppStrings provides stringsFor(appLanguage)) {
+                LocalPassTheme {
                 val approval by model.pendingApproval.collectAsStateWithLifecycle()
                 val vault by model.vault.collectAsStateWithLifecycle()
                 val settings by model.settings.collectAsStateWithLifecycle()
@@ -217,9 +239,10 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                     accountSelection?.takeIf { it.session === activeApproval }?.let { selection ->
+                        val dialogStrings = LocalAppStrings.current
                         AlertDialog(
                             onDismissRequest = { selection.selected.complete(null) },
-                            title = { Text("Select an account") },
+                            title = { Text(dialogStrings.selectAccountTitle) },
                             text = {
                                 Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
                                     selection.entries.forEachIndexed { index, entry ->
@@ -230,7 +253,7 @@ class MainActivity : FragmentActivity() {
                                 }
                             },
                             confirmButton = {
-                                TextButton(onClick = { selection.selected.complete(null) }) { Text("Cancel") }
+                                TextButton(onClick = { selection.selected.complete(null) }) { Text(dialogStrings.cancel) }
                             },
                             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
                         )
@@ -270,115 +293,176 @@ class MainActivity : FragmentActivity() {
                         onSaveWithBiometric = { saveGeneratedPassword(draft) }
                     )
                 } else {
-                    LocalPassScaffold(activeTab, onSelectTab = { activeTab = it }) {
-                        when (activeTab) {
-                            0 -> VaultScreen(
-                                isInitialized = vault.initialized,
-                                isUnlocked = vault.unlocked,
-                                isStrongBoxBacked = vault.strongBox,
-                                entries = vault.entries,
-                                statusMessage = statusMessage,
-                                onUnlockVault = { triggerVaultUnlockOrInit() },
-                                vaultOperationInProgress = vaultOperationInProgress,
-                                onRecoverVault = recoverableWrap?.let {
-                                    { recoveryGeneration = vaultRepository.currentGeneration(); recoveryFilePicker.launch(arrayOf("*/*")) }
-                                },
-                                onLockVault = {
-                                    closeHistorySession()
-                                    runtime.lockVault()
-                                    statusMessage = "Vault locked."
-                                },
-                                currentGeneration = vaultRepository::currentGeneration,
-                                onAddEntry = { origin, user, pass, totp, sub, generation ->
-                                    runCatching {
-                                        vaultRepository.addOrUpdateEntry(
-                                            rawOrigin = origin,
-                                            username = user,
-                                            secret = pass,
-                                            totpSecret = totp,
-                                            allowSubdomains = sub,
-                                            allowDevLocalhost = settings.allowDevLocalhost,
-                                            expectedGeneration = generation
-                                        )
-                                    }.onSuccess {
+                    if (showOnboarding) {
+                        OnboardingScreen(
+                            isVaultInitialized = vault.initialized,
+                            pairedPcCount = pairedPcs.size,
+                            vaultOperationInProgress = vaultOperationInProgress,
+                            statusMessage = statusMessage,
+                            onCreateVault = { triggerVaultUnlockOrInit() },
+                            onRecoverVault = recoverableWrap?.let {
+                                { recoveryGeneration = vaultRepository.currentGeneration(); recoveryFilePicker.launch(arrayOf("*/*")) }
+                            },
+                            onPairPcNow = {
+                                uiPrefs.setOnboardingCompleted(true)
+                                showOnboarding = false
+                                startDevicesInScan = true
+                                activeTab = 1
+                            },
+                            onEnableAutofill = ::enableNativeAutofill,
+                            onFinish = {
+                                uiPrefs.setOnboardingCompleted(true)
+                                showOnboarding = false
+                                activeTab = 0
+                            }
+                        )
+                    } else {
+                        LocalPassScaffold(activeTab, onSelectTab = {
+                            if (it != 1) startDevicesInScan = false
+                            activeTab = it
+                        }) {
+                            when (activeTab) {
+                                0 -> VaultScreen(
+                                    isInitialized = vault.initialized,
+                                    isUnlocked = vault.unlocked,
+                                    isStrongBoxBacked = vault.strongBox,
+                                    entries = vault.entries,
+                                    statusMessage = statusMessage,
+                                    onUnlockVault = { triggerVaultUnlockOrInit() },
+                                    vaultOperationInProgress = vaultOperationInProgress,
+                                    onRecoverVault = recoverableWrap?.let {
+                                        { recoveryGeneration = vaultRepository.currentGeneration(); recoveryFilePicker.launch(arrayOf("*/*")) }
+                                    },
+                                    onLockVault = {
+                                        closeHistorySession()
+                                        runtime.lockVault()
+                                        statusMessage = "Vault locked."
+                                    },
+                                    currentGeneration = vaultRepository::currentGeneration,
+                                    onAddEntry = { origin, user, pass, totp, sub, generation ->
+                                        val result = runCatching {
+                                            vaultRepository.addOrUpdateEntry(
+                                                rawOrigin = origin,
+                                                username = user,
+                                                secret = pass,
+                                                totpSecret = totp,
+                                                allowSubdomains = sub,
+                                                allowDevLocalhost = settings.allowDevLocalhost,
+                                                expectedGeneration = generation
+                                            )
+                                        }.onSuccess {
+                                            runtime.refreshVault()
+                                            statusMessage = "Saved ${it.canonicalOrigin}"
+                                        }.onFailure {
+                                            statusMessage = "Failed: ${it.message}"
+                                        }
+                                        result.isSuccess
+                                    },
+                                    onBindEntry = { entryId -> chooseNativeApp(entryId, vault.generation) },
+                                    onDeleteEntry = { entryId ->
+                                        runCatching { vaultRepository.deleteEntry(entryId, vault.generation) }
+                                            .onFailure { statusMessage = "Vault changed; review the updated entries." }
                                         runtime.refreshVault()
-                                        statusMessage = "Saved ${it.canonicalOrigin}"
-                                    }.onFailure {
-                                        statusMessage = "Failed: ${it.message}"
-                                    }
-                                },
-                                backgroundListening = settings.backgroundListening,
-                                experimentalBle = settings.experimentalBle,
-                                allowDevLocalhost = settings.allowDevLocalhost,
-                                onSetBackgroundListening = ::setBackgroundListening,
-                                onSetExperimentalBle = ::setExperimentalBle,
-                                onSetDevLocalhost = runtime::setDevLocalhost,
-                                onEnableAutofill = ::enableNativeAutofill,
-                                onBindEntry = { entryId -> chooseNativeApp(entryId, vault.generation) },
-                                onDeleteEntry = { entryId ->
-                                    runCatching { vaultRepository.deleteEntry(entryId, vault.generation) }
-                                        .onFailure { statusMessage = "Vault changed; review the updated entries." }
-                                    runtime.refreshVault()
-                                },
-                                pendingSaves = pendingSaves.map { PendingSaveItem(toHex(it.operationId), it.source) },
-                                pcSaveEnabled = savePolicy.pcEnabled,
-                                browserSaveEnabled = savePolicy.browserEnabled,
-                                onSetPcSaveEnabled = { enabled -> updateSavePolicyUi { runtime.setPcSaveEnabled(enabled) } },
-                                onSetBrowserSaveEnabled = { enabled -> updateSavePolicyUi { runtime.setBrowserSaveEnabled(enabled) } },
-                                onReviewPendingSave = ::startRemoteSaveReview,
-                                onDismissPendingSave = ::dismissPendingSave,
-                                onEditEntry = ::editVaultEntry,
-                                onOpenPasswordHistory = ::openPasswordHistory,
-                                onOpenGeneratedPassword = ::openGeneratedPassword
-                            )
+                                    },
+                                    pendingSaves = pendingSaves.map { PendingSaveItem(toHex(it.operationId), it.source) },
+                                    onReviewPendingSave = ::startRemoteSaveReview,
+                                    onDismissPendingSave = ::dismissPendingSave,
+                                    onEditEntry = ::editVaultEntry,
+                                    onOpenPasswordHistory = ::openPasswordHistory,
+                                    onOpenGeneratedPassword = ::openGeneratedPassword
+                                )
 
-                            1 -> QrPairingScreen(
-                                pairedPcs = pairedPcs,
-                                pendingHandshake = pendingPairing,
-                                pairingStatus = pairingStatus,
-                                onQrScanned = { json -> startQrPairing(json) },
-                                onConfirmSas = { pending -> finishQrPairing(pending, true) },
-                                onCancelSas = { pendingPairing?.let { finishQrPairing(it, false) } },
-                                onRemovePc = { pcId ->
-                                    runCatching { runtime.removePairedPc(pcId) }
-                                        .onFailure { statusMessage = "Could not remove the paired PC." }
-                                    pairedPcs = pairingStore.listPairedPcs()
-                                },
-                                savePeerKeys = savePolicy.peerKeys,
-                                onSetPeerSaveGrant = { pcId, enabled ->
-                                    runCatching { runtime.setPeerSaveGrant(pcId, enabled) }
-                                        .onSuccess {
-                                            pairingStatus = if (enabled) {
-                                                "Password saving enabled for this PC."
-                                            } else {
-                                                "Password saving disabled for this PC."
+                                1 -> QrPairingScreen(
+                                    pairedPcs = pairedPcs,
+                                    pendingHandshake = pendingPairing,
+                                    pairingStatus = pairingStatus,
+                                    onQrScanned = { json -> startQrPairing(json) },
+                                    onConfirmSas = { pending -> finishQrPairing(pending, true) },
+                                    onCancelSas = { pendingPairing?.let { finishQrPairing(it, false) } },
+                                    onRemovePc = { pcId ->
+                                        runCatching { runtime.removePairedPc(pcId) }
+                                            .onFailure { pairingStatus = "Could not remove the paired PC." }
+                                        pairedPcs = pairingStore.listPairedPcs()
+                                    },
+                                    savePeerKeys = savePolicy.peerKeys,
+                                    onSetPeerSaveGrant = { pcId, enabled ->
+                                        runCatching { runtime.setPeerSaveGrant(pcId, enabled) }
+                                            .onSuccess {
+                                                pairingStatus = if (enabled) {
+                                                    "Password saving enabled for this PC."
+                                                } else {
+                                                    "Password saving disabled for this PC."
+                                                }
                                             }
-                                        }
-                                        .onFailure { error ->
-                                            pairingStatus = formatSavePolicyError(error)
-                                        }
-                                }
-                            )
+                                            .onFailure { error ->
+                                                pairingStatus = formatSavePolicyError(error)
+                                            }
+                                    },
+                                    startInScan = startDevicesInScan
+                                )
 
-                            2 -> BackupRestoreScreen(
-                                vault = model.vault,
-                                statusMessage = statusMessage,
-                                onFilePickerActive = { active ->
-                                    pickingBackupFile = active
-                                    if (!active && !runtime.visible) runtime.lockVault()
+                                2 -> BackupRestoreScreen(
+                                    vault = model.vault,
+                                    statusMessage = statusMessage,
+                                    onFilePickerActive = { active ->
+                                        pickingBackupFile = active
+                                        if (!active && !runtime.visible) runtime.lockVault()
+                                    },
+                                    onExportBackupBytes = { recoveryKey, passphrase ->
+                                        val snapshot = vaultRepository.exportSnapshot()
+                                        BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase)
+                                    },
+                                    currentGeneration = vaultRepository::currentGeneration,
+                                    onImportBackupBytes = { bytes, recoveryKey, passphrase, merge, generation ->
+                                        val snapshot = BackupCrypto.restoreBackup(bytes, recoveryKey, passphrase)
+                                        val count = vaultRepository.importSnapshot(snapshot, merge, generation)
+                                        runtime.refreshVault()
+                                        count
+                                    },
+                                    onStatusMessage = { msg -> statusMessage = msg },
+                                    onGoToVault = { activeTab = 0 }
+                                )
+
+                                3 -> SettingsScreen(
+                                    language = appLanguage,
+                                    onSelectLanguage = { chosen ->
+                                        appLanguage = chosen
+                                        uiPrefs.saveLanguage(chosen)
+                                    },
+                                    backgroundListening = settings.backgroundListening,
+                                    pcSaveEnabled = savePolicy.pcEnabled,
+                                    browserSaveEnabled = savePolicy.browserEnabled,
+                                    experimentalBle = settings.experimentalBle,
+                                    allowDevLocalhost = settings.allowDevLocalhost,
+                                    onSetBackgroundListening = ::setBackgroundListening,
+                                    onSetPcSaveEnabled = { enabled -> updateSavePolicyUi { runtime.setPcSaveEnabled(enabled) } },
+                                    onSetBrowserSaveEnabled = { enabled -> updateSavePolicyUi { runtime.setBrowserSaveEnabled(enabled) } },
+                                    onSetExperimentalBle = ::setExperimentalBle,
+                                    onSetDevLocalhost = runtime::setDevLocalhost,
+                                    onEnableAutofill = ::enableNativeAutofill,
+                                    onReplayTutorial = { showOnboarding = true },
+                                    statusMessage = statusMessage
+                                )
+                            }
+                        }
+                        historySession?.let { session ->
+                            PasswordHistoryDialog(
+                                origin = session.entry.canonicalOrigin,
+                                username = session.entry.username,
+                                items = session.items,
+                                busy = historyBusy,
+                                onRestore = { item ->
+                                    val action = if (item.pinned) {
+                                        VaultRepository.RecoveryAction.RestorePinned
+                                    } else {
+                                        VaultRepository.RecoveryAction.RestoreRecent(item.recentIndex ?: 0)
+                                    }
+                                    runHistoryMutation(session, action, "Restore Previous Password")
                                 },
-                                onExportBackupBytes = { recoveryKey, passphrase ->
-                                    val snapshot = vaultRepository.exportSnapshot()
-                                    BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase)
+                                onResetHistory = {
+                                    runHistoryMutation(session, VaultRepository.RecoveryAction.ResetHistory, "Reset Password History")
                                 },
-                                currentGeneration = vaultRepository::currentGeneration,
-                                onImportBackupBytes = { bytes, recoveryKey, passphrase, merge, generation ->
-                                    val snapshot = BackupCrypto.restoreBackup(bytes, recoveryKey, passphrase)
-                                    val count = vaultRepository.importSnapshot(snapshot, merge, generation)
-                                    runtime.refreshVault()
-                                    count
-                                },
-                                onStatusMessage = { msg -> statusMessage = msg }
+                                onDismiss = { closeHistorySession() }
                             )
                         }
                     }
@@ -388,27 +472,8 @@ class MainActivity : FragmentActivity() {
                             onRestore = { keyText, passphrase -> recoverVault(uri, keyText, passphrase) }
                         )
                     }
-                    historySession?.let { session ->
-                        PasswordHistoryDialog(
-                            origin = session.entry.canonicalOrigin,
-                            username = session.entry.username,
-                            items = session.items,
-                            busy = historyBusy,
-                            onRestore = { item ->
-                                val action = if (item.pinned) {
-                                    VaultRepository.RecoveryAction.RestorePinned
-                                } else {
-                                    VaultRepository.RecoveryAction.RestoreRecent(item.recentIndex ?: 0)
-                                }
-                                runHistoryMutation(session, action, "Restore Previous Password")
-                            },
-                            onResetHistory = {
-                                runHistoryMutation(session, VaultRepository.RecoveryAction.ResetHistory, "Reset Password History")
-                            },
-                            onDismiss = { closeHistorySession() }
-                        )
-                    }
                 }
+            }
             }
         }
     }
@@ -557,8 +622,8 @@ class MainActivity : FragmentActivity() {
         clearTotp: Boolean,
         allowSubdomains: Boolean,
         generation: Long
-    ) {
-        runCatching {
+    ): Boolean {
+        val result = runCatching {
             vaultRepository.withWriterAuthority {
                 check(vaultRepository.currentGeneration() == generation) { "Vault draft is stale" }
                 val existing = if (newPassword == null || (!clearTotp && newTotp == null)) {
@@ -588,6 +653,7 @@ class MainActivity : FragmentActivity() {
         }.onFailure {
             statusMessage = "Failed: ${it.message}"
         }
+        return result.isSuccess
     }
 
     private fun openPasswordHistory(entry: VaultEntryMetadata) {
@@ -1085,6 +1151,8 @@ class MainActivity : FragmentActivity() {
             } finally {
                 if (installed) {
                     recoverableWrap = null
+                    uiPrefs.setOnboardingCompleted(true)
+                    showOnboarding = false
                     runtime.refreshVault()
                 } else if (!uncertain) {
                     runCatching { key.deleteDeviceKek() }
@@ -1297,5 +1365,18 @@ class MainActivity : FragmentActivity() {
         closeHistorySession()
         pendingPairing?.close()
         super.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_SHOW_ONBOARDING, showOnboarding)
+        outState.putInt(KEY_ACTIVE_TAB, activeTab)
+        outState.putBoolean(KEY_START_DEVICES_SCAN, startDevicesInScan)
+    }
+
+    private companion object {
+        const val KEY_SHOW_ONBOARDING = "localpass.showOnboarding"
+        const val KEY_ACTIVE_TAB = "localpass.activeTab"
+        const val KEY_START_DEVICES_SCAN = "localpass.startDevicesInScan"
     }
 }
