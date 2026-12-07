@@ -196,11 +196,11 @@ impl BigUint {
         let n = self.limbs.len().max(other.limbs.len());
         self.limbs.resize(n, 0);
         let mut carry: u128 = 0;
-        for i in 0..n {
-            let a = u128::from(self.limbs[i]);
+        for (i, limb) in self.limbs.iter_mut().enumerate() {
+            let a = u128::from(*limb);
             let b = u128::from(other.limbs.get(i).copied().unwrap_or(0));
             let sum = a + b + carry;
-            self.limbs[i] = sum as u64;
+            *limb = sum as u64;
             carry = sum >> 64;
         }
         if carry > 0 {
@@ -544,7 +544,7 @@ fn generate_with_source(
 
     for _attempt in 0..MAX_WORD_ATTEMPTS {
         let mut seen_mask = 0u8;
-        for pos in 0..length {
+        for slot in word_bytes.iter_mut() {
             let mut mapped = None;
             for _draw in 0..MAX_BYTE_DRAWS_PER_POSITION {
                 let byte = next_random_byte();
@@ -559,7 +559,7 @@ fn generate_with_source(
                 ));
             };
             let ch_byte = alphabet[idx];
-            word_bytes[pos] = ch_byte;
+            *slot = ch_byte;
             if let Some(cls) = classify_ascii_byte(ch_byte) {
                 seen_mask |= 1u8 << class_index(cls);
             }
