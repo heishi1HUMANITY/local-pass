@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use data_encoding::HEXLOWER;
-use localpass_protocol::{
+use localpass_core::{
     derive_sas, Credential, FillAction, FillRequest, FillResponse, FillStatus, OriginValidator,
     PairingConfirmation, PairingReady, PairingRequest, PairingResponse, ProtocolError,
 };
@@ -586,8 +586,8 @@ fn build_vectors() -> TestVectors {
         cbor_messages: CborVectors {
             pairing_request: PairingRequestVector {
                 token_hex: HEXLOWER.encode(&token),
-                phone_id: pair_req.phone_id,
-                phone_name: pair_req.phone_name,
+                phone_id: pair_req.phone_id.clone(),
+                phone_name: pair_req.phone_name.clone(),
                 cbor_hex: HEXLOWER.encode(&pair_req_cbor),
             },
             pairing_ready_hex: HEXLOWER.encode(&PairingReady::PairReady.to_cbor().unwrap()),

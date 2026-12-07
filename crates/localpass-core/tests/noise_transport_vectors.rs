@@ -1,5 +1,6 @@
-use localpass_protocol::noise::{
-    StaticKeypair, NOISE_PAIR_PATTERN, NOISE_SESS_PATTERN, PAIR_PROLOGUE, SESS_PROLOGUE,
+use localpass_core::noise::{
+    StaticKeypair, NOISE_PAIR_PATTERN, NOISE_SESS_PATTERN, PAIR_PROLOGUE, SAVE_PROLOGUE,
+    SESS_PROLOGUE,
 };
 use serde_json::{json, Value};
 use snow::{Builder, TransportState};
@@ -110,6 +111,7 @@ fn noise_transport_vectors_match_rust_snow() {
         "pc_ephemeral_hex": hex(&PC_EPHEMERAL),
         "ik_pair": reference(NOISE_PAIR_PATTERN, PAIR_PROLOGUE, true),
         "kk_session": reference(NOISE_SESS_PATTERN, SESS_PROLOGUE, false),
+        "kk_save": reference(NOISE_SESS_PATTERN, SAVE_PROLOGUE, false),
     });
     let fixture = include_str!("../../../spec/noise-transport-vectors.json");
     assert_eq!(serde_json::from_str::<Value>(fixture).unwrap(), actual);

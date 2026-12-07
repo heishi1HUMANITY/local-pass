@@ -48,6 +48,21 @@ class NoiseTransportVectorsTest {
         verifyTransport(phone.intoTransport(), vector)
     }
 
+    @Test
+    fun phoneSaveResponderMatchesRustTransport() {
+        val vector = vectors.getJSONObject("kk_save")
+        val phone = NoiseSession.createSaveSession(
+            role = NoiseRole.RESPONDER,
+            localStatic = phoneStatic,
+            remoteStaticPub = pcStatic.publicKey,
+            ephemeralGenerator = ::phoneEphemeral
+        )
+
+        assertArrayEquals(ByteArray(0), phone.readMessage(vector.bytes("first_handshake_hex")))
+        assertArrayEquals(vector.bytes("second_handshake_hex"), phone.writeMessage())
+        verifyTransport(phone.intoTransport(), vector)
+    }
+
     private fun phoneEphemeral(): X25519KeyPair =
         NoiseCrypto.x25519FromPrivateKey(vectors.bytes("phone_ephemeral_hex"))
 

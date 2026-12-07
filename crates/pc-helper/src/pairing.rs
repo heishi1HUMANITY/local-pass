@@ -1,9 +1,9 @@
 use anyhow::{anyhow, ensure, Context, Result};
-use localpass_protocol::{
-    NoiseHandshake, NoiseTransport, PairingConfirmation, PairingQrPayload, PairingReady,
-    PairingRequest, PairingResponse, ReliableFrameTransport, SessionKind, StaticKeypair,
-    TcpFrameTransport,
+use localpass_core::{
+    ct_eq, NoiseHandshake, NoiseTransport, PairingConfirmation, PairingQrPayload, PairingReady,
+    PairingRequest, PairingResponse, SessionKind, StaticKeypair,
 };
+use localpass_transport::{ReliableFrameTransport, TcpFrameTransport};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use rand::rngs::OsRng;
@@ -417,7 +417,12 @@ async fn agree_session(
         .await;
         return Err(error);
     }
-    let phone = PairedPhone::new(request.phone_id, request.phone_name, &phone_pub, None);
+    let phone = PairedPhone::new(
+        request.phone_id.clone(),
+        request.phone_name.clone(),
+        &phone_pub,
+        None,
+    );
     Ok((transport, noise, phone))
 }
 
@@ -499,19 +504,6 @@ async fn send_pair_response(
     Ok(())
 }
 
-/// Constant-time equality comparison for fixed-size tokens / nonces.
-#[inline(never)]
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,12 +513,5 @@ mod tests {
         let svg_str = render_qr_svg(r#"{"v":1,"test":true}"#).unwrap();
         assert!(svg_str.contains("<svg"));
         assert!(svg_str.contains("</svg>"));
-    }
-
-    #[test]
-    fn ct_eq_checks_accurately() {
-        assert!(ct_eq(b"1234567890abcdef", b"1234567890abcdef"));
-        assert!(!ct_eq(b"1234567890abcdef", b"1234567890abcdeg"));
-        assert!(!ct_eq(b"short", b"longer"));
     }
 }

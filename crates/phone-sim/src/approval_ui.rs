@@ -1,11 +1,11 @@
 use anyhow::{ensure, Context, Result};
+use localpass_core::ct_eq;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
@@ -241,9 +241,8 @@ async fn handle_http_conn(
     let mut body = vec![0; body_len];
     reader.read_exact(&mut body).await?;
     let body = std::str::from_utf8(&body)?;
-    let matches_csrf = |value: Option<&str>| {
-        value.is_some_and(|value| bool::from(value.as_bytes().ct_eq(csrf.as_bytes())))
-    };
+    let matches_csrf =
+        |value: Option<&str>| value.is_some_and(|value| ct_eq(value.as_bytes(), csrf.as_bytes()));
 
     match (method, path) {
         ("GET", "/") => {

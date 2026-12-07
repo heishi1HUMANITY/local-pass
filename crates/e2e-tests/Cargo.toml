@@ -6,7 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-localpass-protocol = { path = "../protocol" }
+localpass-core = { path = "../localpass-core" }
+localpass-transport = { path = "../localpass-transport" }
 localpass-vault = { path = "../vault" }
 localpass-pc-helper = { path = "../pc-helper" }
 localpass-phone-sim = { path = "../phone-sim" }
@@ -14,7 +15,7 @@ anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 
 [dev-dependencies]
 quircs = "0.10"

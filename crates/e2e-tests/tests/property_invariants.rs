@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use localpass_protocol::{
+use localpass_core::{
     BleChunkCodec, Credential, FillAction, FillRequest, FillResponse, FillStatus, OriginValidator,
     ReplayGuard, MAX_CREDENTIAL_TTL_MS, MAX_FRAME_BYTES,
 };
@@ -184,8 +184,8 @@ proptest! {
 
         // ReplayGuard accepts first occurrence within +-30s and always rejects duplicate.
         let mut guard = ReplayGuard::default();
-        prop_assert!(guard.check_and_record(&req_id, req_ts, now_ms).is_ok());
-        prop_assert!(guard.check_and_record(&req_id, req_ts, now_ms).is_err());
+        prop_assert!(guard.check_and_record(&req_id, req_ts, now_ms, now_ms).is_ok());
+        prop_assert!(guard.check_and_record(&req_id, req_ts, now_ms, now_ms).is_err());
 
         let cred = Credential {
             username,

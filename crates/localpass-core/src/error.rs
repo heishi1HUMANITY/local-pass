@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Errors returned by `localpass-protocol` primitives.
+/// Errors returned by `localpass-core` and `localpass-transport` primitives.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("noise error: {0}")]
@@ -69,6 +69,15 @@ pub enum ProtocolError {
     #[error("replay detected for request_id")]
     ReplayDetected,
 
+    #[error("replay cache capacity exceeded")]
+    ReplayCacheFull,
+
     #[error("mDNS error: {0}")]
     Mdns(String),
+
+    #[error("password policy error: {0}")]
+    PasswordPolicy(String),
+
+    #[error("password generation error: {0}")]
+    PasswordGeneration(String),
 }

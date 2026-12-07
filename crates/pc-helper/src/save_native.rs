@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use localpass_protocol::{
+use localpass_core::{
     save::{SaveCommand, SaveMode, SaveStatus},
     ReplayGuard, StaticKeypair,
 };
@@ -86,7 +86,7 @@ async fn device(
     let addr = phone
         .last_endpoint
         .as_deref()
-        .and_then(localpass_protocol::transport::parse_local_endpoint)
+        .and_then(localpass_core::parse_local_endpoint)
         .ok_or_else(|| anyhow!("no paired endpoint"))?;
     Ok((
         addr,

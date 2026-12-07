@@ -35,6 +35,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -580,15 +581,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "libc",
@@ -840,14 +843,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "localpass-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "blake2",
+ "ciborium",
+ "ciborium-ll",
+ "getrandom 0.2.17",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "snow",
+ "subtle",
+ "thiserror",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "localpass-e2e-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "ciborium",
+ "localpass-core",
  "localpass-pc-helper",
  "localpass-phone-sim",
- "localpass-protocol",
+ "localpass-transport",
  "localpass-vault",
  "proptest",
  "quircs",
@@ -867,7 +891,8 @@ dependencies = [
  "base64",
  "ciborium",
  "clap",
- "localpass-protocol",
+ "localpass-core",
+ "localpass-transport",
  "qrcode",
  "rand 0.8.8",
  "serde",
@@ -889,13 +914,13 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "localpass-core",
  "localpass-pc-helper",
- "localpass-protocol",
+ "localpass-transport",
  "localpass-vault",
  "rand 0.8.8",
  "serde",
  "serde_json",
- "subtle",
  "tempfile",
  "thiserror",
  "tokio",
@@ -906,23 +931,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "localpass-protocol"
+name = "localpass-transport"
 version = "0.1.0"
 dependencies = [
- "base64",
- "blake2",
- "ciborium",
+ "localpass-core",
  "mdns-sd",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "snow",
- "thiserror",
  "tokio",
  "tracing",
- "url",
- "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -936,12 +951,13 @@ dependencies = [
  "data-encoding",
  "hkdf",
  "hmac",
- "localpass-protocol",
+ "localpass-core",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
+ "tempfile",
  "thiserror",
  "uuid",
  "zeroize",
@@ -1057,29 +1073,6 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
-
-[[package]]
-name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api",
- "parking_lot_core",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
-dependencies = [
- "cfg-if",
- "libc",
- "redox_syscall",
- "smallvec",
- "windows-link 0.2.1",
-]
 
 [[package]]
 name = "password-hash"
@@ -1242,9 +1235,9 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
@@ -1263,7 +1256,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
 
@@ -1299,15 +1292,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "redox_syscall"
-version = "0.5.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
-dependencies = [
- "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -1578,7 +1562,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -1632,7 +1616,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.6.5",
@@ -1809,7 +1792,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

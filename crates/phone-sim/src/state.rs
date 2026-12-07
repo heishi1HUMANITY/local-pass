@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use localpass_protocol::StaticKeypair;
+use localpass_core::StaticKeypair;
 use localpass_vault::{LocalSoftwareKeyWrapper, Vault};
 use serde::{Deserialize, Serialize};
 use std::fs;

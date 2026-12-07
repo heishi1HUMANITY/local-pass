@@ -1,0 +1,18 @@
+[package]
+name = "localpass-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+localpass-core = { path = "../localpass-core" }
+tokio = { version = "1", default-features = false, features = ["net", "io-util", "rt"] }
+mdns-sd.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

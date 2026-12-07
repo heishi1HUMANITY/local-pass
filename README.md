@@ -89,7 +89,8 @@ sequenceDiagram
 | :--- | :--- |
 | [spec/protocol.md](spec/protocol.md) | Canonical wire protocol, Noise parameters, CBOR keys, origin rules, vault crypto, and `LPBK` spec |
 | [spec/test-vectors.json](spec/test-vectors.json) | Deterministic cross-language test vectors shared by Rust and Android |
-| [crates/protocol/](crates/protocol) | `localpass-protocol`: Noise IK/KK, SAS, TCP framing, BLE chunking, mDNS, CBOR messages, `OriginValidator`, `ReplayGuard` |
+| [crates/localpass-core/](crates/localpass-core) | `localpass-core`: pure sync Noise IK/KK, SAS, hardened CBOR, BLE chunking, `OriginValidator`, monotonic `ReplayGuard`, FEAT-09 password generation |
+| [crates/localpass-transport/](crates/localpass-transport) | `localpass-transport`: async TCP framing and mDNS local-network discovery |
 | [crates/vault/](crates/vault) | `localpass-vault`: zero-knowledge vault storage, HKDF/AES-GCM, `DeviceKeyWrapper`, `LPBK` offline backup & Recovery Key |
 | [crates/pc-helper/](crates/pc-helper) | `localpass-pc-helper`: Chrome/Edge Native Messaging host, Windows DPAPI keystore, pairing server, `Noise_KK` fill client |
 | [crates/phone-sim/](crates/phone-sim) | `localpass-phone-sim`: CLI & local Approval Gate HTTP UI mirroring Android vault, pairing, fill, and backup workflows |

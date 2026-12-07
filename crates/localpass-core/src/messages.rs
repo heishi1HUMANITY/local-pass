@@ -1,12 +1,30 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use uuid::{Uuid, Variant, Version};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::cbor::{decode_cbor, encode_cbor};
 use crate::error::ProtocolError;
+use crate::framing::parse_local_endpoint;
 
 /// Maximum credential lifetime enforced by `spec/protocol.md` §3.4.
 pub const MAX_CREDENTIAL_TTL_MS: u32 = 5000;
+
+/// Returns `true` if `raw` is a canonical 36-character hyphenated RFC 4122 UUID v4.
+pub fn is_valid_uuid_v4(raw: &str) -> bool {
+    if raw.len() != 36 {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
+        return false;
+    }
+    match Uuid::parse_str(raw) {
+        Ok(id) => id.get_version() == Some(Version::Random) && id.get_variant() == Variant::RFC4122,
+        Err(_) => false,
+    }
+}
 
 mod bstr16 {
     use serde::de::{Error as DeError, Visitor};
@@ -54,26 +72,65 @@ mod bstr16 {
 }
 
 /// Pairing QR code JSON payload (`spec/protocol.md` §2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct PairingQrPayload {
+    #[zeroize(skip)]
     pub v: u8,
+    #[zeroize(skip)]
     pub pc_id: String,
+    #[zeroize(skip)]
     pub pc_name: String,
+    #[zeroize(skip)]
     pub pc_pub: String,
     pub token: String,
+    #[zeroize(skip)]
     pub endpoints: Vec<String>,
+    #[zeroize(skip)]
     pub exp: u64,
 }
 
+impl std::fmt::Debug for PairingQrPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingQrPayload")
+            .field("v", &self.v)
+            .field("pc_id", &self.pc_id)
+            .field("pc_name", &self.pc_name)
+            .field("pc_pub", &self.pc_pub)
+            .field("token", &"[REDACTED]")
+            .field("endpoints", &self.endpoints)
+            .field("exp", &self.exp)
+            .finish()
+    }
+}
+
 /// Validated, decoded fields extracted from `PairingQrPayload`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct ValidatedQrPayload {
+    #[zeroize(skip)]
     pub pc_id: String,
+    #[zeroize(skip)]
     pub pc_name: String,
+    #[zeroize(skip)]
     pub pc_pub: [u8; 32],
     pub token: [u8; 16],
+    #[zeroize(skip)]
     pub endpoints: Vec<String>,
+    #[zeroize(skip)]
     pub exp: u64,
+}
+
+impl std::fmt::Debug for ValidatedQrPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedQrPayload")
+            .field("pc_id", &self.pc_id)
+            .field("pc_name", &self.pc_name)
+            .field("pc_pub", &self.pc_pub)
+            .field("token", &"[REDACTED]")
+            .field("endpoints", &self.endpoints)
+            .field("exp", &self.exp)
+            .finish()
+    }
 }
 
 impl PairingQrPayload {
@@ -147,9 +204,9 @@ impl PairingQrPayload {
                 "pc_name must be 1..=64 characters".to_string(),
             ));
         }
-        if uuid::Uuid::parse_str(&self.pc_id).is_err() {
+        if !is_valid_uuid_v4(&self.pc_id) {
             return Err(ProtocolError::InvalidQrPayload(
-                "pc_id must be a valid UUID".to_string(),
+                "pc_id must be a valid UUID v4".to_string(),
             ));
         }
         if self.endpoints.is_empty() {
@@ -158,7 +215,7 @@ impl PairingQrPayload {
             ));
         }
         for ep in &self.endpoints {
-            if crate::transport::parse_local_endpoint(ep).is_none() {
+            if parse_local_endpoint(ep).is_none() {
                 return Err(ProtocolError::InvalidQrPayload(format!(
                     "invalid endpoint socket address: {ep}"
                 )));
@@ -203,23 +260,49 @@ pub enum FillStatus {
 
 /// Credential returned inside an approved `FillResponse`.
 ///
-/// Secrets are zeroized on drop.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+/// Secrets are zeroized on drop and redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct Credential {
     pub username: String,
     pub secret: String,
     pub max_use_ttl_ms: u32,
 }
 
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("username", &self.username)
+            .field("secret", &"[REDACTED]")
+            .field("max_use_ttl_ms", &self.max_use_ttl_ms)
+            .finish()
+    }
+}
+
 /// CBOR `pair_req` message (`Phone -> PC`, over `Noise_IK`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct PairingRequest {
     #[serde(rename = "type")]
+    #[zeroize(skip)]
     pub msg_type: String,
     #[serde(with = "bstr16")]
     pub token: [u8; 16],
+    #[zeroize(skip)]
     pub phone_id: String,
+    #[zeroize(skip)]
     pub phone_name: String,
+}
+
+impl std::fmt::Debug for PairingRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingRequest")
+            .field("msg_type", &self.msg_type)
+            .field("token", &"[REDACTED]")
+            .field("phone_id", &self.phone_id)
+            .field("phone_name", &self.phone_name)
+            .finish()
+    }
 }
 
 impl PairingRequest {
@@ -243,6 +326,17 @@ impl PairingRequest {
                 actual: self.msg_type.clone(),
             });
         }
+        if !is_valid_uuid_v4(&self.phone_id) {
+            return Err(ProtocolError::InvalidQrPayload(
+                "phone_id must be a valid UUID v4".to_string(),
+            ));
+        }
+        let name_len = self.phone_name.chars().count();
+        if name_len == 0 || name_len > 64 {
+            return Err(ProtocolError::InvalidQrPayload(
+                "phone_name must be 1..=64 characters".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -260,7 +354,7 @@ impl PairingRequest {
 
 /// Intermediate PC message after accepting the authenticated request and token.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PairingReady {
     PairReady,
 }
@@ -277,7 +371,7 @@ impl PairingReady {
 
 /// Phone's explicit decision on the SAS shown for this Noise session.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PairingConfirmation {
     PairConfirm { confirmed: bool },
 }
@@ -294,6 +388,7 @@ impl PairingConfirmation {
 
 /// CBOR `pair_res` message (`PC -> Phone`, over `Noise_IK`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PairingResponse {
     #[serde(rename = "type")]
     pub msg_type: String,
@@ -343,6 +438,7 @@ impl PairingResponse {
 
 /// CBOR `fill_req` message (`PC -> Phone`, over `Noise_KK`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FillRequest {
     #[serde(rename = "type")]
     pub msg_type: String,
@@ -398,7 +494,8 @@ impl FillRequest {
 }
 
 /// CBOR `fill_res` message (`Phone -> PC`, over `Noise_KK`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct FillResponse {
     #[serde(rename = "type")]
     #[zeroize(skip)]
@@ -413,6 +510,18 @@ pub struct FillResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[zeroize(skip)]
     pub error: Option<String>,
+}
+
+impl std::fmt::Debug for FillResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FillResponse")
+            .field("msg_type", &self.msg_type)
+            .field("request_id", &self.request_id)
+            .field("status", &self.status)
+            .field("credential", &self.credential)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 impl FillResponse {
@@ -485,16 +594,6 @@ impl FillResponse {
     }
 }
 
-fn encode_cbor<T: Serialize>(val: &T) -> Result<Vec<u8>, ProtocolError> {
-    let mut buf = Vec::new();
-    ciborium::into_writer(val, &mut buf).map_err(|e| ProtocolError::CborEncode(e.to_string()))?;
-    Ok(buf)
-}
-
-fn decode_cbor<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ProtocolError> {
-    ciborium::from_reader(bytes).map_err(|e| ProtocolError::CborDecode(e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +620,32 @@ mod tests {
         assert_eq!(validated.token, token);
 
         assert!(parsed.validate(Some(1_796_194_801)).is_err());
+
+        let token_b64 = URL_SAFE_NO_PAD.encode(token);
+        assert!(!format!("{qr:?}").contains(&token_b64));
+        assert!(!format!("{validated:?}").contains("34"));
+        let pair_req =
+            PairingRequest::new(token, "11111111-2222-4333-8444-555555555555", "Pixel-9");
+        assert!(format!("{pair_req:?}").contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn strict_uuid_v4_validation_rejects_non_v4_and_non_canonical() {
+        assert!(is_valid_uuid_v4("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_valid_uuid_v4("11111111-2222-4333-8444-555555555555"));
+        // Nil, unhyphenated, braced, URN, v1, non-RFC4122 variant
+        assert!(!is_valid_uuid_v4("00000000-0000-0000-0000-000000000000"));
+        assert!(!is_valid_uuid_v4("550e8400e29b41d4a716446655440000"));
+        assert!(!is_valid_uuid_v4("{550e8400-e29b-41d4-a716-446655440000}"));
+        assert!(!is_valid_uuid_v4(
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(!is_valid_uuid_v4("550e8400-e29b-11d4-a716-446655440000"));
+        assert!(!is_valid_uuid_v4("550e8400-e29b-41d4-0716-446655440000"));
+        assert!(!is_valid_uuid_v4("phone-uuid-1"));
+
+        let bad_req = PairingRequest::new([1u8; 16], "phone-uuid-1", "Pixel");
+        assert!(bad_req.validate().is_err());
     }
 
     #[test]
@@ -548,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn fill_response_enforces_ttl_and_credential_invariants() {
+    fn fill_response_enforces_ttl_and_redacts_debug() {
         let bad_ttl = FillResponse {
             msg_type: "fill_res".to_string(),
             request_id: [1u8; 16],
@@ -564,6 +689,10 @@ mod tests {
             bad_ttl.to_cbor(),
             Err(ProtocolError::InvalidCredentialTtl(5001))
         ));
+
+        let dbg_str = format!("{bad_ttl:?}");
+        assert!(!dbg_str.contains("s3cr3t"));
+        assert!(dbg_str.contains("[REDACTED]"));
 
         let leaked_cred = FillResponse {
             msg_type: "fill_res".to_string(),

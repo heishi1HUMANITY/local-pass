@@ -1,5 +1,5 @@
 use crate::error::ProtocolError;
-use crate::transport::{decode_frame_header, encode_frame, MAX_FRAME_BYTES};
+use crate::framing::{decode_frame_header, encode_frame, MAX_FRAME_BYTES};
 
 /// LocalPass BLE GATT Service UUID.
 pub const BLE_SERVICE_UUID: &str = "7a6c0001-4b92-4c6e-9c0c-71d200000001";
@@ -204,10 +204,15 @@ impl BleChunkCodec {
             return Ok(Some(payload));
         }
 
-        self.expected_seq = self
-            .expected_seq
-            .checked_add(1)
-            .ok_or_else(|| ProtocolError::BleChunk("sequence number overflow".to_string()))?;
+        self.expected_seq = match self.expected_seq.checked_add(1) {
+            Some(next) => next,
+            None => {
+                self.reset();
+                return Err(ProtocolError::BleChunk(
+                    "sequence number overflow".to_string(),
+                ));
+            }
+        };
         Ok(None)
     }
 
@@ -308,5 +313,36 @@ mod tests {
             codec.push_chunk(&fake_zero),
             Err(ProtocolError::InvalidFrameLength(0))
         ));
+    }
+
+    #[test]
+    fn sequence_overflow_resets_codec_state() {
+        let mut codec = BleChunkCodec::new(20).unwrap();
+        // Send START chunk with 4-byte frame length = MAX_FRAME_BYTES (65536).
+        let mut start = vec![BLE_FLAG_START, 0, 0];
+        start.extend_from_slice(&(MAX_FRAME_BYTES as u32).to_be_bytes());
+        assert_eq!(codec.push_chunk(&start).unwrap(), None);
+
+        // Feed 1-byte continuation chunks up to seq=65534 (leaves total buffered = 4 + 65534).
+        for seq in 1u16..=65534 {
+            let mut pkt = Vec::with_capacity(4);
+            pkt.push(0x00);
+            pkt.extend_from_slice(&seq.to_be_bytes());
+            pkt.push(0xAA);
+            assert_eq!(codec.push_chunk(&pkt).unwrap(), None);
+        }
+
+        // seq=65535 without END triggers expected_seq.checked_add(1) overflow.
+        let mut overflow_pkt = Vec::with_capacity(4);
+        overflow_pkt.push(0x00);
+        overflow_pkt.extend_from_slice(&65535u16.to_be_bytes());
+        overflow_pkt.push(0xAA);
+        let err = codec.push_chunk(&overflow_pkt).unwrap_err();
+        assert!(matches!(err, ProtocolError::BleChunk(_)));
+
+        // Codec must have reset cleanly so a subsequent valid frame succeeds.
+        let valid_chunks = codec.encode_frame(b"after-reset").unwrap();
+        let reassembled = codec.reassemble_all(&valid_chunks).unwrap();
+        assert_eq!(reassembled, b"after-reset");
     }
 }

@@ -1,14 +1,20 @@
 //! Deterministic Rust model-based scenario executor and first-divergence reporter.
 //!
 //! Consumes canonical TLA+ conformance traces / scenarios and drives real Rust
-//! crate entry points (`localpass_protocol`, `localpass_vault`, `localpass_pc_helper`,
-//! `localpass_phone_sim`) step-by-step, returning observed decisions and state snapshots.
+//! crate entry points (`localpass_core`, `localpass_transport`, `localpass_vault`,
+//! `localpass_pc_helper`, `localpass_phone_sim`) step-by-step, returning observed decisions and state snapshots.
 
 use crate::trace::{
     CanonicalTrace, Decision, DivergenceReport, RunnerOutput, RunnerStepOutput, Scenario,
     ScenarioBundle, TraceEvent,
 };
 use anyhow::{anyhow, Result};
+use localpass_core::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
+use localpass_core::{
+    derive_sas, encode_frame, validate_frame_len, BleChunkCodec, FillAction, FillRequest,
+    FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload, ReplayGuard, SessionKind,
+    StaticKeypair, MAX_CREDENTIAL_TTL_MS,
+};
 use localpass_pc_helper::fill::{execute_fill, FillOutcome, FillParams};
 use localpass_pc_helper::native_messaging::NativeRequest;
 use localpass_pc_helper::save::SaveSession;
@@ -16,13 +22,7 @@ use localpass_pc_helper::service::{PairingMode, PcHelperService};
 use localpass_phone_sim::pair::pair_with_pc;
 use localpass_phone_sim::server::{start_phone_server, ServeConfig};
 use localpass_phone_sim::state::PhoneState;
-use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
-use localpass_protocol::transport::is_local_endpoint;
-use localpass_protocol::{
-    derive_sas, encode_frame, validate_frame_len, BleChunkCodec, FillAction, FillRequest,
-    FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload, ReliableFrameTransport,
-    ReplayGuard, SessionKind, StaticKeypair, TcpFrameTransport, MAX_CREDENTIAL_TTL_MS,
-};
+use localpass_transport::{is_local_endpoint, ReliableFrameTransport, TcpFrameTransport};
 use localpass_vault::{LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, RecoveryKey, Vault};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -257,7 +257,7 @@ fn run_protocol(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                 let paired_ok = paired_clients.contains(&peer);
                 if pending.is_none() && paired_ok && origin_ok {
                     if replay_guard
-                        .check_and_record(&req_bytes, now_ms, now_ms)
+                        .check_and_record(&req_bytes, now_ms, now_ms, now_ms)
                         .is_ok()
                     {
                         pending = Some((peer, req_bytes, origin));
@@ -277,7 +277,7 @@ fn run_protocol(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                         && paired_ok
                         && origin_ok
                         && replay_guard
-                            .check_and_record(&r_req, now_ms, now_ms)
+                            .check_and_record(&r_req, now_ms, now_ms, now_ms)
                             .is_ok()
                     {
                         pending = Some((r_peer.clone(), r_req, r_origin.clone()));
@@ -495,7 +495,7 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
                     .is_ok()
                     && phone_state_str == "none"
                     && replay_guard
-                        .check_and_record(&req.request_id, req.timestamp_ms, now_ms)
+                        .check_and_record(&req.request_id, req.timestamp_ms, now_ms, now_ms)
                         .is_ok()
                 {
                     browser_target = (
@@ -721,7 +721,7 @@ fn run_origin_replay(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                     && origin_ok
                     && pending.is_none()
                     && replay_guard
-                        .check_and_record(&req_bytes, ts_ms, now_ms)
+                        .check_and_record(&req_bytes, ts_ms, now_ms, now_ms)
                         .is_ok()
                 {
                     pending = Some((peer.to_string(), req_bytes, origin));
@@ -794,7 +794,7 @@ fn run_pairing(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                     now.saturating_sub(1)
                 };
                 qr_payload = Some(PairingQrPayload::new(
-                    "pc-synth-01".to_string(),
+                    "550e8400-e29b-41d4-a716-446655440000".to_string(),
                     "PC-Synth".to_string(),
                     pc_kp.public_bytes(),
                     &[0x11u8; 16],
@@ -1532,17 +1532,13 @@ fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepO
                 let noise_paired_ok = (|| -> Result<bool> {
                     let mut init = NoiseHandshake::new_save_initiator(peer_kp, &phone_pub)?;
                     let msg1 = init.write_message(b"")?;
-                    let mut matched = false;
-                    for known_pk in &known_pubs {
-                        if let Ok(mut resp) =
-                            NoiseHandshake::new_save_responder(&phone_kp, known_pk)
-                        {
-                            if resp.read_message(&msg1).is_ok() {
-                                matched = true;
-                                break;
-                            }
-                        }
-                    }
+                    let matched = NoiseHandshake::accept_session_from_known(
+                        &phone_kp,
+                        SessionKind::Save,
+                        &known_pubs,
+                        &msg1,
+                    )
+                    .is_ok();
                     Ok(matched)
                 })()?;
                 if noise_paired_ok && enabled && allow.contains(peer) && lan_ok {

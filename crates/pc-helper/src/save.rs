@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Context, Result};
-use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
-use localpass_protocol::{
-    NoiseHandshake, NoiseTransport, ReliableFrameTransport, ReplayGuard, SessionKind,
-    StaticKeypair, TcpFrameTransport,
+use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+use localpass_core::{
+    ct_eq, is_local_endpoint, NoiseHandshake, NoiseTransport, ReplayGuard, SessionKind,
+    StaticKeypair,
 };
+use localpass_transport::{ReliableFrameTransport, TcpFrameTransport};
 use rand::{rngs::OsRng, RngCore};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -21,7 +22,7 @@ pub struct SaveSession {
 }
 impl SaveSession {
     pub async fn quote(addr: SocketAddr, pc: &StaticKeypair, phone_pub: &[u8; 32]) -> Result<Self> {
-        if !localpass_protocol::transport::is_local_endpoint(addr) {
+        if !is_local_endpoint(addr) {
             return Err(anyhow!("save endpoint is not local"));
         }
         let (mut transport, mut noise) = timeout(Duration::from_secs(5), async {
@@ -30,7 +31,7 @@ impl SaveSession {
             let mut hs = NoiseHandshake::new_save_initiator(pc, phone_pub)?;
             transport.send_frame(&hs.write_message(b"")?).await?;
             hs.read_message(&transport.recv_frame().await?)?;
-            Ok::<_, localpass_protocol::ProtocolError>((transport, hs.into_transport()?))
+            Ok::<_, localpass_core::ProtocolError>((transport, hs.into_transport()?))
         })
         .await
         .context("save handshake timed out")??;
@@ -52,7 +53,7 @@ impl SaveSession {
                 status: QuoteStatus::Ready,
                 operation_id: Some(operation_id),
                 ttl_ms: Some(ttl_ms),
-            } if echoed == request_id => {
+            } if ct_eq(&echoed, &request_id) => {
                 let expires = quote_started + Duration::from_millis(u64::from(ttl_ms));
                 if Instant::now() >= expires {
                     return Err(anyhow!("save quote expired"));
@@ -92,7 +93,7 @@ impl SaveSession {
                 timestamp_ms,
                 operation_id,
                 ..
-            } if *operation_id == self.operation_id => {
+            } if ct_eq(operation_id, &self.operation_id) => {
                 *id = request_id;
                 *timestamp_ms = ReplayGuard::now_ms();
             }
@@ -124,7 +125,7 @@ impl SaveSession {
                 request_id: echoed,
                 operation_id,
                 status,
-            } if echoed == request_id && operation_id == self.operation_id => {
+            } if ct_eq(&echoed, &request_id) && ct_eq(&operation_id, &self.operation_id) => {
                 self.healthy = true;
                 Ok(status)
             }
@@ -168,7 +169,10 @@ impl SaveSession {
                 request_id: echoed,
                 operation_id,
                 status,
-            } if cancel && echoed == request_id && operation_id == self.operation_id => {
+            } if cancel
+                && ct_eq(&echoed, &request_id)
+                && ct_eq(&operation_id, &self.operation_id) =>
+            {
                 self.healthy = true;
                 Ok(status)
             }
@@ -176,7 +180,10 @@ impl SaveSession {
                 request_id: echoed,
                 operation_id,
                 status,
-            } if !cancel && echoed == request_id && operation_id == self.operation_id => {
+            } if !cancel
+                && ct_eq(&echoed, &request_id)
+                && ct_eq(&operation_id, &self.operation_id) =>
+            {
                 self.healthy = true;
                 Ok(status)
             }
@@ -192,7 +199,7 @@ pub async fn control_existing(
     operation_id: [u8; 16],
     cancel: bool,
 ) -> Result<SaveStatus> {
-    if !localpass_protocol::transport::is_local_endpoint(addr) {
+    if !is_local_endpoint(addr) {
         return Err(anyhow!("save endpoint is not local"));
     }
     timeout(Duration::from_secs(5), async {
@@ -222,12 +229,12 @@ pub async fn control_existing(
                 request_id: echoed,
                 operation_id: op,
                 status,
-            } if cancel && echoed == request_id && op == operation_id => Ok(status),
+            } if cancel && ct_eq(&echoed, &request_id) && ct_eq(&op, &operation_id) => Ok(status),
             SaveReply::Status {
                 request_id: echoed,
                 operation_id: op,
                 status,
-            } if !cancel && echoed == request_id && op == operation_id => Ok(status),
+            } if !cancel && ct_eq(&echoed, &request_id) && ct_eq(&op, &operation_id) => Ok(status),
             _ => Err(anyhow!("invalid save control receipt")),
         }
     })
@@ -255,7 +262,7 @@ async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use localpass_protocol::save::SaveMode;
+    use localpass_core::save::SaveMode;
     use tokio::net::TcpListener;
 
     #[tokio::test]

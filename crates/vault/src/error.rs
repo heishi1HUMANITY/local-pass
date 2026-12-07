@@ -1,4 +1,4 @@
-use localpass_protocol::ProtocolError;
+use localpass_core::ProtocolError;
 use thiserror::Error;
 
 /// Errors returned by `localpass-vault` operations.

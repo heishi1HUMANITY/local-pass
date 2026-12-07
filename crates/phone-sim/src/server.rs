@@ -1,8 +1,10 @@
 use anyhow::{anyhow, Result};
-use localpass_protocol::{
-    Credential, FillAction, FillRequest, FillResponse, FillStatus, MdnsAdvertiser, MdnsDiscovery,
-    NoiseHandshake, OriginValidator, ProtocolError, ReliableFrameTransport, ReplayGuard,
-    SessionKind, TcpFrameTransport, MAX_CREDENTIAL_TTL_MS,
+use localpass_core::{
+    Credential, FillAction, FillRequest, FillResponse, FillStatus, NoiseHandshake, OriginValidator,
+    ProtocolError, ReplayGuard, SessionKind, MAX_CREDENTIAL_TTL_MS,
+};
+use localpass_transport::{
+    MdnsAdvertiser, MdnsDiscovery, ReliableFrameTransport, TcpFrameTransport,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -148,8 +150,12 @@ async fn handle_fill_connection(
 
         let known_pub_list: Vec<[u8; 32]> = known_pcs.iter().map(|(pk, _)| *pk).collect();
         let msg1 = transport.recv_frame().await?;
-        let (matched_pc_pub, mut hs, _) =
-            NoiseHandshake::accept_session_from_known(&phone_kp, &known_pub_list, &msg1)?;
+        let (matched_pc_pub, mut hs, _) = NoiseHandshake::accept_session_from_known(
+            &phone_kp,
+            SessionKind::Session,
+            &known_pub_list,
+            &msg1,
+        )?;
         let pc_name = known_pcs
             .iter()
             .find(|(pk, _)| *pk == matched_pc_pub)

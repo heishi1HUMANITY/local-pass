@@ -12,6 +12,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::VaultError;
 use crate::vault::VaultSnapshot;
+use localpass_core::cbor::{decode_cbor_with_limits, BACKUP_HEADER_CBOR_LIMITS, VAULT_CBOR_LIMITS};
+use localpass_core::ct_eq;
 
 /// Backup file magic bytes (`spec/protocol.md` §7.2).
 pub const BACKUP_MAGIC: &[u8; 6] = b"LPBK\x01\x00";
@@ -145,15 +147,17 @@ impl RecoveryKey {
 
     /// Parses and checksum-verifies a formatted Recovery Key (`-` and whitespace ignored, case-insensitive).
     pub fn from_formatted_str(input: &str) -> Result<Self, VaultError> {
-        let cleaned: String = input
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace() && *c != '-')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
+        let cleaned = Zeroizing::new(
+            input
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+                .map(|c| c.to_ascii_uppercase())
+                .collect::<String>(),
+        );
 
-        if cleaned.len() != 56 {
+        if !cleaned.is_ascii() || cleaned.len() != 56 {
             return Err(VaultError::InvalidRecoveryKey(format!(
-                "expected 56 Base32 characters, got {}",
+                "expected 56 ASCII Base32 characters, got {} bytes",
                 cleaned.len()
             )));
         }
@@ -167,8 +171,8 @@ impl RecoveryKey {
             VaultError::InvalidRecoveryKey("decoded key must be 32 bytes".to_string())
         })?;
 
-        let expected_csum = compute_checksum_chars(&bytes);
-        if csum_part != expected_csum {
+        let expected_csum = Zeroizing::new(compute_checksum_chars(&bytes));
+        if !ct_eq(csum_part.as_bytes(), expected_csum.as_bytes()) {
             return Err(VaultError::InvalidRecoveryKey(
                 "recovery key checksum mismatch".to_string(),
             ));
@@ -197,6 +201,7 @@ fn compute_checksum_chars(key: &[u8; 32]) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BackupHeader {
     v: u32,
     kdf: String,
@@ -321,8 +326,7 @@ impl OfflineBackup {
 
         let (aad, ciphertext) = data.split_at(10 + header_len);
         let header_cbor = &aad[10..];
-        let header: BackupHeader =
-            ciborium::from_reader(header_cbor).map_err(|e| VaultError::Cbor(e.to_string()))?;
+        let header: BackupHeader = decode_cbor_with_limits(header_cbor, BACKUP_HEADER_CBOR_LIMITS)?;
 
         if header.v != BACKUP_VERSION {
             return Err(VaultError::InvalidBackupFormat(format!(
@@ -360,8 +364,8 @@ impl OfflineBackup {
                 .map_err(|_| VaultError::Crypto)?,
         );
 
-        let snapshot: VaultSnapshot = ciborium::from_reader(plaintext.as_slice())
-            .map_err(|e| VaultError::Cbor(e.to_string()))?;
+        let snapshot: VaultSnapshot =
+            decode_cbor_with_limits(plaintext.as_slice(), VAULT_CBOR_LIMITS)?;
         if snapshot.v != BACKUP_VERSION {
             return Err(VaultError::InvalidBackupFormat(format!(
                 "unsupported snapshot version {}",
@@ -423,6 +427,14 @@ mod tests {
         let corrupted: String = chars.into_iter().collect();
         assert!(matches!(
             RecoveryKey::from_formatted_str(&corrupted),
+            Err(VaultError::InvalidRecoveryKey(_))
+        ));
+
+        // Multibyte UTF-8 of exact byte-length 56 (14 x 4-byte emoji) must not panic
+        let multibyte_56 = "\u{1F511}".repeat(14);
+        assert_eq!(multibyte_56.len(), 56);
+        assert!(matches!(
+            RecoveryKey::from_formatted_str(&multibyte_56),
             Err(VaultError::InvalidRecoveryKey(_))
         ));
     }

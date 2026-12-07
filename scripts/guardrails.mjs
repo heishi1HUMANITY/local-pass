@@ -250,22 +250,44 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
     }
   }
 
-  const protocolToml = path.join(root, "crates", "protocol", "Cargo.toml");
-  if (fs.existsSync(protocolToml)) {
-    const text = fs.readFileSync(protocolToml, "utf8");
+  const checkForbiddenDeps = (tomlPath, crateLabel, forbiddenDeps, remediation) => {
+    if (!fs.existsSync(tomlPath)) return;
+    const text = fs.readFileSync(tomlPath, "utf8");
     const prodSection = text.split("[dev-dependencies]")[0];
-    for (const forbidden of ["localpass-vault", "localpass-pc-helper", "localpass-phone-sim"]) {
+    for (const forbidden of forbiddenDeps) {
       if (new RegExp(`\\b${forbidden}\\b`).test(prodSection)) {
         addViolation(
           "LP-ARCH-001",
-          protocolToml,
+          tomlPath,
           1,
-          `localpass-protocol must stay a pure shared wire crate and cannot depend on ${forbidden}.`,
-          `Move shared types into crates/protocol and remove ${forbidden} from crates/protocol/Cargo.toml.`
+          `${crateLabel} cannot depend on ${forbidden}.`,
+          remediation
         );
       }
     }
-  }
+  };
+
+  checkForbiddenDeps(
+    path.join(root, "crates", "localpass-core", "Cargo.toml"),
+    "localpass-core",
+    ["localpass-transport", "localpass-vault", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
+    "Keep crates/localpass-core pure sync and WASM-compatible without async runtime or downstream dependencies."
+  );
+
+  checkForbiddenDeps(
+    path.join(root, "crates", "localpass-transport", "Cargo.toml"),
+    "localpass-transport",
+    ["localpass-vault", "localpass-pc-helper", "localpass-phone-sim"],
+    "Move shared types into crates/localpass-core and remove downstream dependencies from crates/localpass-transport/Cargo.toml."
+  );
+
+  checkForbiddenDeps(
+    path.join(root, "crates", "vault", "Cargo.toml"),
+    "localpass-vault",
+    ["localpass-transport", "tokio", "mdns-sd"],
+    "Keep crates/vault pure sync and dependent only on localpass-core."
+  );
+
   return violations;
 }
 
@@ -766,7 +788,7 @@ export function checkAntiSlopRules(root = DEFAULT_ROOT, violations = []) {
     );
 
     const isCliEntrypoint = rel.endsWith("/main.rs");
-    if (!isCliEntrypoint && (rel.startsWith("crates/pc-helper/") || rel.startsWith("crates/protocol/") || rel.startsWith("crates/vault/"))) {
+    if (!isCliEntrypoint && (rel.startsWith("crates/pc-helper/") || rel.startsWith("crates/localpass-core/") || rel.startsWith("crates/localpass-transport/") || rel.startsWith("crates/vault/"))) {
       scanLines(
         addViolation,
         file,
@@ -844,10 +866,10 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
 
   const specPath = path.join(root, "spec", "protocol.md");
   const specText = fs.existsSync(specPath) ? fs.readFileSync(specPath, "utf8") : "";
-  const rustProtocolDir = path.join(root, "crates", "protocol", "src");
-  const rustProtocolText = readDirAll(rustProtocolDir, [".rs"], stripRustTestSection);
+  const rustCoreDir = path.join(root, "crates", "localpass-core", "src");
+  const rustCoreText = readDirAll(rustCoreDir, [".rs"], stripRustTestSection);
   const rustVaultText = readDirAll(path.join(root, "crates", "vault", "src"), [".rs"], stripRustTestSection);
-  const rustAllText = [rustProtocolText, rustVaultText].join("\n");
+  const rustAllText = [rustCoreText, rustVaultText].join("\n");
   const androidMainDir = path.join(root, "android", "app", "src", "main");
   const androidText = readDirAll(androidMainDir, [".kt"], stripKotlinComments);
 
@@ -856,7 +878,7 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
       addViolation("LP-SPEC-001", specPath, 1, `Missing protocol constant '${token}' in spec/protocol.md.`, "Keep spec/protocol.md synchronized.");
     }
     if (!rustAllText.includes(token)) {
-      addViolation("LP-SPEC-001", path.join(root, "crates", "protocol"), 1, `Missing protocol constant '${token}' in Rust core crates.`, "Verify Rust protocol/vault crates match spec/protocol.md.");
+      addViolation("LP-SPEC-001", path.join(root, "crates", "localpass-core"), 1, `Missing protocol constant '${token}' in Rust core crates.`, "Verify Rust localpass-core/vault crates match spec/protocol.md.");
     }
     if (!androidText.includes(token)) {
       addViolation("LP-SPEC-001", androidMainDir, 1, `Missing protocol constant '${token}' in Android app sources.`, "Verify Android Kotlin sources match spec/protocol.md.");
@@ -867,8 +889,8 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
     if (!constant.spec.test(specText)) {
       addViolation("LP-SPEC-001", specPath, 1, `Missing save protocol constant '${constant.name}' in spec/protocol.md.`, "Keep save constants synchronized across spec/protocol.md, Rust, and Android.");
     }
-    if (!constant.code.test(rustProtocolText)) {
-      addViolation("LP-SPEC-001", rustProtocolDir, 1, `Missing save protocol constant '${constant.name}' in crates/protocol/src.`, "Keep save constants synchronized in crates/protocol/src.");
+    if (!constant.code.test(rustCoreText)) {
+      addViolation("LP-SPEC-001", rustCoreDir, 1, `Missing save protocol constant '${constant.name}' in crates/localpass-core/src.`, "Keep save constants synchronized in crates/localpass-core/src.");
     }
     if (!constant.code.test(androidText)) {
       addViolation("LP-SPEC-001", androidMainDir, 1, `Missing save protocol constant '${constant.name}' in Android main sources.`, "Keep save constants synchronized in android/app/src/main.");

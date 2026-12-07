@@ -3,7 +3,7 @@
 1. **Architecture & Specs**: Read `spec/protocol.md` and `docs/FEATURE_MAP.md` before changing protocol, crypto, extension, or Android code. Read `docs/DEVELOPMENT_FLOW.md` for the Inverted Pyramid rules.
 2. **Hard Boundaries**:
    - PC (`crates/pc-helper`, `extension/`) MUST NEVER persist passwords, vault data, or use clipboard/storage APIs.
-   - `crates/pc-helper` MUST NOT depend on `localpass-vault`; `crates/protocol` MUST NOT depend on downstream crates.
+   - `crates/pc-helper` MUST NOT depend on `localpass-vault`; `crates/localpass-core` MUST NOT depend on async/downstream crates (`tokio`, `mdns-sd`, `localpass-transport`, `localpass-vault`).
    - Extension `content`, `background`, and `popup` contexts MUST NOT cross-import.
    - Android MUST keep `allowBackup="false"`, `AUTH_BIOMETRIC_STRONG`, `timeout = 0`, and `BiometricPrompt.CryptoObject`.
 3. **No Slop**:
