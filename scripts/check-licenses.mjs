@@ -36,6 +36,22 @@ export const ALLOWED_LICENSES = new Set([
   "Unicode-DFS-2016",
 ]);
 
+// Explicitly audited SPDX "license WITH exception" pairs. Any unlisted exception is rejected.
+export const ALLOWED_LICENSE_WITH_EXCEPTIONS = new Set([
+  "Apache-2.0 WITH LLVM-exception",
+]);
+
+// Keep aligned with android/app/build.gradle.kts `licensee { allowUrl(...) }`
+export const ALLOWED_ANDROID_LICENSE_URLS = new Set([
+  "https://www.bouncycastle.org/licence.html",
+  "https://chromium.googlesource.com/libyuv/libyuv/+/refs/heads/main/README.chromium",
+]);
+
+// Keep aligned with android/app/build.gradle.kts `licensee { allowDependency(...) }`
+export const ALLOWED_ANDROID_DEPENDENCIES = new Set([
+  "com.ibm.icu:icu4j@76.1",
+]);
+
 export const DENIED_LICENSE_PATTERNS = [
   /\bA?GPL\b/i,
   /\bLGPL\b/i,
@@ -180,10 +196,8 @@ export function isLicenseAllowed(expr) {
           return false;
         }
         const excValue = consume().value;
-        if (DENIED_LICENSE_PATTERNS.some((re) => re.test(excValue))) {
-          return false;
-        }
-        return isSingleLicenseAllowed(base);
+        const normalizedBase = normalizeLicenseId(base);
+        return ALLOWED_LICENSE_WITH_EXCEPTIONS.has(`${normalizedBase} WITH ${excValue}`);
       }
       return isSingleLicenseAllowed(base);
     }
@@ -234,26 +248,53 @@ export function checkNpmLockfile(lockfilePath) {
 function extractAndroidLicenses(dep) {
   // Cash App Licensee JSON report format (spdxLicenses / unknownLicenses)
   if (Array.isArray(dep.spdxLicenses) || Array.isArray(dep.unknownLicenses)) {
-    const spdx = (dep.spdxLicenses ?? [])
-      .map((l) => l?.identifier || l?.name)
-      .filter(Boolean);
-    if (spdx.length > 0) return spdx;
-    return (dep.unknownLicenses ?? [])
-      .map((l) => l?.name || l?.url)
-      .filter(Boolean);
+    const items = [];
+    for (const l of dep.spdxLicenses ?? []) {
+      const id = l?.identifier || l?.name || "";
+      const url = typeof l?.url === "string" ? l.url.trim() : "";
+      if (id || url) items.push({ id, url, label: id || url });
+    }
+    for (const l of dep.unknownLicenses ?? []) {
+      const id = l?.name || "";
+      const url = typeof l?.url === "string" ? l.url.trim() : "";
+      if (id || url) items.push({ id, url, label: id || url });
+    }
+    return items;
   }
 
   if (Array.isArray(dep.moduleLicenses)) {
     return dep.moduleLicenses
-      .map((l) => l?.moduleLicense || l?.spdxId || l?.identifier || l?.name)
+      .map((l) => {
+        const id = l?.moduleLicense || l?.spdxId || l?.identifier || l?.name || "";
+        const url = typeof (l?.moduleLicenseUrl || l?.url) === "string" ? (l?.moduleLicenseUrl || l?.url).trim() : "";
+        return id || url ? { id, url, label: id || url } : null;
+      })
       .filter(Boolean);
   }
   if (Array.isArray(dep.licenses)) {
     return dep.licenses
-      .map((l) => (typeof l === "string" ? l : l?.spdxId || l?.identifier || l?.name))
+      .map((l) => {
+        if (typeof l === "string") return { id: l, url: "", label: l };
+        const id = l?.spdxId || l?.identifier || l?.name || "";
+        const url = typeof l?.url === "string" ? l.url.trim() : "";
+        return id || url ? { id, url, label: id || url } : null;
+      })
       .filter(Boolean);
   }
-  return dep.license ? [dep.license] : [];
+  if (typeof dep.license === "string" && dep.license.trim() !== "") {
+    return [{ id: dep.license, url: "", label: dep.license }];
+  }
+  return [];
+}
+
+function isAndroidLicenseAllowed(lic) {
+  if (lic.id && isLicenseAllowed(lic.id)) {
+    return true;
+  }
+  if (lic.url && ALLOWED_ANDROID_LICENSE_URLS.has(lic.url)) {
+    return true;
+  }
+  return false;
 }
 
 export function checkAndroidLicenseReport(reportPath) {
@@ -261,19 +302,49 @@ export function checkAndroidLicenseReport(reportPath) {
     throw new Error(`Android license report not found: ${reportPath}`);
   }
   const raw = JSON.parse(fs.readFileSync(reportPath, "utf8"));
-  const entries = Array.isArray(raw) ? raw : raw.dependencies ?? [];
+  let entries;
+  if (Array.isArray(raw)) {
+    entries = raw;
+  } else if (raw && typeof raw === "object" && Array.isArray(raw.dependencies)) {
+    entries = raw.dependencies;
+  } else {
+    throw new Error(
+      `Unsupported Android license report format (expected an array or an object with a "dependencies" array): ${reportPath}`
+    );
+  }
+
+  if (entries.length === 0) {
+    throw new Error(`Android license report contains 0 dependencies: ${reportPath}`);
+  }
+
   const counts = {};
   const violations = [];
   let checked = 0;
 
   for (const dep of entries) {
-    checked++;
+    if (!dep || typeof dep !== "object") {
+      throw new Error(`Invalid dependency entry in Android license report: ${reportPath}`);
+    }
     const coordinate =
       dep.groupId && dep.artifactId ? `${dep.groupId}:${dep.artifactId}` : null;
     const name =
-      coordinate || dep.moduleName || dep.uniqueId || dep.artifact || dep.project || "unknown";
+      coordinate || dep.moduleName || dep.uniqueId || dep.artifact || dep.project || null;
+    if (!name) {
+      throw new Error(
+        `Unsupported Android license report entry (missing coordinate/name fields): ${reportPath}`
+      );
+    }
+
+    checked++;
     const version = dep.version || dep.moduleVersion || "unknown";
+    const depKey = `${name}@${version}`;
     const licenses = extractAndroidLicenses(dep);
+
+    if (ALLOWED_ANDROID_DEPENDENCIES.has(depKey)) {
+      const label = licenses.length > 0 ? licenses.map((l) => l.label).join(" OR ") : "<ALLOWLISTED_DEPENDENCY>";
+      counts[label] = (counts[label] ?? 0) + 1;
+      continue;
+    }
 
     if (licenses.length === 0) {
       counts["<MISSING>"] = (counts["<MISSING>"] ?? 0) + 1;
@@ -286,8 +357,8 @@ export function checkAndroidLicenseReport(reportPath) {
       continue;
     }
 
-    const allowed = licenses.some((lic) => isLicenseAllowed(lic));
-    const joined = licenses.join(" OR ");
+    const allowed = licenses.some((lic) => isAndroidLicenseAllowed(lic));
+    const joined = licenses.map((l) => l.label).join(" OR ");
     counts[joined] = (counts[joined] ?? 0) + 1;
     if (!allowed) {
       violations.push({

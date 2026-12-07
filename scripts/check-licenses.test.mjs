@@ -18,6 +18,8 @@ test("isLicenseAllowed handles compound SPDX expressions with parentheses and pr
   assert.equal(isLicenseAllowed("(MIT OR GPL-3.0-only) AND GPL-3.0-only"), false);
   assert.equal(isLicenseAllowed("MIT AND GPL-3.0-only"), false);
   assert.equal(isLicenseAllowed("Apache-2.0 WITH LLVM-exception"), true);
+  assert.equal(isLicenseAllowed("Apache-2.0 WITH Unlisted-exception"), false);
+  assert.equal(isLicenseAllowed("MIT WITH Unlisted-exception"), false);
   assert.equal(isLicenseAllowed("GPL-3.0-only WITH Classpath-exception-2.0"), false);
   assert.equal(isLicenseAllowed("The Apache Software License, Version 2.0"), true);
 });
@@ -32,7 +34,7 @@ test("isLicenseAllowed rejects empty or malformed SPDX expressions", () => {
   assert.equal(isLicenseAllowed("MIT Apache-2.0"), false);
 });
 
-test("checkAndroidLicenseReport parses Cash App Licensee 1.14.0 JSON format", () => {
+test("checkAndroidLicenseReport parses Cash App Licensee 1.14.0 JSON format and mirrors Gradle allowlists", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localpass-licensee-"));
   try {
     const reportPath = path.join(tmpDir, "artifacts.json");
@@ -46,6 +48,28 @@ test("checkAndroidLicenseReport parses Cash App Licensee 1.14.0 JSON format", ()
             identifier: "Apache-2.0",
             name: "Apache License 2.0",
             url: "https://www.apache.org/licenses/LICENSE-2.0",
+          },
+        ],
+      },
+      {
+        groupId: "org.bouncycastle",
+        artifactId: "bcprov-jdk18on",
+        version: "1.78.1",
+        unknownLicenses: [
+          {
+            name: "Bouncy Castle Licence",
+            url: "https://www.bouncycastle.org/licence.html",
+          },
+        ],
+      },
+      {
+        groupId: "com.ibm.icu",
+        artifactId: "icu4j",
+        version: "76.1",
+        unknownLicenses: [
+          {
+            name: "Unicode-3.0",
+            url: "https://raw.githubusercontent.com/unicode-org/icu/maint/maint-76/LICENSE",
           },
         ],
       },
@@ -76,13 +100,38 @@ test("checkAndroidLicenseReport parses Cash App Licensee 1.14.0 JSON format", ()
     fs.writeFileSync(reportPath, JSON.stringify(sample, null, 2), "utf8");
 
     const res = checkAndroidLicenseReport(reportPath);
-    assert.equal(res.checked, 3);
+    assert.equal(res.checked, 5);
     assert.equal(res.violations.length, 2);
     assert.equal(res.violations[0].package, "com.example:copyleft-lib");
     assert.equal(res.violations[0].version, "2.3.4");
     assert.equal(res.violations[0].license, "GPL-3.0-only");
     assert.equal(res.violations[1].package, "com.example:unknown-lib");
     assert.equal(res.violations[1].license, "Proprietary");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("checkAndroidLicenseReport rejects unrecognized or empty JSON formats", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "localpass-licensee-bad-"));
+  try {
+    const gradleModulePath = path.join(tmpDir, "module.json");
+    fs.writeFileSync(
+      gradleModulePath,
+      JSON.stringify({ formatVersion: "1.1", component: { group: "com.example" }, variants: [] }),
+      "utf8"
+    );
+    assert.throws(
+      () => checkAndroidLicenseReport(gradleModulePath),
+      /Unsupported Android license report format/
+    );
+
+    const emptyPath = path.join(tmpDir, "empty.json");
+    fs.writeFileSync(emptyPath, "[]", "utf8");
+    assert.throws(
+      () => checkAndroidLicenseReport(emptyPath),
+      /contains 0 dependencies/
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
