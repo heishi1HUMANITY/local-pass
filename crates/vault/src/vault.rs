@@ -1,10 +1,13 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use localpass_protocol::OriginValidator;
+use localpass_core::cbor::{decode_cbor_with_limits, VAULT_CBOR_LIMITS};
+use localpass_core::OriginValidator;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -13,6 +16,7 @@ use crate::crypto::{
     DeviceKeyWrapper,
 };
 use crate::error::VaultError;
+use crate::password_history::PasswordHistory;
 
 const VAULT_FILE_MAGIC: &[u8; 6] = b"LPVT\x01\x00";
 const VAULT_FORMAT_VERSION: u32 = 1;
@@ -78,8 +82,32 @@ mod bytes_serde {
     }
 }
 
+mod optional_bytes_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match bytes {
+            Some(b) => super::bytes_serde::serialize_vec(b, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wrapped(#[serde(deserialize_with = "super::bytes_serde::deserialize_vec")] Vec<u8>);
+        Option::<Wrapped>::deserialize(deserializer).map(|opt| opt.map(|w| w.0))
+    }
+}
+
 /// Decrypted vault credential entry. Secret material is zeroized on drop.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct VaultEntry {
     pub entry_id: String,
     pub origin: String,
@@ -88,6 +116,8 @@ pub struct VaultEntry {
     pub secret: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "PasswordHistory::is_empty")]
+    pub password_history: PasswordHistory,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -104,6 +134,7 @@ impl std::fmt::Debug for VaultEntry {
                 "totp_secret",
                 &self.totp_secret.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("password_history", &self.password_history)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()
@@ -122,6 +153,7 @@ pub struct NewVaultEntry {
 
 /// Explicit LPBK v1 projection, separate from runtime vault entries.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct BackupVaultEntry {
     pub entry_id: String,
     pub origin: String,
@@ -176,6 +208,7 @@ impl From<&BackupVaultEntry> for VaultEntry {
             username: entry.username.clone(),
             secret: entry.secret.clone(),
             totp_secret: entry.totp_secret.clone(),
+            password_history: PasswordHistory::default(),
             created_at: entry.created_at,
             updated_at: entry.updated_at,
         }
@@ -184,20 +217,29 @@ impl From<&BackupVaultEntry> for VaultEntry {
 
 /// Portable CBOR snapshot used in `LPBK` offline backups (`spec/protocol.md` §7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct VaultSnapshot {
     pub v: u32,
     pub created_at: u64,
     pub entries: Vec<BackupVaultEntry>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 struct EntrySecretPayload {
     secret: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     totp_secret: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_bytes_serde"
+    )]
+    password_history: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredEntry {
     entry_id: String,
     origin: String,
@@ -218,12 +260,14 @@ struct StoredEntry {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EncryptedVaultIndex {
     v: u32,
     entries: Vec<StoredEntry>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VaultFileEnvelope {
     v: u32,
     #[serde(
@@ -267,7 +311,7 @@ impl Vault {
         wrapper: &dyn DeviceKeyWrapper,
     ) -> Result<Self, VaultError> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
 
@@ -320,8 +364,7 @@ impl Vault {
                 "missing LPVT magic header".to_string(),
             ));
         }
-        let envelope: VaultFileEnvelope =
-            ciborium::from_reader(&bytes[6..]).map_err(|e| VaultError::Cbor(e.to_string()))?;
+        let envelope: VaultFileEnvelope = decode_cbor_with_limits(&bytes[6..], VAULT_CBOR_LIMITS)?;
         if envelope.v != VAULT_FORMAT_VERSION {
             return Err(VaultError::InvalidVaultFormat(format!(
                 "unsupported vault version {}",
@@ -349,8 +392,8 @@ impl Vault {
             &self.envelope.index_nonce,
             &self.envelope.encrypted_index,
         )?;
-        let index: EncryptedVaultIndex = ciborium::from_reader(index_bytes.as_slice())
-            .map_err(|e| VaultError::Cbor(e.to_string()))?;
+        let index: EncryptedVaultIndex =
+            decode_cbor_with_limits(index_bytes.as_slice(), VAULT_CBOR_LIMITS)?;
         if index.v != VAULT_FORMAT_VERSION {
             return Err(VaultError::InvalidVaultFormat(format!(
                 "unsupported index version {}",
@@ -368,8 +411,14 @@ impl Vault {
                 &stored.encrypted_secret_payload,
             )?;
             let mut secret_payload: EntrySecretPayload =
-                ciborium::from_reader(payload_bytes.as_slice())
-                    .map_err(|e| VaultError::Cbor(e.to_string()))?;
+                decode_cbor_with_limits(payload_bytes.as_slice(), VAULT_CBOR_LIMITS)?;
+            let password_history = match secret_payload.password_history.take() {
+                Some(raw) => {
+                    let raw = Zeroizing::new(raw);
+                    PasswordHistory::decode(&raw)?
+                }
+                None => PasswordHistory::default(),
+            };
             let entry = VaultEntry {
                 entry_id: stored.entry_id,
                 origin: stored.origin,
@@ -377,6 +426,7 @@ impl Vault {
                 username: stored.username,
                 secret: std::mem::take(&mut secret_payload.secret),
                 totp_secret: secret_payload.totp_secret.take(),
+                password_history,
                 created_at: stored.created_at,
                 updated_at: stored.updated_at,
             };
@@ -397,30 +447,43 @@ impl Vault {
         self.dek = None;
     }
 
-    /// Re-encrypts the vault index in memory and persists it to disk (if file-backed).
+    /// Re-encrypts the vault index and persists it atomically to disk (if file-backed).
+    ///
+    /// In-memory `envelope` is updated only after the disk commit succeeds.
     pub fn save(&mut self) -> Result<(), VaultError> {
         let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
-        let (index_nonce, encrypted_index) = Self::encrypt_entries(dek, &self.entries)?;
-        self.envelope.index_nonce = index_nonce;
-        self.envelope.encrypted_index = encrypted_index;
-
         let Some(path) = &self.path else {
             return Err(VaultError::NoPath);
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut out = Vec::from(VAULT_FILE_MAGIC.as_slice());
-        ciborium::into_writer(&self.envelope, &mut out)
-            .map_err(|e| VaultError::Cbor(e.to_string()))?;
+        let (index_nonce, encrypted_index) = Self::encrypt_entries(dek, &self.entries)?;
+        let candidate = VaultFileEnvelope {
+            v: self.envelope.v,
+            wrapped_dek: self.envelope.wrapped_dek.clone(),
+            index_nonce,
+            encrypted_index,
+        };
+        write_envelope_atomic(path, &candidate)?;
+        self.envelope = candidate;
+        Ok(())
+    }
 
-        // Write via sibling temp file then rename to avoid partial writes.
-        let tmp_path = path.with_extension("vault.tmp");
-        std::fs::write(&tmp_path, &out)?;
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+    fn commit_entries(&mut self, next_entries: Vec<VaultEntry>) -> Result<(), VaultError> {
+        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        if let Some(path) = &self.path {
+            let (index_nonce, encrypted_index) = Self::encrypt_entries(dek, &next_entries)?;
+            let candidate = VaultFileEnvelope {
+                v: self.envelope.v,
+                wrapped_dek: self.envelope.wrapped_dek.clone(),
+                index_nonce,
+                encrypted_index,
+            };
+            write_envelope_atomic(path, &candidate)?;
+            self.envelope = candidate;
         }
-        std::fs::rename(&tmp_path, path)?;
+        for entry in &mut self.entries {
+            entry.zeroize();
+        }
+        self.entries = next_entries;
         Ok(())
     }
 
@@ -441,13 +504,13 @@ impl Vault {
             username: new_entry.username.clone(),
             secret: new_entry.secret.clone(),
             totp_secret: new_entry.totp_secret.clone(),
+            password_history: PasswordHistory::default(),
             created_at: now,
             updated_at: now,
         };
-        self.entries.push(entry.clone());
-        if self.path.is_some() {
-            self.save()?;
-        }
+        let mut next_entries = self.entries.clone();
+        next_entries.push(entry.clone());
+        self.commit_entries(next_entries)?;
         Ok(entry)
     }
 
@@ -459,20 +522,21 @@ impl Vault {
         if let Some(secret) = &entry.totp_secret {
             crate::totp::decode_totp_secret(secret)?;
         }
+        if !entry.password_history.is_empty() {
+            let _ = entry.password_history.encode()?;
+        }
         let canon = OriginValidator::new(true).canonicalize(&entry.origin)?;
         entry.origin = canon.canonical;
-        if let Some(existing) = self
-            .entries
+        let mut next_entries = self.entries.clone();
+        if let Some(existing) = next_entries
             .iter_mut()
             .find(|e| e.entry_id == entry.entry_id)
         {
             *existing = entry;
         } else {
-            self.entries.push(entry);
+            next_entries.push(entry);
         }
-        if self.path.is_some() {
-            self.save()?;
-        }
+        self.commit_entries(next_entries)?;
         Ok(())
     }
 
@@ -482,10 +546,11 @@ impl Vault {
             return Err(VaultError::Locked);
         }
         let before = self.entries.len();
-        self.entries.retain(|e| e.entry_id != entry_id);
-        let removed = self.entries.len() != before;
-        if removed && self.path.is_some() {
-            self.save()?;
+        let mut next_entries = self.entries.clone();
+        next_entries.retain(|e| e.entry_id != entry_id);
+        let removed = next_entries.len() != before;
+        if removed {
+            self.commit_entries(next_entries)?;
         }
         Ok(removed)
     }
@@ -577,10 +642,7 @@ impl Vault {
             cloned.origin = canon.canonical;
             imported.push(cloned);
         }
-        self.entries = imported;
-        if self.path.is_some() {
-            self.save()?;
-        }
+        self.commit_entries(imported)?;
         Ok(())
     }
 
@@ -593,9 +655,15 @@ impl Vault {
             let mut nonce = [0u8; 12];
             OsRng.fill_bytes(&mut nonce);
 
+            let history_bytes = if entry.password_history.is_empty() {
+                None
+            } else {
+                Some(entry.password_history.encode()?.to_vec())
+            };
             let secret_payload = EntrySecretPayload {
                 secret: entry.secret.clone(),
                 totp_secret: entry.totp_secret.clone(),
+                password_history: history_bytes,
             };
             let mut secret_bytes = Zeroizing::new(Vec::new());
             ciborium::into_writer(&secret_payload, &mut *secret_bytes)
@@ -629,6 +697,34 @@ impl Vault {
         let encrypted_index = encrypt_vault_index(dek, &index_nonce, &index_bytes)?;
         Ok((index_nonce, encrypted_index))
     }
+}
+
+fn write_envelope_atomic(path: &Path, envelope: &VaultFileEnvelope) -> Result<(), VaultError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let mut out = Vec::from(VAULT_FILE_MAGIC.as_slice());
+    ciborium::into_writer(envelope, &mut out).map_err(|e| VaultError::Cbor(e.to_string()))?;
+
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(&out)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| VaultError::Io(e.error))?;
+
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 fn now_unix_secs() -> u64 {
@@ -696,5 +792,108 @@ mod tests {
         assert!(reopened2.unlock(&wrong).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_history_persists_in_vault_but_omitted_from_lpbk_snapshot() {
+        let dir = std::env::temp_dir().join(format!("lp-vault-hist-{}", Uuid::new_v4()));
+        let vault_path = dir.join("vault.dat");
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+
+        let mut vault = Vault::init(&vault_path, &wrapper).unwrap();
+        let mut entry = vault
+            .add_entry(NewVaultEntry {
+                origin: "https://example.com".to_string(),
+                allow_subdomains: false,
+                username: "alice".to_string(),
+                secret: "initial-pw".to_string(),
+                totp_secret: None,
+            })
+            .unwrap();
+
+        let next_hist = entry
+            .password_history
+            .displace_strict(&entry.secret, "rotated-pw", 1_700_000_001)
+            .unwrap()
+            .unwrap();
+        entry.secret = "rotated-pw".to_string();
+        entry.password_history = next_hist;
+        vault.upsert_entry(entry.clone()).unwrap();
+
+        // Snapshot for LPBK must not carry password_history
+        let snap = vault.export_snapshot().unwrap();
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].secret, "rotated-pw");
+
+        vault.lock();
+        let mut reopened = Vault::open_locked(&vault_path).unwrap();
+        reopened.unlock(&wrapper).unwrap();
+        let loaded = reopened.get_entry(&entry.entry_id).unwrap().unwrap();
+        assert_eq!(loaded.secret, "rotated-pw");
+        assert_eq!(
+            loaded.password_history.pinned.as_ref().unwrap().password,
+            "initial-pw"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_disk_commit_leaves_in_memory_vault_unchanged() {
+        let dir = std::env::temp_dir().join(format!("lp-vault-fail-{}", Uuid::new_v4()));
+        let vault_path = dir.join("vault.dat");
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+
+        let mut vault = Vault::init(&vault_path, &wrapper).unwrap();
+        let initial = vault
+            .add_entry(NewVaultEntry {
+                origin: "https://example.com".to_string(),
+                allow_subdomains: false,
+                username: "alice".to_string(),
+                secret: "pw-1".to_string(),
+                totp_secret: None,
+            })
+            .unwrap();
+
+        // Replace target file with a directory so persist(path) fails
+        std::fs::remove_file(&vault_path).unwrap();
+        std::fs::create_dir_all(&vault_path).unwrap();
+
+        let res = vault.add_entry(NewVaultEntry {
+            origin: "https://other.example".to_string(),
+            allow_subdomains: false,
+            username: "bob".to_string(),
+            secret: "pw-2".to_string(),
+            totp_secret: None,
+        });
+        assert!(res.is_err());
+        let entries = vault.list_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry_id, initial.entry_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_rejects_oversized_password_history() {
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+        let mut vault = Vault::in_memory(&wrapper).unwrap();
+        let mut entry = vault
+            .add_entry(NewVaultEntry {
+                origin: "https://example.com".to_string(),
+                allow_subdomains: false,
+                username: "alice".to_string(),
+                secret: "pw-1".to_string(),
+                totp_secret: None,
+            })
+            .unwrap();
+        entry.password_history = PasswordHistory {
+            pinned: Some(crate::password_history::HistoryValue {
+                password: "x".repeat(4100),
+                replaced_at: 1,
+            }),
+            recent: Vec::new(),
+        };
+        assert!(vault.upsert_entry(entry).is_err());
     }
 }

@@ -23,6 +23,30 @@
     ],
     "second_handshake_hex": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b932e61f03d8c6139b8f0893f9bc6c8d2"
   },
+  "kk_save": {
+    "first_handshake_hex": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6bf9d3055d5f4c1277e5da75a277ad4d08",
+    "pc_to_phone": [
+      {
+        "ciphertext_hex": "b3585d48aec12acb6d7a895ee1d8cb10a39924e8024815adf48bf2",
+        "payload_hex": "6669727374206672616d65"
+      },
+      {
+        "ciphertext_hex": "77766e3098892fba8d09a3e225ff44ccdaf8b109adfb097677601536",
+        "payload_hex": "7365636f6e64206672616d65"
+      }
+    ],
+    "phone_to_pc": [
+      {
+        "ciphertext_hex": "28f345505e98ce26867fb96a074de714317272d11cddcd9977380f",
+        "payload_hex": "6669727374206672616d65"
+      },
+      {
+        "ciphertext_hex": "faf77497ec8b8434670c36e622fab33ebea5f672e4d64999c84ba0db",
+        "payload_hex": "7365636f6e64206672616d65"
+      }
+    ],
+    "second_handshake_hex": "7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14badc659da091fe7bdd581959bc96c404"
+  },
   "kk_session": {
     "first_handshake_hex": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b6ef4e54096982c9dc57f9aa40aa9cdf8",
     "pc_to_phone": [

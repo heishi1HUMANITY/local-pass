@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Context, Result};
-use localpass_protocol::{
+use localpass_core::{
     NoiseHandshake, PairingConfirmation, PairingQrPayload, PairingReady, PairingRequest,
-    PairingResponse, ReliableFrameTransport, SessionKind, TcpFrameTransport,
+    PairingResponse, SessionKind,
 };
+use localpass_transport::{parse_local_endpoint, ReliableFrameTransport, TcpFrameTransport};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -61,7 +62,7 @@ pub async fn pair_with_pc(
         .map(|s| s.to_string())
         .unwrap_or_else(|| validated.endpoints[0].clone());
 
-    let addr = localpass_protocol::transport::parse_local_endpoint(&endpoint)
+    let addr = parse_local_endpoint(&endpoint)
         .context("pairing endpoint must be a local IP address and port")?;
     let mut transport = tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -121,8 +122,8 @@ pub async fn pair_with_pc(
     )?;
 
     Ok(PairResult {
-        pc_id: validated.pc_id,
-        pc_name: validated.pc_name,
+        pc_id: validated.pc_id.clone(),
+        pc_name: validated.pc_name.clone(),
         sas,
         endpoint,
     })

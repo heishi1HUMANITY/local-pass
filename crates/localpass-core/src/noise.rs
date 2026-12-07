@@ -5,11 +5,11 @@ use snow::{Builder, HandshakeState, TransportState};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::ProtocolError;
-use crate::transport::MAX_FRAME_BYTES;
+use crate::framing::{SessionKind, DEMUX_PAIRING, MAX_FRAME_BYTES};
 
 /// Noise pattern used for pairing sessions (Phone = Initiator, PC = Responder).
 pub const NOISE_PAIR_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
-/// Noise pattern used for authenticated fill sessions (PC = Initiator, Phone = Responder).
+/// Noise pattern used for authenticated fill and save sessions (PC = Initiator, Phone = Responder).
 pub const NOISE_SESS_PATTERN: &str = "Noise_KK_25519_ChaChaPoly_BLAKE2s";
 /// Prologue for pairing sessions (17 bytes ASCII).
 pub const PAIR_PROLOGUE: &[u8] = b"localpass-v1-pair";
@@ -191,16 +191,25 @@ impl NoiseHandshake {
         Ok(Self { state })
     }
 
-    /// Attempts to accept an incoming `Noise_KK` first handshake message against a list of known PC public keys.
+    /// Attempts to accept an incoming `Noise_KK` first handshake message for `kind`
+    /// (`SessionKind::Session` or `SessionKind::Save`) against a list of known PC public keys.
     ///
     /// Returns `(matched_pc_pub, handshake_state, decrypted_payload)` if one of the known keys authenticates the frame.
     pub fn accept_session_from_known(
         phone_keypair: &StaticKeypair,
+        kind: SessionKind,
         known_pc_pubs: &[[u8; 32]],
         first_msg: &[u8],
     ) -> Result<([u8; 32], Self, Vec<u8>), ProtocolError> {
+        if kind == SessionKind::Pairing {
+            return Err(ProtocolError::InvalidDemuxByte(DEMUX_PAIRING));
+        }
         for pc_pub in known_pc_pubs {
-            let mut hs = Self::new_session_responder(phone_keypair, pc_pub)?;
+            let mut hs = match kind {
+                SessionKind::Session => Self::new_session_responder(phone_keypair, pc_pub)?,
+                SessionKind::Save => Self::new_save_responder(phone_keypair, pc_pub)?,
+                SessionKind::Pairing => unreachable!(),
+            };
             if let Ok(payload) = hs.read_message(first_msg) {
                 return Ok((*pc_pub, hs, payload));
             }
@@ -357,8 +366,12 @@ mod tests {
             NoiseHandshake::new_session_responder(&phone_kp, pc_kp.public_bytes()).unwrap();
         assert!(responder.read_message(&msg1).is_err());
 
-        let accepted =
-            NoiseHandshake::accept_session_from_known(&phone_kp, &[*pc_kp.public_bytes()], &msg1);
+        let accepted = NoiseHandshake::accept_session_from_known(
+            &phone_kp,
+            SessionKind::Session,
+            &[*pc_kp.public_bytes()],
+            &msg1,
+        );
         assert!(matches!(
             accepted,
             Err(ProtocolError::UnrecognizedRemoteKey)
@@ -373,8 +386,21 @@ mod tests {
         let first = save.write_message(b"").unwrap();
         let mut fill = NoiseHandshake::new_session_responder(&phone, pc.public_bytes()).unwrap();
         assert!(fill.read_message(&first).is_err());
-        let mut responder = NoiseHandshake::new_save_responder(&phone, pc.public_bytes()).unwrap();
-        responder.read_message(&first).unwrap();
+        assert!(NoiseHandshake::accept_session_from_known(
+            &phone,
+            SessionKind::Session,
+            &[*pc.public_bytes()],
+            &first,
+        )
+        .is_err());
+        let (matched, mut responder, _) = NoiseHandshake::accept_session_from_known(
+            &phone,
+            SessionKind::Save,
+            &[*pc.public_bytes()],
+            &first,
+        )
+        .unwrap();
+        assert_eq!(matched, *pc.public_bytes());
         let second = responder.write_message(b"").unwrap();
         save.read_message(&second).unwrap();
         assert!(save.is_handshake_finished());
@@ -389,9 +415,13 @@ mod tests {
             NoiseHandshake::new_session_initiator(&pc_kp, phone_kp.public_bytes()).unwrap();
         let msg1 = initiator.write_message(b"").unwrap();
 
-        let (matched, mut responder, _) =
-            NoiseHandshake::accept_session_from_known(&phone_kp, &[*pc_kp.public_bytes()], &msg1)
-                .unwrap();
+        let (matched, mut responder, _) = NoiseHandshake::accept_session_from_known(
+            &phone_kp,
+            SessionKind::Session,
+            &[*pc_kp.public_bytes()],
+            &msg1,
+        )
+        .unwrap();
         assert_eq!(matched, *pc_kp.public_bytes());
 
         let msg2 = responder.write_message(b"").unwrap();

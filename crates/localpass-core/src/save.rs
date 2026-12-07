@@ -1,3 +1,4 @@
+use crate::cbor::{decode_cbor, encode_cbor};
 use crate::error::ProtocolError;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -116,7 +117,17 @@ impl SaveCommand {
                     "save origins must be canonical".into(),
                 ));
             }
-            let invalid_account = username.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+            let invalid_account = username.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    )
+            });
             if username.is_empty()
                 || username.len() > MAX_SAVE_USERNAME_BYTES
                 || invalid_account
@@ -130,10 +141,10 @@ impl SaveCommand {
     }
     pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
         self.validate()?;
-        encode(self)
+        encode_cbor(self)
     }
     pub fn from_cbor(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let value: Self = decode(bytes)?;
+        let value: Self = decode_cbor(bytes)?;
         value.validate()?;
         Ok(value)
     }
@@ -228,30 +239,13 @@ impl SaveReply {
     }
     pub fn to_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
         self.validate()?;
-        encode(self)
+        encode_cbor(self)
     }
     pub fn from_cbor(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let value: Self = decode(bytes)?;
+        let value: Self = decode_cbor(bytes)?;
         value.validate()?;
         Ok(value)
     }
-}
-fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, ProtocolError> {
-    let mut out = Vec::new();
-    ciborium::into_writer(v, &mut out).map_err(|e| ProtocolError::CborEncode(e.to_string()))?;
-    Ok(out)
-}
-fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ProtocolError> {
-    if bytes.len() > crate::transport::MAX_FRAME_BYTES {
-        return Err(ProtocolError::CborDecode("save message too large".into()));
-    }
-    let mut cursor = std::io::Cursor::new(bytes);
-    let result =
-        ciborium::from_reader(&mut cursor).map_err(|e| ProtocolError::CborDecode(e.to_string()))?;
-    if cursor.position() != bytes.len() as u64 {
-        return Err(ProtocolError::CborDecode("trailing CBOR data".into()));
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

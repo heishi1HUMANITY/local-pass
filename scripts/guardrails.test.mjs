@@ -9,6 +9,7 @@ import {
   checkAndroidInvariants,
   checkConformanceHygiene,
   checkCsprngAndTestRngGuardrails,
+  checkRustCrateBoundaries,
   checkSupplyChainGuardrails,
   checkDocAndModelIntegrity,
   checkEnglishOnlyDocs,
@@ -178,7 +179,7 @@ bounds 1-512 1-1024 1..120000
 
   writeFixtureFile(
     root,
-    "crates/protocol/src/save.rs",
+    "crates/localpass-core/src/save.rs",
     `pub const PAIRING: &str = "localpass-v1-pair";
 pub const SESS: &str = "localpass-v1-sess";
 pub const SAS: &str = "localpass-sas-v1";
@@ -491,7 +492,7 @@ test("LP-SEC-002 ignores comments mentioning SharedPreferences in PairingStore.k
 test("LP-SPEC-001 passes on valid fixture (accepting 120_000 and 120000 in code)", () => {
   withTempFixture(createValidSpecFixture, (root) => {
     assert.deepEqual(checkSpecSync(root), []);
-    const saveRs = path.join(root, "crates/protocol/src/save.rs");
+    const saveRs = path.join(root, "crates/localpass-core/src/save.rs");
     fs.writeFileSync(saveRs, fs.readFileSync(saveRs, "utf8").replace("120_000", "120000"), "utf8");
     assert.deepEqual(checkSpecSync(root), []);
   });
@@ -500,17 +501,17 @@ test("LP-SPEC-001 passes on valid fixture (accepting 120_000 and 120000 in code)
 test("LP-SPEC-001 rejects missing save constants across spec, Rust, and Android", () => {
   const cases = [
     { file: "spec/protocol.md", token: "0x03", expected: "0x03" },
-    { file: "crates/protocol/src/save.rs", token: "localpass-v1-save", expected: "localpass-v1-save" },
+    { file: "crates/localpass-core/src/save.rs", token: "localpass-v1-save", expected: "localpass-v1-save" },
     { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "512", expected: "512" },
-    { file: "crates/protocol/src/save.rs", token: "1024", expected: "1024" },
+    { file: "crates/localpass-core/src/save.rs", token: "1024", expected: "1024" },
     { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "120_000", expected: "120000" },
     { file: "spec/protocol.md", token: "save_quote_req", expected: "save_quote_req" },
-    { file: "crates/protocol/src/save.rs", token: "save_quote_res", expected: "save_quote_res" },
+    { file: "crates/localpass-core/src/save.rs", token: "save_quote_res", expected: "save_quote_res" },
     { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "save_req", expected: "save_req" },
-    { file: "crates/protocol/src/save.rs", token: "save_res", expected: "save_res" },
+    { file: "crates/localpass-core/src/save.rs", token: "save_res", expected: "save_res" },
     { file: "spec/protocol.md", token: "save_status_req", expected: "save_status_req" },
     { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "save_status_res", expected: "save_status_res" },
-    { file: "crates/protocol/src/save.rs", token: "save_cancel_req", expected: "save_cancel_req" },
+    { file: "crates/localpass-core/src/save.rs", token: "save_cancel_req", expected: "save_cancel_req" },
     { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "save_cancel_res", expected: "save_cancel_res" },
   ];
 
@@ -536,7 +537,7 @@ test("LP-SPEC-001 does not let substring identifiers or #[cfg(test)] satisfy sav
   withTempFixture(
     (root) => {
       createValidSpecFixture(root);
-      const saveRs = path.join(root, "crates/protocol/src/save.rs");
+      const saveRs = path.join(root, "crates/localpass-core/src/save.rs");
       const updated = fs
         .readFileSync(saveRs, "utf8")
         .replace('"save_res"', '"new_save_responder"')
@@ -707,7 +708,7 @@ INVARIANTS
 `
   );
 
-  writeFixtureFile(root, "crates/protocol/src/alpha.rs", "pub fn alpha() {}\n");
+  writeFixtureFile(root, "crates/localpass-core/src/alpha.rs", "pub fn alpha() {}\n");
   writeFixtureFile(root, "crates/vault/src/beta.rs", "pub fn beta() {}\n");
   writeFixtureFile(root, "extension/tests/alpha.test.ts", "// test\n");
   writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/autofill/Filler.kt", "class Filler\n");
@@ -759,7 +760,7 @@ Specs live in \`formal/*.tla\` and \`formal/*.cfg\`.
 
 | Feature ID | Feature | Primary Code Paths | TLA+ Module & Actions | Checked Safety / Liveness Properties | Implementation & Conformance Tests | Guardrail Rules |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **FEAT-01** | Alpha | [alpha.rs](../crates/protocol/src/alpha.rs), \`android/app/src/main/java/com/localpass/app/autofill/\` | [AlphaModel.tla](../formal/AlphaModel.tla) (\`Start\`, \`Approve\`) | \`AlphaModel.cfg\`: \`TypeOK\`, \`SafeRelease\`, \`Terminates\` | \`alpha.test.ts\` | \`LP-SPEC-001\`, \`LP-DOC-001\` |
+| **FEAT-01** | Alpha | [alpha.rs](../crates/localpass-core/src/alpha.rs), \`android/app/src/main/java/com/localpass/app/autofill/\` | [AlphaModel.tla](../formal/AlphaModel.tla) (\`Start\`, \`Approve\`) | \`AlphaModel.cfg\`: \`TypeOK\`, \`SafeRelease\`, \`Terminates\` | \`alpha.test.ts\` | \`LP-SPEC-001\`, \`LP-DOC-001\` |
 | **FEAT-02** | Beta | \`crates/vault/src/beta.rs\` | [BetaModel.tla](../formal/BetaModel.tla) (\`Commit\`) | \`BetaModel.cfg\`: \`TypeOK\`, \`NoLeak\` | \`crates/vault/src/beta.rs\` | \`LP-ARCH-001\`, \`LP-DOC-002\` |
 `
   );
@@ -873,7 +874,7 @@ test("LP-DOC-001 detects broken markdown links, broken backticked paths, and unk
       const fmPath = path.join(root, "docs/FEATURE_MAP.md");
       const broken = fs
         .readFileSync(fmPath, "utf8")
-        .replace("[alpha.rs](../crates/protocol/src/alpha.rs)", "[missing.rs](../crates/protocol/src/missing.rs)")
+        .replace("[alpha.rs](../crates/localpass-core/src/alpha.rs)", "[missing.rs](../crates/localpass-core/src/missing.rs)")
         .replace("`crates/vault/src/beta.rs`", "`crates/vault/src/gone.rs`")
         .replace("`alpha.test.ts`", "`missing.test.ts`")
         .replace("`LP-SPEC-001`", "`LP-FAKE-999`");
@@ -1248,6 +1249,33 @@ test("LP-CI-001 catches workflow npm install, raw gradle, cargo +toolchain, .git
       const violations = checkSupplyChainGuardrails(root);
       assert.equal(violations.length, 6);
       assert.ok(violations.every((v) => v.ruleId === "LP-CI-001"));
+    }
+  );
+});
+
+test("LP-ARCH-001 enforces pure-sync localpass-core and vault boundaries", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "crates/localpass-core/Cargo.toml",
+        `[package]\nname = "localpass-core"\n[dependencies]\ntokio = "1"\nmdns-sd = "0.11"\n`
+      );
+      writeFixtureFile(
+        root,
+        "crates/vault/Cargo.toml",
+        `[package]\nname = "localpass-vault"\n[dependencies]\nlocalpass-transport = { path = "../localpass-transport" }\n`
+      );
+      writeFixtureFile(
+        root,
+        "crates/localpass-transport/Cargo.toml",
+        `[package]\nname = "localpass-transport"\n[dependencies]\nlocalpass-vault = { path = "../vault" }\n`
+      );
+    },
+    (root) => {
+      const violations = checkRustCrateBoundaries(root);
+      assert.equal(violations.length, 4);
+      assert.ok(violations.every((v) => v.ruleId === "LP-ARCH-001"));
     }
   );
 });

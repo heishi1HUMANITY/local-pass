@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use localpass_protocol::{FillStatus, StaticKeypair};
+use localpass_core::{FillStatus, StaticKeypair};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};

@@ -10,8 +10,9 @@ name = "localpass-pc-helper"
 path = "src/main.rs"
 
 [dependencies]
-tempfile = "3"
-localpass-protocol = { path = "../protocol" }
+tempfile.workspace = true
+localpass-core = { path = "../localpass-core" }
+localpass-transport = { path = "../localpass-transport" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

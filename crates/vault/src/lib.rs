@@ -4,6 +4,7 @@
 pub mod backup;
 pub mod crypto;
 pub mod error;
+pub mod password_history;
 mod totp;
 pub mod vault;
 
@@ -17,5 +18,6 @@ pub use crypto::{
     LocalSoftwareKeyWrapper, VAULT_HKDF_SALT, VAULT_INDEX_AAD, VAULT_INDEX_INFO,
 };
 pub use error::VaultError;
+pub use password_history::{HistoryValue, PasswordHistory, MAX_HISTORY_BYTES, MAX_RECENT_HISTORY};
 pub use totp::generate_totp_code;
 pub use vault::{BackupVaultEntry, NewVaultEntry, Vault, VaultEntry, VaultSnapshot};

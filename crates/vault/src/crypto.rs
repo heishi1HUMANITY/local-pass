@@ -65,10 +65,23 @@ impl LocalSoftwareKeyWrapper {
                 .map_err(|_| VaultError::InvalidVaultFormat("KEK file must be 32 bytes".into()))?;
             Ok(Self::from_key(key))
         } else {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
             let wrapper = Self::generate();
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)?;
+                file.write_all(wrapper.kek.as_slice())?;
+                file.sync_all()?;
+            }
+            #[cfg(not(unix))]
             std::fs::write(path, wrapper.kek.as_slice())?;
             Ok(wrapper)
         }

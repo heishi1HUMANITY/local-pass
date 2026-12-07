@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::LazyLock;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::ProtocolError;
 
@@ -68,11 +68,24 @@ impl OriginValidator {
             )));
         }
 
+        let port = url.port();
+        if port == Some(0) {
+            return Err(ProtocolError::InvalidOrigin(format!(
+                "port 0 is forbidden in origin: {trimmed}"
+            )));
+        }
+
         let scheme = url.scheme().to_ascii_lowercase();
-        let ascii_host = url
-            .host_str()
-            .ok_or_else(|| ProtocolError::InvalidOrigin("origin missing host".to_string()))?
-            .to_ascii_lowercase();
+        let ascii_host = match url.host() {
+            Some(Host::Domain(dom)) => dom.to_ascii_lowercase(),
+            Some(Host::Ipv4(v4)) => v4.to_string(),
+            Some(Host::Ipv6(v6)) => format!("[{v6}]"),
+            None => {
+                return Err(ProtocolError::InvalidOrigin(
+                    "origin missing host".to_string(),
+                ));
+            }
+        };
 
         if ascii_host.is_empty() || ascii_host.ends_with('.') {
             return Err(ProtocolError::InvalidOrigin(format!(
@@ -98,7 +111,6 @@ impl OriginValidator {
             }
         }
 
-        let port = url.port();
         let canonical = match port {
             Some(p) => format!("{scheme}://{ascii_host}:{p}"),
             None => format!("{scheme}://{ascii_host}"),
@@ -261,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_userinfo_paths_queries_fragments_and_insecure_http() {
+    fn rejects_userinfo_paths_queries_fragments_port_zero_and_insecure_http() {
         let strict = OriginValidator::new(false);
         assert!(strict
             .canonicalize("https://user:pass@example.com")
@@ -270,6 +282,7 @@ mod tests {
         assert!(strict.canonicalize("https://example.com/login").is_err());
         assert!(strict.canonicalize("https://example.com/?x=1").is_err());
         assert!(strict.canonicalize("https://example.com/#top").is_err());
+        assert!(strict.canonicalize("https://example.com:0").is_err());
         assert!(strict.canonicalize("http://localhost:3000").is_err());
         assert!(strict.canonicalize("http://example.com").is_err());
 
@@ -282,9 +295,39 @@ mod tests {
             dev.canonicalize("http://127.0.0.1:3000").unwrap().canonical,
             "http://127.0.0.1:3000"
         );
+        assert!(dev.canonicalize("http://[::1]:3000").is_err());
         assert!(dev.canonicalize("http://0.0.0.0:3000").is_err());
         assert!(dev.canonicalize("http://192.168.1.50:3000").is_err());
         assert!(dev.canonicalize("http://example.com").is_err());
+    }
+
+    #[test]
+    fn normalizes_ipv6_per_rfc5952() {
+        let v = OriginValidator::new(false);
+        assert_eq!(
+            v.canonicalize("https://[2001:0DB8:0000:0000::1]:443")
+                .unwrap()
+                .canonical,
+            "https://[2001:db8::1]"
+        );
+        assert_eq!(
+            v.canonicalize("https://[0:0:0:0:0:0:0:1]")
+                .unwrap()
+                .canonical,
+            "https://[::1]"
+        );
+        assert_eq!(
+            v.canonicalize("https://[2001:db8:0:1:1:1:1:1]")
+                .unwrap()
+                .canonical,
+            "https://[2001:db8:0:1:1:1:1:1]"
+        );
+        assert_eq!(
+            v.canonicalize("https://[::ffff:192.0.2.1]")
+                .unwrap()
+                .canonical,
+            "https://[::ffff:192.0.2.1]"
+        );
     }
 
     #[test]

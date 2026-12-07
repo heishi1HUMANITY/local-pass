@@ -1,3 +1,8 @@
+use localpass_core::{
+    FillAction, FillRequest, FillResponse, FillStatus, NoiseHandshake, NoiseTransport,
+    OriginValidator, PairingQrPayload, PairingRequest, PairingResponse, ProtocolError, ReplayGuard,
+    SessionKind, StaticKeypair, MAX_CREDENTIAL_TTL_MS,
+};
 use localpass_pc_helper::native_messaging::{
     read_native_frame, write_native_frame, NativeRequest, NativeResponse,
 };
@@ -5,12 +10,7 @@ use localpass_pc_helper::service::{PairingMode, PcHelperService};
 use localpass_phone_sim::pair::pair_with_pc;
 use localpass_phone_sim::server::{start_phone_server, RunningPhoneServer, ServeConfig};
 use localpass_phone_sim::state::PhoneState;
-use localpass_protocol::{
-    FillAction, FillRequest, FillResponse, FillStatus, NoiseHandshake, NoiseTransport,
-    OriginValidator, PairingQrPayload, PairingRequest, PairingResponse, ProtocolError,
-    ReliableFrameTransport, ReplayGuard, SessionKind, StaticKeypair, TcpFrameTransport,
-    MAX_CREDENTIAL_TTL_MS,
-};
+use localpass_transport::{ReliableFrameTransport, TcpFrameTransport};
 use localpass_vault::{
     LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, RecoveryKey, Vault, BACKUP_MAGIC,
 };
@@ -395,7 +395,11 @@ async fn test_1_pairing_and_noise_kk_e2e() {
     assert_eq!(phone_sas.len(), 6);
     assert!(phone_sas.chars().all(|c| c.is_ascii_digit()));
 
-    let pair_req = PairingRequest::new(parsed_qr.token, "phone-e2e-1", "Pixel-Test");
+    let pair_req = PairingRequest::new(
+        parsed_qr.token,
+        "22222222-3333-4444-8555-666666666666",
+        "Pixel-Test",
+    );
     phone_tx
         .send_frame(&phone_noise.encrypt(&pair_req.to_cbor().unwrap()).unwrap())
         .await

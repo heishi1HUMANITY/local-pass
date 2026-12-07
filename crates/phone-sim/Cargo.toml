@@ -10,14 +10,14 @@ name = "localpass-phone-sim"
 path = "src/main.rs"
 
 [dependencies]
-subtle = "2"
-localpass-protocol = { path = "../protocol" }
+localpass-core = { path = "../localpass-core" }
+localpass-transport = { path = "../localpass-transport" }
 localpass-vault = { path = "../vault" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 rand.workspace = true
 zeroize.workspace = true
 base64.workspace = true
@@ -27,7 +27,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 localpass-pc-helper = { path = "../pc-helper" }
 
 [lints]

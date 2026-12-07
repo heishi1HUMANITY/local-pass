@@ -4,6 +4,12 @@
 //! - Direction 2: Execute TLC-verified scenario bundles from `formal/conformance/scenarios/`
 //!   against the deterministic Rust scenario runner, plus deliberate-mismatch tests.
 
+use localpass_core::save::{SaveCommand, SaveMode, SaveStatus};
+use localpass_core::{
+    encode_frame, validate_frame_len, BleChunkCodec, FillAction, FillRequest, FillResponse,
+    FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload, ReplayGuard, SessionKind,
+    StaticKeypair, MAX_CREDENTIAL_TTL_MS,
+};
 use localpass_e2e_tests::scenario_exec::{verify_bundle, verify_scenario, FaultInjection};
 use localpass_e2e_tests::trace::{CanonicalTrace, Decision, ScenarioBundle, TraceEvent, TraceIds};
 use localpass_pc_helper::fill::{execute_fill, FillParams};
@@ -13,12 +19,7 @@ use localpass_pc_helper::service::{PairingMode, PcHelperService};
 use localpass_phone_sim::pair::pair_with_pc;
 use localpass_phone_sim::server::{start_phone_server, RunningPhoneServer, ServeConfig};
 use localpass_phone_sim::state::PhoneState;
-use localpass_protocol::save::{SaveCommand, SaveMode, SaveStatus};
-use localpass_protocol::{
-    encode_frame, validate_frame_len, BleChunkCodec, FillAction, FillRequest, FillResponse,
-    FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload, ReliableFrameTransport,
-    ReplayGuard, SessionKind, StaticKeypair, TcpFrameTransport, MAX_CREDENTIAL_TTL_MS,
-};
+use localpass_transport::{ReliableFrameTransport, TcpFrameTransport};
 use localpass_vault::{LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, RecoveryKey, Vault};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -898,13 +899,14 @@ fn feat01_pairing_traces_conform() {
     // Exercise real PairingQrPayload expiry
     let kp = StaticKeypair::generate().expect("kp");
     let expired_qr = PairingQrPayload::new(
-        "pc-synth-1".to_string(),
+        "550e8400-e29b-41d4-a716-446655440000".to_string(),
         "PC-Synth".to_string(),
         kp.public_bytes(),
         &[0x33u8; 16],
         vec!["127.0.0.1:44444".to_string()],
         100,
     );
+    assert!(expired_qr.validate(Some(50)).is_ok());
     assert!(expired_qr.validate(Some(200)).is_err());
 
     let mut trace = CanonicalTrace::new(
@@ -1137,7 +1139,7 @@ fn feat04_05_06_vault_backup_transport_traces_conform() {
 
 #[tokio::test]
 async fn feat08_password_save_cross_model_traces_conform() {
-    use localpass_protocol::save::{QuoteStatus, SaveReply};
+    use localpass_core::save::{QuoteStatus, SaveReply};
     use tokio::net::TcpListener;
 
     let dir = TempDir::new().expect("tempdir");

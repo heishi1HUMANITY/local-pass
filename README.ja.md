@@ -183,7 +183,8 @@ gradle -p android assembleDebug
 | パス | 内容 |
 | :--- | :--- |
 | [spec/protocol.md](spec/protocol.md) / [test-vectors.json](spec/test-vectors.json) | 通信・暗号仕様と共通テストベクトル |
-| [crates/protocol/](crates/protocol/) | 通信、Noise、オリジン検証、リプレイ防止 |
+| [crates/localpass-core/](crates/localpass-core/) | 純粋同期の Noise IK/KK、CBOR、オリジン検証、リプレイ防止、BLE チャンク、パスワード生成 |
+| [crates/localpass-transport/](crates/localpass-transport/) | 非同期 TCP フレーミングおよび mDNS ローカル探索 |
 | [crates/vault/](crates/vault/) | 保管庫の暗号化とバックアップ |
 | [crates/pc-helper/](crates/pc-helper/) | Windows Native Messaging ホスト |
 | [crates/phone-sim/](crates/phone-sim/) | 開発用シミュレーターと承認 UI |

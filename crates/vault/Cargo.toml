@@ -6,7 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-localpass-protocol = { path = "../protocol" }
+localpass-core = { path = "../localpass-core" }
+tempfile.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

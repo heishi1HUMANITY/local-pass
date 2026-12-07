@@ -1,10 +1,9 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use localpass_core::{is_local_endpoint, ProtocolError};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-
-use crate::error::ProtocolError;
 
 /// Canonical mDNS service type for LocalPass (`spec/protocol.md` §1.5).
 pub const MDNS_SERVICE_TYPE: &str = "_localpass._tcp.local.";
@@ -17,6 +16,42 @@ pub struct DiscoveredDevice {
     pub hostname: String,
     pub addresses: Vec<SocketAddr>,
     pub version: Option<String>,
+}
+
+/// Validates and filters a resolved mDNS service record:
+/// - requires `phone_id` and `v=1`
+/// - keeps only non-routable local endpoints (`is_local_endpoint`)
+/// - drops the device if no valid local addresses remain
+pub fn filter_resolved_service<I>(
+    phone_id: Option<&str>,
+    version: Option<&str>,
+    instance_name: String,
+    hostname: String,
+    port: u16,
+    ips: I,
+) -> Option<DiscoveredDevice>
+where
+    I: IntoIterator<Item = IpAddr>,
+{
+    let phone_id = phone_id?.trim();
+    if phone_id.is_empty() || version != Some("1") {
+        return None;
+    }
+    let addresses: Vec<SocketAddr> = ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .filter(|addr| is_local_endpoint(*addr))
+        .collect();
+    if addresses.is_empty() {
+        return None;
+    }
+    Some(DiscoveredDevice {
+        phone_id: phone_id.to_string(),
+        instance_name,
+        hostname,
+        addresses,
+        version: Some("1".to_string()),
+    })
 }
 
 /// Active mDNS service advertisement handle. Unregisters on `shutdown()` or `Drop`.
@@ -142,24 +177,15 @@ impl MdnsDiscovery {
             }
             match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
                 Ok(ServiceEvent::ServiceResolved(info)) => {
-                    let Some(phone_id) = info.get_property_val_str("phone_id") else {
+                    let Some(device) = filter_resolved_service(
+                        info.get_property_val_str("phone_id"),
+                        info.get_property_val_str("v"),
+                        info.get_fullname().to_string(),
+                        info.get_hostname().to_string(),
+                        info.get_port(),
+                        info.get_addresses().iter().copied(),
+                    ) else {
                         continue;
-                    };
-                    let port = info.get_port();
-                    let addresses: Vec<SocketAddr> = info
-                        .get_addresses()
-                        .iter()
-                        .map(|ip| SocketAddr::new(*ip, port))
-                        .collect();
-                    if addresses.is_empty() {
-                        continue;
-                    }
-                    let device = DiscoveredDevice {
-                        phone_id: phone_id.to_string(),
-                        instance_name: info.get_fullname().to_string(),
-                        hostname: info.get_hostname().to_string(),
-                        addresses,
-                        version: info.get_property_val_str("v").map(|s| s.to_string()),
                     };
                     if let Some(target) = target_phone_id {
                         if device.phone_id == target {
@@ -178,5 +204,70 @@ impl MdnsDiscovery {
         let _ = daemon.stop_browse(MDNS_SERVICE_TYPE);
         let _ = daemon.shutdown();
         Ok(devices.into_values().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn filter_resolved_service_enforces_v1_and_local_endpoints() {
+        let local_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        let public_ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+        // Missing or wrong version rejected
+        assert!(filter_resolved_service(
+            Some("phone-1"),
+            None,
+            "inst".into(),
+            "host.local.".into(),
+            54321,
+            [local_ip],
+        )
+        .is_none());
+        assert!(filter_resolved_service(
+            Some("phone-1"),
+            Some("2"),
+            "inst".into(),
+            "host.local.".into(),
+            54321,
+            [local_ip],
+        )
+        .is_none());
+
+        // Port 0 or public-only IP rejected
+        assert!(filter_resolved_service(
+            Some("phone-1"),
+            Some("1"),
+            "inst".into(),
+            "host.local.".into(),
+            0,
+            [local_ip],
+        )
+        .is_none());
+        assert!(filter_resolved_service(
+            Some("phone-1"),
+            Some("1"),
+            "inst".into(),
+            "host.local.".into(),
+            54321,
+            [public_ip],
+        )
+        .is_none());
+
+        // Mixed IPs retain only local endpoints
+        let dev = filter_resolved_service(
+            Some("phone-1"),
+            Some("1"),
+            "inst".into(),
+            "host.local.".into(),
+            54321,
+            [public_ip, local_ip],
+        )
+        .unwrap();
+        assert_eq!(dev.addresses, vec![SocketAddr::new(local_ip, 54321)]);
+        assert_eq!(dev.version.as_deref(), Some("1"));
     }
 }

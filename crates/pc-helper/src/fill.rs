@@ -1,9 +1,12 @@
 use anyhow::{anyhow, Context, Result};
-use localpass_protocol::transport::{is_local_endpoint, parse_local_endpoint};
-use localpass_protocol::{
-    FillAction, FillRequest, FillResponse, FillStatus, MdnsDiscovery, NoiseHandshake,
-    OriginValidator, ReliableFrameTransport, ReplayGuard, SessionKind, StaticKeypair,
-    TcpFrameTransport, MAX_CREDENTIAL_TTL_MS,
+use localpass_core::NoiseHandshake;
+use localpass_core::{
+    ct_eq, FillAction, FillRequest, FillResponse, FillStatus, OriginValidator, ReplayGuard,
+    SessionKind, StaticKeypair, MAX_CREDENTIAL_TTL_MS,
+};
+use localpass_transport::{
+    is_local_endpoint, parse_local_endpoint, MdnsDiscovery, ReliableFrameTransport,
+    TcpFrameTransport,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -16,12 +19,11 @@ use tokio::time::timeout;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::keystore::PcKeyStore;
-use crate::pairing::ct_eq;
 
 const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2000);
 const DEFAULT_FILL_TIMEOUT_MS: u32 = 30_000;
 
-#[derive(Debug, Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct FillOutcome {
     #[zeroize(skip)]
     pub status: FillStatus,
@@ -37,6 +39,19 @@ pub struct FillOutcome {
     #[serde(skip)]
     #[zeroize(skip)]
     pub diagnostic: Option<String>,
+}
+
+impl std::fmt::Debug for FillOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FillOutcome")
+            .field("status", &self.status)
+            .field("username", &self.username)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("max_use_ttl_ms", &self.max_use_ttl_ms)
+            .field("origin", &self.origin)
+            .field("diagnostic", &self.diagnostic)
+            .finish()
+    }
 }
 
 pub fn parse_fill_action(action: &str) -> Result<FillAction> {
@@ -168,7 +183,7 @@ async fn connect_phone(
     pc: &StaticKeypair,
     phone_pub: &[u8; 32],
 ) -> Result<(
-    (TcpFrameTransport, localpass_protocol::NoiseTransport),
+    (TcpFrameTransport, localpass_core::NoiseTransport),
     SocketAddr,
 )> {
     let explicit = explicit
@@ -211,7 +226,7 @@ async fn connect_authenticated(
     wait_ms: u64,
     pc: &StaticKeypair,
     phone_pub: &[u8; 32],
-) -> Result<(TcpFrameTransport, localpass_protocol::NoiseTransport)> {
+) -> Result<(TcpFrameTransport, localpass_core::NoiseTransport)> {
     let mut transport = timeout(
         Duration::from_millis(wait_ms),
         TcpFrameTransport::connect(addr),

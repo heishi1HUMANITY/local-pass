@@ -89,6 +89,8 @@ try {
 
     & cargo clippy --locked --workspace --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+    & cargo check --locked --target wasm32-unknown-unknown -p localpass-core
+    if ($LASTEXITCODE -ne 0) { throw "wasm32 check failed" }
     $clippyStatus = "PASS"
 
     Write-Host "=== [3/7] Running Rust workspace tests (Unit + Property + State-Machine + E2E) ===" -ForegroundColor Cyan

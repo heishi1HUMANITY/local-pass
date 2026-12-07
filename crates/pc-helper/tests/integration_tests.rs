@@ -1,12 +1,12 @@
+use localpass_core::{
+    Credential, FillRequest, FillResponse, FillStatus, NoiseHandshake, PairingConfirmation,
+    PairingQrPayload, PairingReady, PairingRequest, PairingResponse, SessionKind, StaticKeypair,
+};
 use localpass_pc_helper::native_messaging::{
     build_native_manifest, read_native_frame, write_native_frame, NativeRequest, NativeResponse,
 };
 use localpass_pc_helper::service::{run_stdio_loop_with_io, PairingMode, PcHelperService};
-use localpass_protocol::{
-    Credential, FillRequest, FillResponse, FillStatus, NoiseHandshake, PairingConfirmation,
-    PairingQrPayload, PairingReady, PairingRequest, PairingResponse, ReliableFrameTransport,
-    SessionKind, StaticKeypair, TcpFrameTransport,
-};
+use localpass_transport::{ReliableFrameTransport, TcpFrameTransport};
 use std::io::Cursor;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -53,7 +53,11 @@ async fn native_messaging_stdio_status_pair_wait_list_remove() {
     let mut noise = hs.into_transport().unwrap();
     let phone_sas = noise.sas();
 
-    let req = PairingRequest::new(validated.token, "phone-uuid-1", "Pixel-9");
+    let req = PairingRequest::new(
+        validated.token,
+        "11111111-2222-4333-8444-555555555555",
+        "Pixel-9",
+    );
     let req_ct = noise.encrypt(&req.to_cbor().unwrap()).unwrap();
     transport.send_frame(&req_ct).await.unwrap();
     let ready = transport.recv_frame().await.unwrap();
@@ -95,7 +99,10 @@ async fn native_messaging_stdio_status_pair_wait_list_remove() {
     assert!(wait_resp.ok);
     assert_eq!(wait_resp.data["paired"], true);
     assert_eq!(wait_resp.data["sas"], phone_sas);
-    assert_eq!(wait_resp.data["phone_id"], "phone-uuid-1");
+    assert_eq!(
+        wait_resp.data["phone_id"],
+        "11111111-2222-4333-8444-555555555555"
+    );
 
     // List devices
     let list_resp = svc.handle_request(NativeRequest::ListDevices).await;
@@ -104,7 +111,7 @@ async fn native_messaging_stdio_status_pair_wait_list_remove() {
     // Remove device
     let rem_resp = svc
         .handle_request(NativeRequest::RemoveDevice {
-            phone_id: "phone-uuid-1".into(),
+            phone_id: "11111111-2222-4333-8444-555555555555".into(),
         })
         .await;
     assert_eq!(rem_resp.data["removed"], true);
@@ -277,7 +284,7 @@ async fn save_native_exits_on_eof_during_handshake() {
 
 #[tokio::test]
 async fn save_native_exits_when_quote_expires_with_stdin_open() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply};
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply};
     use std::process::{Command, Stdio};
     use std::time::Duration;
     let dir = TempDir::new().unwrap();
@@ -357,7 +364,7 @@ async fn save_native_exits_when_quote_expires_with_stdin_open() {
 
 #[tokio::test]
 async fn save_native_hands_off_one_synthetic_candidate() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
     use std::process::{Command, Stdio};
     let dir = TempDir::new().unwrap();
     let svc =
@@ -424,7 +431,7 @@ async fn save_native_hands_off_one_synthetic_candidate() {
     .unwrap();
     let parsed: NativeResponse = serde_json::from_slice(&response).unwrap();
     assert_eq!(parsed.data["status"], "READY");
-    let candidate = serde_json::json!({"cmd":"save_password", "origin":"https://example.com", "top_level_origin":"https://example.com", "mode":"create", "username":"synthetic", "new_password":"synthetic-password", "deadline_ms":localpass_protocol::ReplayGuard::now_ms()+5000});
+    let candidate = serde_json::json!({"cmd":"save_password", "origin":"https://example.com", "top_level_origin":"https://example.com", "mode":"create", "username":"synthetic", "new_password":"synthetic-password", "deadline_ms":localpass_core::ReplayGuard::now_ms()+5000});
     write_native_frame(&mut input, &serde_json::to_vec(&candidate).unwrap()).unwrap();
     let frame = transport.recv_frame().await.unwrap();
     let command = SaveCommand::from_cbor(&noise.decrypt(&frame).unwrap()).unwrap();
@@ -466,7 +473,7 @@ async fn save_native_hands_off_one_synthetic_candidate() {
 
 #[tokio::test]
 async fn save_native_eof_during_handoff_sends_authenticated_cancel() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
     use std::{
         process::{Command, Stdio},
         time::Duration,
@@ -531,7 +538,7 @@ async fn save_native_eof_during_handoff_sends_authenticated_cancel() {
     tokio::task::spawn_blocking(move || read_native_frame(&mut output).unwrap().unwrap())
         .await
         .unwrap();
-    let candidate = serde_json::json!({"cmd":"save_password", "origin":"https://example.com", "top_level_origin":"https://example.com", "mode":"create", "username":"synthetic", "new_password":"synthetic-password", "deadline_ms":localpass_protocol::ReplayGuard::now_ms()+5000});
+    let candidate = serde_json::json!({"cmd":"save_password", "origin":"https://example.com", "top_level_origin":"https://example.com", "mode":"create", "username":"synthetic", "new_password":"synthetic-password", "deadline_ms":localpass_core::ReplayGuard::now_ms()+5000});
     write_native_frame(&mut input, &serde_json::to_vec(&candidate).unwrap()).unwrap();
     let frame = transport.recv_frame().await.unwrap();
     assert!(matches!(
@@ -622,7 +629,7 @@ async fn accept_save_session(
     listener: &TcpListener,
     phone: &StaticKeypair,
     pc_pub: &[u8; 32],
-) -> (TcpFrameTransport, localpass_protocol::NoiseTransport) {
+) -> (TcpFrameTransport, localpass_core::NoiseTransport) {
     let (socket, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
         .await
         .unwrap()
@@ -642,19 +649,19 @@ async fn accept_save_session(
 
 async fn recv_save_command(
     transport: &mut TcpFrameTransport,
-    noise: &mut localpass_protocol::NoiseTransport,
-) -> localpass_protocol::save::SaveCommand {
+    noise: &mut localpass_core::NoiseTransport,
+) -> localpass_core::save::SaveCommand {
     let frame = tokio::time::timeout(std::time::Duration::from_secs(5), transport.recv_frame())
         .await
         .unwrap()
         .unwrap();
-    localpass_protocol::save::SaveCommand::from_cbor(&noise.decrypt(&frame).unwrap()).unwrap()
+    localpass_core::save::SaveCommand::from_cbor(&noise.decrypt(&frame).unwrap()).unwrap()
 }
 
 async fn send_save_reply(
     transport: &mut TcpFrameTransport,
-    noise: &mut localpass_protocol::NoiseTransport,
-    reply: &localpass_protocol::save::SaveReply,
+    noise: &mut localpass_core::NoiseTransport,
+    reply: &localpass_core::save::SaveReply,
 ) {
     let ct = noise.encrypt(&reply.to_cbor().unwrap()).unwrap();
     transport.send_frame(&ct).await.unwrap();
@@ -662,8 +669,8 @@ async fn send_save_reply(
 
 #[tokio::test]
 async fn save_native_rejects_expired_and_overlong_application_deadlines() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply};
-    use localpass_protocol::ReplayGuard;
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply};
+    use localpass_core::ReplayGuard;
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
@@ -758,8 +765,8 @@ async fn save_native_rejects_expired_and_overlong_application_deadlines() {
 
 #[tokio::test]
 async fn save_native_aborts_when_application_deadline_expires_during_handoff() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply};
-    use localpass_protocol::ReplayGuard;
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply};
+    use localpass_core::ReplayGuard;
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
@@ -849,7 +856,7 @@ async fn save_native_aborts_when_application_deadline_expires_during_handoff() {
 
 #[tokio::test]
 async fn save_native_exits_promptly_on_stdin_eof_after_ready_quote() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply};
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply};
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
@@ -914,8 +921,8 @@ async fn save_native_exits_promptly_on_stdin_eof_after_ready_quote() {
 
 #[tokio::test]
 async fn save_native_ack_loss_queries_save_status_on_new_session_without_resending_password() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
-    use localpass_protocol::ReplayGuard;
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+    use localpass_core::ReplayGuard;
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
@@ -1085,9 +1092,9 @@ async fn save_native_ack_loss_queries_save_status_on_new_session_without_resendi
 
 #[tokio::test]
 async fn save_duplicate_save_req_on_active_operation_id_is_non_destructive() {
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
+    use localpass_core::ReplayGuard;
     use localpass_pc_helper::save::{control_existing, SaveSession};
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
-    use localpass_protocol::ReplayGuard;
     use std::process::{Command, Stdio};
     use std::time::Duration;
     use tokio::time::Instant;
@@ -1275,8 +1282,8 @@ async fn save_duplicate_save_req_on_active_operation_id_is_non_destructive() {
 
 #[tokio::test]
 async fn save_rate_replay_and_capacity_reject_without_evicting_active_operation() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
-    use localpass_protocol::{ProtocolError, ReplayGuard};
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+    use localpass_core::{ProtocolError, ReplayGuard};
     use std::collections::HashMap;
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -1666,8 +1673,8 @@ async fn save_rate_replay_and_capacity_reject_without_evicting_active_operation(
 
 #[tokio::test]
 async fn save_native_rejects_all_http_origins_even_when_dev_localhost_enabled() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveReply};
-    use localpass_protocol::ReplayGuard;
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply};
+    use localpass_core::ReplayGuard;
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
@@ -1778,8 +1785,8 @@ async fn save_native_rejects_all_http_origins_even_when_dev_localhost_enabled() 
 
 #[tokio::test]
 async fn save_quote_and_save_lifecycle_rejects_trailing_dot_and_writes_zero_canaries() {
-    use localpass_protocol::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
-    use localpass_protocol::ReplayGuard;
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
+    use localpass_core::ReplayGuard;
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::Duration;
