@@ -42,7 +42,7 @@ if ($BinaryPath) {
     $ExePath = (Resolve-Path -LiteralPath $BinaryPath).Path
 } else {
     $ProfileDir = if ($Release) { "release" } else { "debug" }
-    $CargoArgs = @("build", "-p", "localpass-pc-helper")
+    $CargoArgs = @("build", "--locked", "-p", "localpass-pc-helper")
     if ($Release) { $CargoArgs += "--release" }
     Push-Location $RepoRoot
     try {

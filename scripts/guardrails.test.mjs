@@ -1217,3 +1217,37 @@ test("LP-CI-001 passes on the real repository", () => {
   const violations = checkSupplyChainGuardrails(REPO_ROOT);
   assert.deepEqual(violations, []);
 });
+
+test("LP-CI-001 catches workflow npm install, raw gradle, cargo +toolchain, .gitignore Cargo.lock, and runner/installer --locked omissions", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, ".gitignore", "target/\nCargo.lock\n");
+      writeFixtureFile(
+        root,
+        ".github/workflows/bad2.yml",
+        `jobs:
+  build:
+    steps:
+      - run: cargo +stable -q test --workspace
+      - run: npm i
+      - run: gradle -p android testDebugUnitTest --no-daemon
+`
+      );
+      writeFixtureFile(
+        root,
+        "scripts/install-native-host.ps1",
+        `$CargoArgs = @("build", "-p", "localpass-pc-helper")\n`
+      );
+      writeFixtureFile(
+        root,
+        "formal/conformance/runners/rust/run-scenarios.mjs",
+        `spawnSync(cargoBin, ["build", "-q", "-p", "localpass-e2e-tests"]);\n`
+      );
+    },
+    (root) => {
+      const violations = checkSupplyChainGuardrails(root);
+      assert.equal(violations.length, 6);
+      assert.ok(violations.every((v) => v.ruleId === "LP-CI-001"));
+    }
+  );
+});

@@ -96,17 +96,43 @@ test("checkAndroidLicenseReport parses Cash App Licensee 1.14.0 JSON format and 
           },
         ],
       },
+      {
+        groupId: "com.example",
+        artifactId: "spoofed-mit-unknown",
+        version: "1.0.0",
+        unknownLicenses: [
+          {
+            name: "MIT",
+            url: "https://example.com/unverified-mit",
+          },
+        ],
+      },
+      {
+        groupId: "com.ibm.icu",
+        artifactId: "icu4j",
+        version: "77.0",
+        unknownLicenses: [
+          {
+            name: "Unicode-3.0",
+            url: "https://raw.githubusercontent.com/unicode-org/icu/maint/maint-77/LICENSE",
+          },
+        ],
+      },
     ];
     fs.writeFileSync(reportPath, JSON.stringify(sample, null, 2), "utf8");
 
     const res = checkAndroidLicenseReport(reportPath);
-    assert.equal(res.checked, 5);
-    assert.equal(res.violations.length, 2);
+    assert.equal(res.checked, 7);
+    assert.equal(res.violations.length, 4);
     assert.equal(res.violations[0].package, "com.example:copyleft-lib");
     assert.equal(res.violations[0].version, "2.3.4");
     assert.equal(res.violations[0].license, "GPL-3.0-only");
     assert.equal(res.violations[1].package, "com.example:unknown-lib");
     assert.equal(res.violations[1].license, "Proprietary");
+    assert.equal(res.violations[2].package, "com.example:spoofed-mit-unknown");
+    assert.equal(res.violations[2].license, "MIT");
+    assert.equal(res.violations[3].package, "com.ibm.icu:icu4j");
+    assert.equal(res.violations[3].version, "77.0");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

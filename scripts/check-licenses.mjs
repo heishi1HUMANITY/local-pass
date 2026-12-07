@@ -252,12 +252,12 @@ function extractAndroidLicenses(dep) {
     for (const l of dep.spdxLicenses ?? []) {
       const id = l?.identifier || l?.name || "";
       const url = typeof l?.url === "string" ? l.url.trim() : "";
-      if (id || url) items.push({ id, url, label: id || url });
+      if (id || url) items.push({ id, url, label: id || url, fromUnknown: false });
     }
     for (const l of dep.unknownLicenses ?? []) {
       const id = l?.name || "";
       const url = typeof l?.url === "string" ? l.url.trim() : "";
-      if (id || url) items.push({ id, url, label: id || url });
+      if (id || url) items.push({ id, url, label: id || url, fromUnknown: true });
     }
     return items;
   }
@@ -288,7 +288,7 @@ function extractAndroidLicenses(dep) {
 }
 
 function isAndroidLicenseAllowed(lic) {
-  if (lic.id && isLicenseAllowed(lic.id)) {
+  if (!lic.fromUnknown && lic.id && isLicenseAllowed(lic.id)) {
     return true;
   }
   if (lic.url && ALLOWED_ANDROID_LICENSE_URLS.has(lic.url)) {

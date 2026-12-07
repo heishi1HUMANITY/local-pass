@@ -2,7 +2,7 @@
 # Run via: cargo deny --locked check
 
 [graph]
-all-features = false
+all-features = true
 no-default-features = false
 
 [advisories]

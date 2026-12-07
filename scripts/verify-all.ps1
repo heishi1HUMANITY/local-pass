@@ -76,6 +76,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "guardrails failed" }
     & node --test scripts/guardrails.test.mjs
     if ($LASTEXITCODE -ne 0) { throw "guardrails.test.mjs failed" }
+    & node scripts/check-licenses.mjs
+    if ($LASTEXITCODE -ne 0) { throw "check-licenses.mjs failed" }
+    & node --test scripts/check-licenses.test.mjs
+    if ($LASTEXITCODE -ne 0) { throw "check-licenses.test.mjs failed" }
     $guardrailsStatus = "PASS"
 
     Write-Host "=== [2/7] Running Rust fmt & Clippy (-D warnings) ===" -ForegroundColor Cyan
