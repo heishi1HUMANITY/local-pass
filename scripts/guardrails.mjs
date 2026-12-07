@@ -1770,6 +1770,174 @@ export function checkCsprngAndTestRngGuardrails(root = DEFAULT_ROOT, violations 
   return violations;
 }
 
+// ---------------------------------------------------------------------------
+// 11. CI & Supply-Chain Baseline (LP-CI-001)
+// ---------------------------------------------------------------------------
+const ACTION_SHA_PIN_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}$/;
+const CARGO_LOCKED_SUBCMD_REGEX =
+  /\bcargo(?:\s+(?:\+\S+|-[^\s;|&]+))*\s+(build|test|clippy|check|run|bench)\b/;
+const NPM_INSTALL_REGEX = /\bnpm(?:\.cmd)?\s+(?:install|i)(?:\s|$)/i;
+const RAW_GRADLE_CMD_REGEX = /(?:^|[;&|]\s*|run:\s*)gradle\s+/;
+
+export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = []) {
+  const addViolation = createReporter(root, violations);
+
+  // 11a. .gitignore must not ignore Cargo.lock
+  const gitignorePath = path.join(root, ".gitignore");
+  if (fs.existsSync(gitignorePath)) {
+    const lines = fs.readFileSync(gitignorePath, "utf8").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const cleaned = stripHashCommentsPerLine(lines[i]).trim();
+      if (cleaned === "Cargo.lock" || cleaned === "/Cargo.lock") {
+        addViolation(
+          "LP-CI-001",
+          gitignorePath,
+          i + 1,
+          "Cargo.lock must not be ignored in .gitignore.",
+          "Remove Cargo.lock from .gitignore and commit the lockfile for reproducible Rust builds."
+        );
+      }
+    }
+  }
+
+  // 11b. GitHub Actions workflows: SHA pinning, --locked cargo, no npm install, no raw gradle
+  const workflowsDir = path.join(root, ".github", "workflows");
+  if (fs.existsSync(workflowsDir)) {
+    const workflowFiles = walkFiles(workflowsDir, [".yml", ".yaml"]);
+    for (const file of workflowFiles) {
+      const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const cleanedLine = stripHashCommentsPerLine(lines[i]);
+
+        const usesMatch = /^\s*(?:-\s*)?uses:\s*["']?([^\s"']+)["']?\s*$/.exec(cleanedLine);
+        if (usesMatch) {
+          const ref = usesMatch[1];
+          if (ref.startsWith("./")) continue;
+          if (ref.startsWith("docker://")) {
+            if (!/@sha256:[0-9a-f]{64}$/.test(ref)) {
+              addViolation(
+                "LP-CI-001",
+                file,
+                i + 1,
+                `Unpinned Docker action '${ref}' in workflow.`,
+                "Pin Docker actions to an immutable @sha256:<64-hex> digest."
+              );
+            }
+            continue;
+          }
+          if (!ACTION_SHA_PIN_REGEX.test(ref)) {
+            addViolation(
+              "LP-CI-001",
+              file,
+              i + 1,
+              `Unpinned GitHub Action '${ref}' — must be pinned to a 40-character lowercase commit SHA.`,
+              "Resolve the action's tag/branch to its dereferenced 40-char commit SHA (e.g. actions/checkout@<40-hex> # v4.4.0)."
+            );
+          }
+        }
+
+        if (CARGO_LOCKED_SUBCMD_REGEX.test(cleanedLine) && !/\B--locked\b/.test(cleanedLine)) {
+          addViolation(
+            "LP-CI-001",
+            file,
+            i + 1,
+            `Cargo command missing '--locked': ${cleanedLine.trim()}`,
+            "Pass '--locked' to cargo build/test/clippy/check/run/bench in CI so Cargo.lock cannot drift."
+          );
+        }
+
+        if (NPM_INSTALL_REGEX.test(cleanedLine)) {
+          addViolation(
+            "LP-CI-001",
+            file,
+            i + 1,
+            `Forbidden 'npm install' in workflow: ${cleanedLine.trim()}`,
+            "Use 'npm ci' instead of 'npm install' in CI workflows."
+          );
+        }
+
+        if (RAW_GRADLE_CMD_REGEX.test(cleanedLine.trim())) {
+          addViolation(
+            "LP-CI-001",
+            file,
+            i + 1,
+            `Raw 'gradle' command in workflow: ${cleanedLine.trim()}`,
+            "Invoke the verified Gradle Wrapper ('./android/gradlew') instead of global 'gradle'."
+          );
+        }
+      }
+    }
+  }
+
+  // 11c. PowerShell verification & installer scripts
+  const scriptsDir = path.join(root, "scripts");
+  if (fs.existsSync(scriptsDir)) {
+    for (const entry of fs.readdirSync(scriptsDir)) {
+      if (!/^verify-.*\.ps1$/i.test(entry) && entry.toLowerCase() !== "install-native-host.ps1") continue;
+      const file = path.join(scriptsDir, entry);
+      const content = fs.readFileSync(file, "utf8");
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const cleanedLine = stripHashCommentsPerLine(lines[i]).replace(
+          /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g,
+          '""'
+        );
+        if (NPM_INSTALL_REGEX.test(cleanedLine)) {
+          addViolation(
+            "LP-CI-001",
+            file,
+            i + 1,
+            `Forbidden 'npm install' in script: ${cleanedLine.trim()}`,
+            "Replace 'npm install' / 'npm.cmd install' with 'npm ci' / 'npm.cmd ci' to enforce package-lock.json."
+          );
+        }
+        if (CARGO_LOCKED_SUBCMD_REGEX.test(cleanedLine) && !/\B--locked\b/.test(cleanedLine)) {
+          addViolation(
+            "LP-CI-001",
+            file,
+            i + 1,
+            `Cargo command missing '--locked' in script: ${cleanedLine.trim()}`,
+            "Pass '--locked' to cargo build/test/clippy/check/run/bench."
+          );
+        }
+      }
+      // Also inspect array-built CargoArgs in install-native-host.ps1
+      if (entry.toLowerCase() === "install-native-host.ps1") {
+        const cargoArgsMatch = /\$CargoArgs\s*=\s*@\(([^)]*)\)/.exec(content);
+        if (cargoArgsMatch && !/--locked/.test(cargoArgsMatch[1])) {
+          const lineNum = content.slice(0, cargoArgsMatch.index).split(/\r?\n/).length;
+          addViolation(
+            "LP-CI-001",
+            file,
+            lineNum,
+            "$CargoArgs in install-native-host.ps1 is missing '--locked'.",
+            "Include '--locked' in $CargoArgs so local builds honor Cargo.lock."
+          );
+        }
+      }
+    }
+  }
+
+  // 11d. Rust conformance scenario runner must pass --locked to cargo build
+  const rustRunnerPath = path.join(root, "formal", "conformance", "runners", "rust", "run-scenarios.mjs");
+  if (fs.existsSync(rustRunnerPath)) {
+    const content = fs.readFileSync(rustRunnerPath, "utf8");
+    const spawnMatch = /spawnSync\s*\(\s*cargoBin\s*,\s*\[([\s\S]*?)\]/.exec(content);
+    if (spawnMatch && !/--locked/.test(spawnMatch[1])) {
+      const lineNum = content.slice(0, spawnMatch.index).split(/\r?\n/).length;
+      addViolation(
+        "LP-CI-001",
+        rustRunnerPath,
+        lineNum,
+        "Rust conformance runner invokes cargo build without '--locked'.",
+        "Pass '--locked' to cargo build in formal/conformance/runners/rust/run-scenarios.mjs."
+      );
+    }
+  }
+
+  return violations;
+}
+
 export function runGuardrails(root = DEFAULT_ROOT) {
   const violations = [];
   checkRustCrateBoundaries(root, violations);
@@ -1782,6 +1950,7 @@ export function runGuardrails(root = DEFAULT_ROOT) {
   checkConformanceHygiene(root, violations);
   checkDocAndModelIntegrity(root, violations);
   checkEnglishOnlyDocs(root, violations);
+  checkSupplyChainGuardrails(root, violations);
   return violations;
 }
 

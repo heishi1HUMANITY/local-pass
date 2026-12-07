@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("app.cash.licensee")
 }
 
 val publicSuffixResources = tasks.register<Sync>("publicSuffixResources") {
@@ -110,4 +111,22 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+licensee {
+    allow("Apache-2.0")
+    allow("MIT")
+    allow("BSD-2-Clause")
+    allow("BSD-3-Clause")
+    allow("Unicode-3.0")
+
+    allowDependency("com.ibm.icu", "icu4j", "76.1") {
+        because("Unicode-3.0 license (POM declares non-SPDX URL https://raw.githubusercontent.com/unicode-org/icu/maint/maint-76/LICENSE)")
+    }
+    allowUrl("https://www.bouncycastle.org/licence.html") {
+        because("MIT-equivalent Bouncy Castle Licence (dependency tracked for removal in Issue #56)")
+    }
+    allowUrl("https://chromium.googlesource.com/libyuv/libyuv/+/refs/heads/main/README.chromium") {
+        because("BSD-3-Clause license for libyuv bundled in androidx.camera:camera-core")
+    }
 }

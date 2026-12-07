@@ -1,0 +1,56 @@
+# LocalPass Rust supply-chain policy for cargo-deny (v2 schema, cargo-deny >= 0.16)
+# Run via: cargo deny --locked check
+
+[graph]
+all-features = true
+no-default-features = false
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = [
+    # Time-bounded, audited exception:
+    # RUSTSEC-2026-0620 affects curve25519-dalek 4.1.3 (pulled via snow 0.9.7)
+    # only for Edwards/Ristretto scalar multiplication on the nightly-only AVX-512 backend.
+    # LocalPass builds on stable Rust and uses x25519 via snow, which the advisory
+    # explicitly notes is unaffected. Remove this entry once snow is upgraded past 0.9.x.
+    { id = "RUSTSEC-2026-0620", reason = "Nightly-only AVX-512 Edwards/Ristretto bug; LocalPass builds on stable Rust and uses x25519 via snow. Tracked for removal when upgrading snow." },
+]
+
+[licenses]
+version = 2
+# Minimal set of OSI-approved, MIT-compatible licenses verified against the
+# resolved workspace dependency graph (235 packages).
+# Copyleft licenses (GPL/AGPL/LGPL/MPL) are implicitly denied by omission.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

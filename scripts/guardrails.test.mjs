@@ -9,6 +9,7 @@ import {
   checkAndroidInvariants,
   checkConformanceHygiene,
   checkCsprngAndTestRngGuardrails,
+  checkSupplyChainGuardrails,
   checkDocAndModelIntegrity,
   checkEnglishOnlyDocs,
   checkSpecSync,
@@ -1149,4 +1150,104 @@ test("LP-SEC-005 allows CSPRNG in production, comments, and test-only RNG fixtur
 test("LP-SEC-005 passes on the real repository", () => {
   const violations = checkCsprngAndTestRngGuardrails(REPO_ROOT);
   assert.deepEqual(violations, []);
+});
+
+test("LP-CI-001 flags unpinned GitHub Actions, unlocked cargo commands, and npm install in verify scripts", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        ".github/workflows/bad.yml",
+        `jobs:
+  build:
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+`
+      );
+      writeFixtureFile(
+        root,
+        "scripts/verify-all.ps1",
+        `& cargo clippy --workspace --all-targets -- -D warnings
+& npm.cmd install
+`
+      );
+    },
+    (root) => {
+      const violations = checkSupplyChainGuardrails(root);
+      assert.equal(violations.length, 5);
+      assert.ok(violations.every((v) => v.ruleId === "LP-CI-001"));
+    }
+  );
+});
+
+test("LP-CI-001 allows 40-hex SHA pinned actions, --locked cargo commands, cargo fmt, and npm ci", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        ".github/workflows/good.yml",
+        `jobs:
+  build:
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./local-action
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --workspace
+`
+      );
+      writeFixtureFile(
+        root,
+        "scripts/verify-all.ps1",
+        `& cargo fmt --all -- --check
+& cargo clippy --locked --workspace --all-targets -- -D warnings
+& npm.cmd ci
+`
+      );
+    },
+    (root) => {
+      const violations = checkSupplyChainGuardrails(root);
+      assert.deepEqual(violations, []);
+    }
+  );
+});
+
+test("LP-CI-001 passes on the real repository", () => {
+  const violations = checkSupplyChainGuardrails(REPO_ROOT);
+  assert.deepEqual(violations, []);
+});
+
+test("LP-CI-001 catches workflow npm install, raw gradle, cargo +toolchain, .gitignore Cargo.lock, and runner/installer --locked omissions", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, ".gitignore", "target/\nCargo.lock\n");
+      writeFixtureFile(
+        root,
+        ".github/workflows/bad2.yml",
+        `jobs:
+  build:
+    steps:
+      - run: cargo +stable -q test --workspace
+      - run: npm i
+      - run: gradle -p android testDebugUnitTest --no-daemon
+`
+      );
+      writeFixtureFile(
+        root,
+        "scripts/install-native-host.ps1",
+        `$CargoArgs = @("build", "-p", "localpass-pc-helper")\n`
+      );
+      writeFixtureFile(
+        root,
+        "formal/conformance/runners/rust/run-scenarios.mjs",
+        `spawnSync(cargoBin, ["build", "-q", "-p", "localpass-e2e-tests"]);\n`
+      );
+    },
+    (root) => {
+      const violations = checkSupplyChainGuardrails(root);
+      assert.equal(violations.length, 6);
+      assert.ok(violations.every((v) => v.ruleId === "LP-CI-001"));
+    }
+  );
 });

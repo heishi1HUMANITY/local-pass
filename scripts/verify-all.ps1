@@ -76,6 +76,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "guardrails failed" }
     & node --test scripts/guardrails.test.mjs
     if ($LASTEXITCODE -ne 0) { throw "guardrails.test.mjs failed" }
+    & node scripts/check-licenses.mjs
+    if ($LASTEXITCODE -ne 0) { throw "check-licenses.mjs failed" }
+    & node --test scripts/check-licenses.test.mjs
+    if ($LASTEXITCODE -ne 0) { throw "check-licenses.test.mjs failed" }
     $guardrailsStatus = "PASS"
 
     Write-Host "=== [2/7] Running Rust fmt & Clippy (-D warnings) ===" -ForegroundColor Cyan
@@ -83,13 +87,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
     $fmtStatus = "PASS"
 
-    & cargo clippy --workspace --all-targets -- -D warnings
+    & cargo clippy --locked --workspace --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
     $clippyStatus = "PASS"
 
     Write-Host "=== [3/7] Running Rust workspace tests (Unit + Property + State-Machine + E2E) ===" -ForegroundColor Cyan
     $ErrorActionPreference = "Continue"
-    $rustLines = & cargo test --workspace 2>&1
+    $rustLines = & cargo test --locked --workspace 2>&1
     $rustExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     $rustLines | ForEach-Object { Write-Host "$_" }
@@ -107,10 +111,8 @@ try {
     $ExtDir = Join-Path $RepoRoot "extension"
     Push-Location $ExtDir
     try {
-        if (-not (Test-Path (Join-Path $ExtDir "node_modules"))) {
-            & npm.cmd install
-            if ($LASTEXITCODE -ne 0) { throw "npm.cmd install failed" }
-        }
+        & npm.cmd ci
+        if ($LASTEXITCODE -ne 0) { throw "npm.cmd ci failed" }
         & npm.cmd run typecheck
         if ($LASTEXITCODE -ne 0) { throw "npm.cmd run typecheck failed" }
         $extTypecheckStatus = "PASS"

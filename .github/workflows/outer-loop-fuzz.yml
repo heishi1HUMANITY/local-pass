@@ -21,16 +21,16 @@ jobs:
       PROPTEST_CASES: ${{ github.event.inputs.proptest_cases || '2000' }}
       PROPTEST_KDF_CASES: "32"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run Guardrails
         run: node scripts/guardrails.mjs
       - name: Run Extended Property & State-Machine Stress Tests
-        run: cargo test -p localpass-e2e-tests --test property_invariants --test state_machine_model
+        run: cargo test --locked -p localpass-e2e-tests --test property_invariants --test state_machine_model
       - name: Generate QA Summary Artifact
         run: |
           node scripts/generate-qa-report.mjs \
@@ -43,7 +43,7 @@ jobs:
             --ext-build PASS \
             --ext-tests PASS \
             --ext-summary "Verified in CI"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: outer-loop-verification-report
           path: docs/verification/latest-report.md

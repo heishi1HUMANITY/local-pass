@@ -17,6 +17,7 @@ This repository follows the **Inverted Pyramid** engineering model: invest prima
    - `LP-SPEC-001`: Verifies protocol constants remain identical across `spec/protocol.md`, Rust, and Android.
    - `LP-DOC-001`: Model & document reference integrity — keeps all `formal/*.tla` (and matching `.cfg`) models synchronized across `scripts/verify-all.ps1`, `.github/workflows/ci.yml`, `docs/FEATURE_MAP.md`, and `docs/verification/tla-coverage-report.md`, and validates `docs/FEATURE_MAP.md` links, file/directory paths, `LP-*` rule IDs, and referenced TLA+ symbols.
    - `LP-DOC-002`: English-only repository documentation — enforces English across all repository `.md` files except `README.ja.md`.
+   - `LP-CI-001`: Supply-chain baseline — enforces 40-char commit SHA pinning for GitHub Actions, `--locked` on Cargo build/test/clippy commands, `npm ci` (banning `npm install`), `./android/gradlew` usage in CI, and committed `Cargo.lock`.
 3. **Layer 3 — Multi-Tier Verification**:
    - **Unit & Binary E2E** (`crates/e2e-tests/tests/e2e_security.rs`, extension tests, Android JUnit tests).
    - **Property-Based Testing** (`crates/e2e-tests/tests/property_invariants.rs` via `proptest`, `extension/tests/property.test.ts`).
@@ -50,7 +51,7 @@ Reviewers inspect verification artifacts before reading line-by-line diffs:
 - [docs/verification/latest-report.md](verification/latest-report.md): Auto-generated pass/fail report from `scripts/verify-all.ps1` across guardrails, Clippy, Rust unit/property/state-machine/E2E/conformance tests, extension build/tests, all 14 TLC v1.7.4 TLA+ models, and bidirectional TLA+ conformance checks.
 - [docs/verification/tla-coverage-report.md](verification/tla-coverage-report.md): Live TLC v1.7.4 state-space metrics and requirement-by-requirement coverage across all 14 TLA+ models (`FEAT-01` through `FEAT-09`).
 - [docs/verification/state-chart.md](verification/state-chart.md): Verified protocol & approval gate state transitions.
-- GitHub Actions CI checks (`.github/workflows/ci.yml`): `guardrails`, `rust-qa` on Ubuntu + Windows, `extension-qa`, `android-unit-tests`, `formal-tla` (all 14 models), and `formal-conformance` (Rust, Extension, and Android bidirectional TLA+ conformance).
+- GitHub Actions CI checks (`.github/workflows/ci.yml`): `guardrails`, `supply-chain-audit`, `rust-qa` on Ubuntu + Windows, `extension-qa`, `android-unit-tests`, `formal-tla` (all 14 models), and `formal-conformance` (Rust, Extension, and Android bidirectional TLA+ conformance).
 
 ---
 
