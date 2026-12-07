@@ -13,7 +13,7 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 Write-Host "=== [1/3] Running Rust workspace tests ===" -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    & cargo test --workspace
+    & cargo test --locked --workspace
     if ($LASTEXITCODE -ne 0) {
         throw "cargo test --workspace failed with exit code $LASTEXITCODE"
     }
@@ -27,9 +27,9 @@ if (Test-Path (Join-Path $ExtDir "package.json")) {
     Push-Location $ExtDir
     try {
         if (-not (Test-Path (Join-Path $ExtDir "node_modules"))) {
-            & npm.cmd install
+            & npm.cmd ci
             if ($LASTEXITCODE -ne 0) {
-                throw "npm.cmd install failed with exit code $LASTEXITCODE"
+                throw "npm.cmd ci failed with exit code $LASTEXITCODE"
             }
         }
         & npm.cmd run build

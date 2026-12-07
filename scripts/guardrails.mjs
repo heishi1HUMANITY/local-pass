@@ -1770,6 +1770,96 @@ export function checkCsprngAndTestRngGuardrails(root = DEFAULT_ROOT, violations 
   return violations;
 }
 
+// ---------------------------------------------------------------------------
+// 11. CI & Supply-Chain Baseline (LP-CI-001)
+// ---------------------------------------------------------------------------
+const ACTION_SHA_PIN_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}$/;
+const CARGO_LOCKED_SUBCMD_REGEX = /\bcargo\s+(build|test|clippy|check|run|bench)\b/;
+
+export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = []) {
+  const addViolation = createReporter(root, violations);
+
+  const workflowsDir = path.join(root, ".github", "workflows");
+  if (fs.existsSync(workflowsDir)) {
+    const workflowFiles = walkFiles(workflowsDir, [".yml", ".yaml"]);
+    for (const file of workflowFiles) {
+      const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const cleanedLine = stripHashCommentsPerLine(lines[i]);
+
+        const usesMatch = /^\s*(?:-\s*)?uses:\s*["']?([^\s"']+)["']?\s*$/.exec(cleanedLine);
+        if (usesMatch) {
+          const ref = usesMatch[1];
+          if (ref.startsWith("./")) continue;
+          if (ref.startsWith("docker://")) {
+            if (!/@sha256:[0-9a-f]{64}$/.test(ref)) {
+              addViolation(
+                "LP-CI-001",
+                file,
+                i + 1,
+                `Unpinned Docker action '${ref}' in workflow.`,
+                "Pin Docker actions to an immutable @sha256:<64-hex> digest."
+              );
+            }
+            continue;
+          }
+          if (!ACTION_SHA_PIN_REGEX.test(ref)) {
+            addViolation(
+              "LP-CI-001",
+              file,
+              i + 1,
+              `Unpinned GitHub Action '${ref}' — must be pinned to a 40-character lowercase commit SHA.`,
+              "Resolve the action's tag/branch to its dereferenced 40-char commit SHA (e.g. actions/checkout@<40-hex> # v4.4.0)."
+            );
+          }
+        }
+
+        if (CARGO_LOCKED_SUBCMD_REGEX.test(cleanedLine) && !/\B--locked\b/.test(cleanedLine)) {
+          addViolation(
+            "LP-CI-001",
+            file,
+            i + 1,
+            `Cargo command missing '--locked': ${cleanedLine.trim()}`,
+            "Pass '--locked' to cargo build/test/clippy/check/run/bench in CI so Cargo.lock cannot drift."
+          );
+        }
+      }
+    }
+  }
+
+  const scriptsDir = path.join(root, "scripts");
+  if (fs.existsSync(scriptsDir)) {
+    for (const entry of fs.readdirSync(scriptsDir)) {
+      if (!/^verify-.*\.ps1$/i.test(entry)) continue;
+      const file = path.join(scriptsDir, entry);
+      const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const cleanedLine = stripHashCommentsPerLine(lines[i]).replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+        if (/\bnpm(?:\.cmd)?\s+install\b/i.test(cleanedLine)) {
+          addViolation(
+            "LP-CI-001",
+            file,
+            i + 1,
+            `Forbidden 'npm install' in verification script: ${cleanedLine.trim()}`,
+            "Replace 'npm install' / 'npm.cmd install' with 'npm ci' / 'npm.cmd ci' to enforce package-lock.json."
+          );
+        }
+        if (CARGO_LOCKED_SUBCMD_REGEX.test(cleanedLine) && !/\B--locked\b/.test(cleanedLine)) {
+          addViolation(
+            "LP-CI-001",
+            file,
+            i + 1,
+            `Cargo command missing '--locked' in verification script: ${cleanedLine.trim()}`,
+            "Pass '--locked' to cargo build/test/clippy/check/run/bench."
+          );
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
 export function runGuardrails(root = DEFAULT_ROOT) {
   const violations = [];
   checkRustCrateBoundaries(root, violations);
@@ -1782,6 +1872,7 @@ export function runGuardrails(root = DEFAULT_ROOT) {
   checkConformanceHygiene(root, violations);
   checkDocAndModelIntegrity(root, violations);
   checkEnglishOnlyDocs(root, violations);
+  checkSupplyChainGuardrails(root, violations);
   return violations;
 }
 

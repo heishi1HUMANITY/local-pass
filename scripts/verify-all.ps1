@@ -83,13 +83,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
     $fmtStatus = "PASS"
 
-    & cargo clippy --workspace --all-targets -- -D warnings
+    & cargo clippy --locked --workspace --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
     $clippyStatus = "PASS"
 
     Write-Host "=== [3/7] Running Rust workspace tests (Unit + Property + State-Machine + E2E) ===" -ForegroundColor Cyan
     $ErrorActionPreference = "Continue"
-    $rustLines = & cargo test --workspace 2>&1
+    $rustLines = & cargo test --locked --workspace 2>&1
     $rustExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     $rustLines | ForEach-Object { Write-Host "$_" }
@@ -108,8 +108,8 @@ try {
     Push-Location $ExtDir
     try {
         if (-not (Test-Path (Join-Path $ExtDir "node_modules"))) {
-            & npm.cmd install
-            if ($LASTEXITCODE -ne 0) { throw "npm.cmd install failed" }
+            & npm.cmd ci
+            if ($LASTEXITCODE -ne 0) { throw "npm.cmd ci failed" }
         }
         & npm.cmd run typecheck
         if ($LASTEXITCODE -ne 0) { throw "npm.cmd run typecheck failed" }

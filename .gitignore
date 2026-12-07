@@ -1,6 +1,5 @@
 # Rust
 target/
-Cargo.lock
 
 # Node / Extension
 node_modules/
