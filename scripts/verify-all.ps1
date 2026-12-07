@@ -107,10 +107,8 @@ try {
     $ExtDir = Join-Path $RepoRoot "extension"
     Push-Location $ExtDir
     try {
-        if (-not (Test-Path (Join-Path $ExtDir "node_modules"))) {
-            & npm.cmd ci
-            if ($LASTEXITCODE -ne 0) { throw "npm.cmd ci failed" }
-        }
+        & npm.cmd ci
+        if ($LASTEXITCODE -ne 0) { throw "npm.cmd ci failed" }
         & npm.cmd run typecheck
         if ($LASTEXITCODE -ne 0) { throw "npm.cmd run typecheck failed" }
         $extTypecheckStatus = "PASS"

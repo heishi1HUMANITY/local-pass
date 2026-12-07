@@ -24,7 +24,7 @@ function resolveCargo() {
 function buildRunnerBinary(cargoBin) {
   const res = spawnSync(
     cargoBin,
-    ["build", "-q", "-p", "localpass-e2e-tests", "--bin", "conformance_runner"],
+    ["build", "--locked", "-q", "-p", "localpass-e2e-tests", "--bin", "conformance_runner"],
     { cwd: REPO_ROOT, encoding: "utf8" }
   );
   if (res.status !== 0) {

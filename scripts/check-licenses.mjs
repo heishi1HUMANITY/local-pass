@@ -3,13 +3,14 @@
  * LocalPass Supply-Chain License Checker (zero dependencies)
  *
  * Verifies that every dependency in extension/package-lock.json (and optionally
- * an Android Gradle JSON license report) uses an MIT-compatible license and
- * contains no copyleft (GPL/AGPL/LGPL/SSPL/EUPL/BUSL) licenses.
+ * an Android Gradle / Cash App Licensee JSON license report) uses an
+ * MIT-compatible license and contains no copyleft (GPL/AGPL/LGPL/SSPL/EUPL/BUSL)
+ * licenses.
  *
  * Usage:
  *   node scripts/check-licenses.mjs
  *   node scripts/check-licenses.mjs --lockfile extension/package-lock.json
- *   node scripts/check-licenses.mjs --android-licenses android/app/build/reports/licenses.json
+ *   node scripts/check-licenses.mjs --android-licenses android/app/build/reports/licensee/androidRelease/artifacts.json
  */
 
 import fs from "node:fs";
@@ -60,30 +61,141 @@ const LICENSE_ALIASES = new Map([
 ]);
 
 function normalizeLicenseId(raw) {
-  const trimmed = raw.trim().replace(/^\((.+)\)$/, "$1").trim();
+  const trimmed = raw.trim();
   const alias = LICENSE_ALIASES.get(trimmed.toLowerCase());
   return alias ?? trimmed;
 }
 
+function isSingleLicenseAllowed(rawId) {
+  const normalized = normalizeLicenseId(rawId);
+  if (!normalized || DENIED_LICENSE_PATTERNS.some((re) => re.test(normalized))) {
+    return false;
+  }
+  return ALLOWED_LICENSES.has(normalized);
+}
+
+function tokenizeSpdx(expr) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "(" || ch === ")") {
+      tokens.push({ type: ch, value: ch });
+      i++;
+      continue;
+    }
+    let start = i;
+    while (i < expr.length && !/[\s()]/.test(expr[i])) {
+      i++;
+    }
+    const word = expr.slice(start, i);
+    if (word === "AND" || word === "OR" || word === "WITH") {
+      tokens.push({ type: word, value: word });
+    } else {
+      tokens.push({ type: "ID", value: word });
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Evaluates an SPDX license expression (supporting parentheses, WITH, AND, OR
+ * with standard SPDX operator precedence: WITH > AND > OR) as well as
+ * human-readable single-license aliases.
+ */
 export function isLicenseAllowed(expr) {
   if (typeof expr !== "string" || expr.trim() === "") {
     return false;
   }
-  const cleaned = expr.trim().replace(/^\((.+)\)$/, "$1").trim();
+  const trimmed = expr.trim();
 
-  if (/\s+OR\s+/.test(cleaned) && !/\s+AND\s+/.test(cleaned)) {
-    return cleaned.split(/\s+OR\s+/).some((part) => isLicenseAllowed(part));
+  // Handle full-string human-readable aliases (e.g. "The Apache Software License, Version 2.0")
+  if (LICENSE_ALIASES.has(trimmed.toLowerCase())) {
+    return isSingleLicenseAllowed(trimmed);
   }
 
-  if (/\s+AND\s+/.test(cleaned) && !/\s+OR\s+/.test(cleaned)) {
-    return cleaned.split(/\s+AND\s+/).every((part) => isLicenseAllowed(part));
-  }
-
-  const normalized = normalizeLicenseId(cleaned);
-  if (DENIED_LICENSE_PATTERNS.some((re) => re.test(normalized))) {
+  const tokens = tokenizeSpdx(trimmed);
+  if (tokens.length === 0) {
     return false;
   }
-  return ALLOWED_LICENSES.has(normalized);
+
+  let pos = 0;
+  let syntaxError = false;
+
+  function peek() {
+    return tokens[pos];
+  }
+
+  function consume() {
+    return tokens[pos++];
+  }
+
+  function parseOr() {
+    let left = parseAnd();
+    while (peek()?.type === "OR") {
+      consume();
+      const right = parseAnd();
+      left = left || right;
+    }
+    return left;
+  }
+
+  function parseAnd() {
+    let left = parsePrimary();
+    while (peek()?.type === "AND") {
+      consume();
+      const right = parsePrimary();
+      left = left && right;
+    }
+    return left;
+  }
+
+  function parsePrimary() {
+    const tok = peek();
+    if (!tok) {
+      syntaxError = true;
+      return false;
+    }
+    if (tok.type === "(") {
+      consume();
+      const val = parseOr();
+      if (peek()?.type !== ")") {
+        syntaxError = true;
+        return false;
+      }
+      consume();
+      return val;
+    }
+    if (tok.type === "ID") {
+      const base = consume().value;
+      if (peek()?.type === "WITH") {
+        consume();
+        const exc = peek();
+        if (!exc || exc.type !== "ID") {
+          syntaxError = true;
+          return false;
+        }
+        const excValue = consume().value;
+        if (DENIED_LICENSE_PATTERNS.some((re) => re.test(excValue))) {
+          return false;
+        }
+        return isSingleLicenseAllowed(base);
+      }
+      return isSingleLicenseAllowed(base);
+    }
+    syntaxError = true;
+    return false;
+  }
+
+  const result = parseOr();
+  if (syntaxError || pos !== tokens.length) {
+    return false;
+  }
+  return result;
 }
 
 export function checkNpmLockfile(lockfilePath) {
@@ -119,6 +231,31 @@ export function checkNpmLockfile(lockfilePath) {
   return { checked, counts, violations };
 }
 
+function extractAndroidLicenses(dep) {
+  // Cash App Licensee JSON report format (spdxLicenses / unknownLicenses)
+  if (Array.isArray(dep.spdxLicenses) || Array.isArray(dep.unknownLicenses)) {
+    const spdx = (dep.spdxLicenses ?? [])
+      .map((l) => l?.identifier || l?.name)
+      .filter(Boolean);
+    if (spdx.length > 0) return spdx;
+    return (dep.unknownLicenses ?? [])
+      .map((l) => l?.name || l?.url)
+      .filter(Boolean);
+  }
+
+  if (Array.isArray(dep.moduleLicenses)) {
+    return dep.moduleLicenses
+      .map((l) => l?.moduleLicense || l?.spdxId || l?.identifier || l?.name)
+      .filter(Boolean);
+  }
+  if (Array.isArray(dep.licenses)) {
+    return dep.licenses
+      .map((l) => (typeof l === "string" ? l : l?.spdxId || l?.identifier || l?.name))
+      .filter(Boolean);
+  }
+  return dep.license ? [dep.license] : [];
+}
+
 export function checkAndroidLicenseReport(reportPath) {
   if (!fs.existsSync(reportPath)) {
     throw new Error(`Android license report not found: ${reportPath}`);
@@ -131,15 +268,12 @@ export function checkAndroidLicenseReport(reportPath) {
 
   for (const dep of entries) {
     checked++;
-    const name = dep.moduleName || dep.uniqueId || dep.artifact || dep.project || "unknown";
-    const version = dep.moduleVersion || dep.version || "unknown";
-    const licenses = Array.isArray(dep.moduleLicenses)
-      ? dep.moduleLicenses.map((l) => l.moduleLicense || l.spdxId || l.name).filter(Boolean)
-      : Array.isArray(dep.licenses)
-        ? dep.licenses.map((l) => (typeof l === "string" ? l : l.spdxId || l.name)).filter(Boolean)
-        : dep.license
-          ? [dep.license]
-          : [];
+    const coordinate =
+      dep.groupId && dep.artifactId ? `${dep.groupId}:${dep.artifactId}` : null;
+    const name =
+      coordinate || dep.moduleName || dep.uniqueId || dep.artifact || dep.project || "unknown";
+    const version = dep.version || dep.moduleVersion || "unknown";
+    const licenses = extractAndroidLicenses(dep);
 
     if (licenses.length === 0) {
       counts["<MISSING>"] = (counts["<MISSING>"] ?? 0) + 1;

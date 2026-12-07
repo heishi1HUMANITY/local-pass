@@ -26,11 +26,9 @@ if (Test-Path (Join-Path $ExtDir "package.json")) {
     Write-Host "=== [2/3] Building browser extension ===" -ForegroundColor Cyan
     Push-Location $ExtDir
     try {
-        if (-not (Test-Path (Join-Path $ExtDir "node_modules"))) {
-            & npm.cmd ci
-            if ($LASTEXITCODE -ne 0) {
-                throw "npm.cmd ci failed with exit code $LASTEXITCODE"
-            }
+        & npm.cmd ci
+        if ($LASTEXITCODE -ne 0) {
+            throw "npm.cmd ci failed with exit code $LASTEXITCODE"
         }
         & npm.cmd run build
         if ($LASTEXITCODE -ne 0) {

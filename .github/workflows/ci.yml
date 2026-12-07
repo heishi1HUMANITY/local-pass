@@ -45,8 +45,10 @@ jobs:
       - name: Extension npm vulnerability audit
         working-directory: extension
         run: npm audit --audit-level=moderate
-      - name: Extension dependency license allowlist check
-        run: node scripts/check-licenses.mjs
+      - name: Extension dependency license allowlist check & tests
+        run: |
+          node scripts/check-licenses.mjs
+          node --test scripts/check-licenses.test.mjs
 
   rust-qa:
     name: Rust QA (${{ matrix.os }})
@@ -127,7 +129,7 @@ jobs:
           packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
           log-accepted-android-sdk-licenses: false
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-      - run: ./android/gradlew -p android testDebugUnitTest compileDebugAndroidTestKotlin :app:licenseeRelease --no-daemon
+      - run: ./android/gradlew -p android testDebugUnitTest compileDebugAndroidTestKotlin :app:licensee --no-daemon
 
   formal-tla:
     name: TLA+ Formal Protocol Verification (TLC)

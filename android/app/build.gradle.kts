@@ -120,6 +120,9 @@ licensee {
     allow("BSD-3-Clause")
     allow("Unicode-3.0")
 
+    allowDependency("com.ibm.icu", "icu4j", "76.1") {
+        because("Unicode-3.0 license (POM declares non-SPDX URL https://raw.githubusercontent.com/unicode-org/icu/maint/maint-76/LICENSE)")
+    }
     allowUrl("https://www.bouncycastle.org/licence.html") {
         because("MIT-equivalent Bouncy Castle Licence (dependency tracked for removal in Issue #56)")
     }
