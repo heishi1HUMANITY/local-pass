@@ -94,13 +94,14 @@ private fun ApprovalDetails(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        val strings = LocalAppStrings.current
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             IconTile(Icons.Outlined.Lock)
             Text(
-                text = "Approve autofill",
+                text = strings.approveAutofillTitle,
                 style = MaterialTheme.typography.headlineMedium
             )
         }
@@ -125,7 +126,7 @@ private fun ApprovalDetails(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Request blocked",
+                            text = strings.requestBlockedTitle,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onErrorContainer
@@ -161,14 +162,14 @@ private fun ApprovalDetails(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Punycode / IDN Homograph Warning",
+                            text = strings.idnWarningTitle,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onTertiaryContainer
                         )
                     }
                     Text(
-                        text = "This domain contains internationalized labels (xn--). Verify the raw ASCII Punycode host carefully:",
+                        text = strings.idnWarningDesc,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onTertiaryContainer
                     )
@@ -189,27 +190,27 @@ private fun ApprovalDetails(
 
         Panel {
             DetailRow(
-                label = "Target origin",
+                label = strings.targetOriginLabel,
                 value = request.canonicalOrigin?.canonicalString ?: request.rawOrigin,
                 monospace = true
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            DetailRow(label = "Requesting PC", value = request.pcName)
+            DetailRow(label = strings.requestingPcLabel, value = request.pcName)
             DetailRow(
-                label = "Requested Action",
+                label = strings.requestedActionLabel,
                 value = when (request.action) {
-                    FillAction.LOGIN -> "Release Single Login Credential"
-                    FillAction.TOTP -> "Release Single TOTP Code"
+                    FillAction.LOGIN -> strings.releaseLoginAction
+                    FillAction.TOTP -> strings.releaseTotpAction
                 }
             )
             DetailRow(
-                label = "Top-Level Tab",
+                label = strings.topLevelTabLabel,
                 value = request.rawTopLevelOrigin,
                 monospace = true
             )
             DetailRow(
-                label = "Release Scope",
-                value = "Single credential only (ephemeral TTL <= 5s)",
+                label = strings.releaseScopeLabel,
+                value = strings.releaseScopeValue,
                 monospace = false
             )
         }
@@ -220,12 +221,11 @@ private fun ApprovalDetails(
             modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            OutlinedButton(
-                shape = MaterialTheme.shapes.extraSmall,
+            LocalPassOutlinedButton(
                 onClick = onDeny,
                 modifier = Modifier.weight(1f).fillMaxHeight()
             ) {
-                Text("Deny")
+                Text(strings.denyAction)
             }
 
             LocalPassButton(
@@ -238,7 +238,7 @@ private fun ApprovalDetails(
                     contentDescription = null
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("Approve")
+                Text(strings.approveAction)
             }
         }
     }

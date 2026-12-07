@@ -11,9 +11,10 @@
     <header class="header">
       <div class="brand">
         <div class="logo" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
-            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/>
-            <circle cx="12" cy="11" r="2.2"/>
+          <svg viewBox="0 0 108 108" fill="none">
+            <path stroke="#F4F4F4" stroke-width="3.8" stroke-linecap="round" d="M80,41 V39 Q80,28 69,28 H39 Q28,28 28,39 V69 Q28,80 39,80 H69 Q80,80 80,69 V55" />
+            <path fill="#F4F4F4" d="M54,42 A8,8 0,0 1,58 57 V66 H50 V57 A8,8 0,0 1,54 42 Z" />
+            <path stroke="#A0ACD0" stroke-width="3.8" stroke-linecap="round" d="M76,48 H84" />
           </svg>
         </div>
         <div>
@@ -24,149 +25,248 @@
       <span id="host-badge" class="badge badge-neutral">Checking</span>
     </header>
 
-    <section class="card">
-      <div class="row-between">
-        <span class="label">Active Tab Origin</span>
-        <span id="idn-badge" class="badge badge-warn hidden">IDN / Punycode</span>
-      </div>
-      <div id="tab-origin" class="origin-box">Detecting active tab...</div>
-      <div class="actions-row">
-        <label id="fill-phone-picker" class="hidden">Phone <select id="fill-phone-id"></select></label>
-        <button id="fill-btn" class="btn btn-primary" type="button">
-          Fill Active Tab
-        </button>
-        <button id="totp-btn" class="btn" type="button">Fill TOTP</button>
-      </div>
-      <p id="fill-status" class="feedback hidden" role="status"></p>
-    </section>
+    <main class="stage">
+      <!-- Tab 1: Fill -->
+      <section id="tab-fill" class="tab-pane">
+        <div class="card">
+          <div class="row-between">
+            <span class="label" data-i18n="activeOrigin">Active Tab Origin</span>
+            <span id="idn-badge" class="badge badge-warn hidden">IDN / Punycode</span>
+          </div>
+          <div id="tab-origin" class="origin-box">Detecting active tab...</div>
+          <div id="fill-phone-picker" class="picker-field hidden">
+            <span class="field-label-text" data-i18n="phone">Phone</span>
+            <button id="fill-phone-btn" type="button" class="picker-trigger">
+              <span id="fill-phone-label">Most recent phone</span>
+              <span class="chevron">&rsaquo;</span>
+            </button>
+          </div>
+          <div class="actions-col">
+            <button id="fill-btn" class="btn btn-primary" type="button" data-i18n="fillActiveTab">Fill Active Tab</button>
+            <button id="totp-btn" class="btn btn-secondary" type="button" data-i18n="fillTotp">Fill TOTP</button>
+          </div>
+          <p id="fill-status" class="feedback hidden" role="status"></p>
+        </div>
+      </section>
 
-    <section class="card">
-      <h2>Save a password</h2>
-      <p class="sub">Preparing permits sending the next eligible password to the selected phone. Check the result at the service, then approve on your phone.</p>
-      <div class="actions-row"><button id="save-enable" class="btn" type="button">Enable save</button>
-        <button id="save-disable" class="btn" type="button">Disable save</button></div>
-      <label>Phone <select id="save-phone-id"></select></label>
-      <label>Operation <select id="save-mode"><option value="create">Create login</option><option value="replace">Replace password</option></select></label>
-      <label id="save-account-label" class="hidden">Exact account <input id="save-account" type="text" autocomplete="off" /></label>
-      <div class="actions-row"><button id="save-prepare" class="btn btn-primary" type="button">Prepare next submission</button>
-        <button id="save-cancel" class="btn" type="button">Cancel</button></div>
-      <div class="actions-row"><button id="save-status-btn" class="btn" type="button">Check status</button>
-        <button id="save-dismiss" class="btn" type="button">Dismiss result</button></div>
-      <p id="save-feedback" class="feedback" role="status"></p>
-    </section>
+      <!-- Tab 2: Save -->
+      <section id="tab-save" class="tab-pane hidden">
+        <div class="card">
+          <h2 data-i18n="saveTitle">Save a password</h2>
+          <p class="sub" data-i18n="saveDesc">Preparing permits sending the next eligible password to the selected phone. Check the result at the service, then approve on your phone.</p>
+          <div class="actions-row">
+            <button id="save-enable" class="btn btn-secondary flex-1" type="button" data-i18n="enableSave">Enable save</button>
+            <button id="save-disable" class="btn btn-secondary flex-1" type="button" data-i18n="disableSave">Disable save</button>
+          </div>
+          <div class="picker-field">
+            <span class="field-label-text" data-i18n="phone">Phone</span>
+            <button id="save-phone-btn" type="button" class="picker-trigger">
+              <span id="save-phone-label">Choose a phone</span>
+              <span class="chevron">&rsaquo;</span>
+            </button>
+          </div>
+          <div class="picker-field">
+            <span class="field-label-text" data-i18n="operation">Operation</span>
+            <div class="segmented" role="group">
+              <button type="button" id="save-mode-create" class="seg-btn active" data-mode="create" data-i18n="opCreate">Create login</button>
+              <button type="button" id="save-mode-replace" class="seg-btn" data-mode="replace" data-i18n="opReplace">Replace password</button>
+            </div>
+          </div>
+          <label id="save-account-label" class="field-label hidden">
+            <span data-i18n="exactAccount">Exact account</span>
+            <input id="save-account" type="text" autocomplete="off" />
+          </label>
+          <div class="actions-row">
+            <button id="save-prepare" class="btn btn-primary flex-1" type="button" data-i18n="prepareNext">Prepare next submission</button>
+            <button id="save-cancel" class="btn btn-secondary" type="button" data-i18n="cancel">Cancel</button>
+          </div>
+          <div class="actions-row">
+            <button id="save-status-btn" class="btn btn-secondary btn-sm flex-1" type="button" data-i18n="checkStatus">Check status</button>
+            <button id="save-dismiss" class="btn btn-ghost btn-sm flex-1" type="button" data-i18n="dismissResult">Dismiss result</button>
+          </div>
+          <p id="save-feedback" class="feedback hidden" role="status"></p>
+        </div>
+      </section>
 
-    <section class="card" id="gen-card">
-      <div class="row-between">
-        <h2>Generate password</h2>
-        <span id="gen-idn-badge" class="badge badge-warn hidden">IDN / Punycode</span>
-      </div>
-      <div id="gen-origin" class="origin-box">Detecting HTTPS origin...</div>
-      <label class="field-label">Phone <select id="gen-phone-id"></select></label>
-      <label class="field-label">Operation
-        <select id="gen-mode">
-          <option value="create">Create login</option>
-          <option value="replace">Replace password</option>
-        </select>
-      </label>
-      <label class="field-label">Exact account (manual entry)
-        <input id="gen-account" type="text" autocomplete="off" spellcheck="false" placeholder="Exact username or email" />
-      </label>
-      <div class="gen-policy-grid">
-        <label class="field-label">Length (16–128)
-          <input id="gen-length" type="number" min="16" max="128" step="1" value="24" />
-        </label>
-        <label class="field-label">Exclude chars
-          <input id="gen-excluded" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. O0l1" />
-        </label>
-      </div>
-      <div class="gen-classes">
-        <div class="gen-class-row">
-          <span>Uppercase (A–Z)</span>
-          <label><input id="gen-upper-en" type="checkbox" checked /> Allow</label>
-          <label><input id="gen-upper-req" type="checkbox" checked /> Require</label>
+      <!-- Tab 3: Generate -->
+      <section id="tab-generate" class="tab-pane hidden">
+        <div class="card" id="gen-card">
+          <div class="row-between">
+            <h2 data-i18n="genTitle">Generate password</h2>
+            <span id="gen-idn-badge" class="badge badge-warn hidden">IDN / Punycode</span>
+          </div>
+          <div id="gen-origin" class="origin-box">Detecting HTTPS origin...</div>
+          <div class="picker-field">
+            <span class="field-label-text" data-i18n="phone">Phone</span>
+            <button id="gen-phone-btn" type="button" class="picker-trigger">
+              <span id="gen-phone-label">Choose a phone</span>
+              <span class="chevron">&rsaquo;</span>
+            </button>
+          </div>
+          <div class="picker-field">
+            <span class="field-label-text" data-i18n="operation">Operation</span>
+            <div class="segmented" role="group">
+              <button type="button" id="gen-mode-create" class="seg-btn active" data-mode="create" data-i18n="opCreate">Create login</button>
+              <button type="button" id="gen-mode-replace" class="seg-btn" data-mode="replace" data-i18n="opReplace">Replace password</button>
+            </div>
+          </div>
+          <label class="field-label">
+            <span data-i18n="exactAccountManual">Exact account (manual entry)</span>
+            <input id="gen-account" type="text" autocomplete="off" spellcheck="false" placeholder="Exact username or email" />
+          </label>
+          <button id="gen-policy-toggle" type="button" class="btn btn-secondary btn-sm row-between">
+            <span data-i18n="policySettings">Policy settings</span>
+            <span id="gen-policy-chevron">&#9662;</span>
+          </button>
+          <div id="gen-policy-drawer" class="policy-drawer hidden">
+            <div class="gen-policy-grid">
+              <label class="field-label">
+                <span data-i18n="genLength">Length (16-128)</span>
+                <input id="gen-length" type="number" min="16" max="128" step="1" value="24" />
+              </label>
+              <label class="field-label">
+                <span data-i18n="genExcludeChars">Exclude chars</span>
+                <input id="gen-excluded" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. O0l1" />
+              </label>
+            </div>
+            <div class="gen-classes">
+              <div class="gen-class-row">
+                <span data-i18n="genUpper">Uppercase (A-Z)</span>
+                <label><input id="gen-upper-en" class="lp-checkbox" type="checkbox" checked /> <span data-i18n="genAllow">Allow</span></label>
+                <label><input id="gen-upper-req" class="lp-checkbox" type="checkbox" checked /> <span data-i18n="genRequire">Require</span></label>
+              </div>
+              <div class="gen-class-row">
+                <span data-i18n="genLower">Lowercase (a-z)</span>
+                <label><input id="gen-lower-en" class="lp-checkbox" type="checkbox" checked /> <span data-i18n="genAllow">Allow</span></label>
+                <label><input id="gen-lower-req" class="lp-checkbox" type="checkbox" checked /> <span data-i18n="genRequire">Require</span></label>
+              </div>
+              <div class="gen-class-row">
+                <span data-i18n="genDigits">Digits (0-9)</span>
+                <label><input id="gen-digits-en" class="lp-checkbox" type="checkbox" checked /> <span data-i18n="genAllow">Allow</span></label>
+                <label><input id="gen-digits-req" class="lp-checkbox" type="checkbox" checked /> <span data-i18n="genRequire">Require</span></label>
+              </div>
+              <div class="gen-class-row">
+                <span data-i18n="genPunct">Punctuation</span>
+                <label><input id="gen-punct-en" class="lp-checkbox" type="checkbox" checked /> <span data-i18n="genAllow">Allow</span></label>
+                <label><input id="gen-punct-req" class="lp-checkbox" type="checkbox" checked /> <span data-i18n="genRequire">Require</span></label>
+              </div>
+            </div>
+            <div id="gen-alphabet" class="origin-box" aria-label="Active alphabet"></div>
+          </div>
+          <p id="gen-policy-summary" class="sub"></p>
+          <p id="gen-policy-error" class="feedback err hidden" role="alert"></p>
+          <label class="confirm-row">
+            <input id="gen-confirm-rules" class="lp-checkbox" type="checkbox" />
+            <span data-i18n="genConfirmRulesText">I confirmed this HTTPS origin, exact account string, and Create/Replace mode rules (0 existing for Create, 1 exact match for Replace) on my unlocked phone.</span>
+          </label>
+          <label class="confirm-row">
+            <input id="gen-confirm-recovery" class="lp-checkbox" type="checkbox" />
+            <span data-i18n="genConfirmRecoveryText">I have an independent account-recovery method in case the service or phone save fails.</span>
+          </label>
+          <div class="actions-row">
+            <button id="gen-fill-btn" class="btn btn-primary flex-1" type="button" data-i18n="genAndFill">Generate and fill</button>
+            <button id="gen-cancel-btn" class="btn btn-secondary" type="button" data-i18n="cancel">Cancel</button>
+          </div>
+          <div class="actions-row">
+            <button id="gen-status-btn" class="btn btn-secondary btn-sm flex-1" type="button" data-i18n="checkStatus">Check status</button>
+            <button id="gen-dismiss-btn" class="btn btn-ghost btn-sm flex-1" type="button" data-i18n="dismissResult">Dismiss</button>
+          </div>
+          <p id="gen-feedback" class="feedback hidden" role="status"></p>
         </div>
-        <div class="gen-class-row">
-          <span>Lowercase (a–z)</span>
-          <label><input id="gen-lower-en" type="checkbox" checked /> Allow</label>
-          <label><input id="gen-lower-req" type="checkbox" checked /> Require</label>
-        </div>
-        <div class="gen-class-row">
-          <span>Digits (0–9)</span>
-          <label><input id="gen-digits-en" type="checkbox" checked /> Allow</label>
-          <label><input id="gen-digits-req" type="checkbox" checked /> Require</label>
-        </div>
-        <div class="gen-class-row">
-          <span>Punctuation</span>
-          <label><input id="gen-punct-en" type="checkbox" checked /> Allow</label>
-          <label><input id="gen-punct-req" type="checkbox" checked /> Require</label>
-        </div>
-      </div>
-      <p id="gen-policy-summary" class="sub"></p>
-      <div id="gen-alphabet" class="origin-box" aria-label="Active alphabet"></div>
-      <p id="gen-policy-error" class="feedback err hidden" role="alert"></p>
-      <p class="sub">Note: The site can accept the new password even if your phone disconnects or you revoke. <strong>Create</strong> requires 0 existing logins and <strong>Replace</strong> requires 1 for this exact origin and account; aliases, email-vs-username mismatches, or duplicates prevent saving after site acceptance—check your unlocked phone first if unsure.</p>
-      <label class="confirm-row">
-        <input id="gen-confirm-rules" type="checkbox" />
-        <span>I confirmed this HTTPS origin, exact account string, and Create/Replace mode rules (0 existing for Create, 1 exact match for Replace) on my unlocked phone.</span>
-      </label>
-      <label class="confirm-row">
-        <input id="gen-confirm-recovery" type="checkbox" />
-        <span>I have an independent account-recovery method in case the service or phone save fails.</span>
-      </label>
-      <div class="actions-row">
-        <button id="gen-fill-btn" class="btn btn-primary" type="button">Generate and fill</button>
-        <button id="gen-cancel-btn" class="btn btn-secondary" type="button">Cancel</button>
-      </div>
-      <div class="actions-row">
-        <button id="gen-status-btn" class="btn btn-secondary btn-sm" type="button">Check status</button>
-        <button id="gen-dismiss-btn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
-      </div>
-      <p id="gen-feedback" class="feedback hidden" role="status"></p>
-    </section>
+      </section>
 
-    <section class="card toggle-card">
-      <label class="toggle-row" for="dev-localhost-toggle">
-        <span>
-          <strong>Dev Localhost Mode</strong>
-          <small>Allow <code>http://localhost</code> &amp; <code>127.0.0.1</code> (in-memory only)</small>
-        </span>
-        <input id="dev-localhost-toggle" type="checkbox" />
-      </label>
-    </section>
+      <!-- Tab 4: Devices -->
+      <section id="tab-devices" class="tab-pane hidden">
+        <div class="card">
+          <div class="row-between">
+            <h2 data-i18n="pairedPhones">Paired Phones</h2>
+            <button id="pair-btn" class="btn btn-primary btn-sm" type="button" data-i18n="pairNewPhone">Pair New Phone</button>
+          </div>
 
-    <section class="card">
-      <div class="row-between">
-        <h2>Paired Phones</h2>
-        <button id="pair-btn" class="btn btn-secondary btn-sm" type="button">
-          Pair New Phone
-        </button>
-      </div>
+          <div id="pair-panel" class="pair-panel hidden">
+            <div class="pair-header">
+              <span data-i18n="scanQrMobile">Scan QR with LocalPass Mobile</span>
+              <span id="pair-timer" class="timer">02:00</span>
+            </div>
+            <div class="qr-wrap">
+              <img id="pair-qr-img" alt="LocalPass pairing QR code" />
+            </div>
+            <div class="sas-row">
+              <span class="label" data-i18n="verificationSas">Verification SAS</span>
+              <code id="pair-sas" class="sas-code">------</code>
+            </div>
+            <div class="pair-footer">
+              <span id="pair-addr" class="sub"></span>
+              <button id="cancel-pair-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
+              <button id="confirm-pair-btn" class="btn btn-primary hidden" type="button" data-i18n="confirmMatch">Confirm Match</button>
+              <button id="reject-pair-btn" class="btn btn-danger hidden" type="button" data-i18n="reject">Reject</button>
+            </div>
+          </div>
 
-      <div id="pair-panel" class="pair-panel hidden">
-        <div class="pair-header">
-          <span>Scan QR with LocalPass Mobile</span>
-          <span id="pair-timer" class="timer">02:00</span>
+          <ul id="devices-list" class="device-list">
+            <li class="empty-state">No paired phones yet.</li>
+          </ul>
+          <p id="devices-feedback" class="feedback hidden" role="status"></p>
         </div>
-        <div class="qr-wrap">
-          <img id="pair-qr-img" alt="LocalPass pairing QR code" />
-        </div>
-        <div class="sas-row">
-          <span class="label">Verification SAS</span>
-          <code id="pair-sas" class="sas-code">------</code>
-        </div>
-        <div class="pair-footer">
-          <span id="pair-addr" class="sub"></span>
-          <button id="cancel-pair-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
-        <button id="confirm-pair-btn" class="btn btn-primary hidden" type="button">Confirm Match</button>
-        <button id="reject-pair-btn" class="btn btn-danger hidden" type="button">Reject</button>
-        </div>
-      </div>
 
-      <ul id="devices-list" class="device-list">
-        <li class="empty-state">No paired phones yet.</li>
-      </ul>
-    </section>
+        <div class="card toggle-card">
+          <label class="toggle-row" for="dev-localhost-toggle">
+            <span>
+              <strong data-i18n="devLocalhostTitle">Dev Localhost Mode</strong>
+              <small data-i18n="devLocalhostDesc">Allow http://localhost &amp; 127.0.0.1 (in-memory only)</small>
+            </span>
+            <input id="dev-localhost-toggle" class="lp-switch-input" type="checkbox" />
+          </label>
+        </div>
+      </section>
+    </main>
+
+    <!-- Unified 4-Tab Bottom Navigation -->
+    <nav class="bottom-nav" role="tablist" aria-label="LocalPass Navigation">
+      <button type="button" class="nav-btn active" data-tab="fill" role="tab" aria-selected="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
+        <span data-i18n="navFill">Fill</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="save" role="tab" aria-selected="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+        <span data-i18n="navSave">Save</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="generate" role="tab" aria-selected="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M21 2l-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></svg>
+        <span data-i18n="navGenerate">Generate</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="devices" role="tab" aria-selected="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V4h3M17 4h3v3M4 17v3h3M17 20h3v-3"/><rect x="8" y="8" width="3" height="3"/><rect x="13" y="8" width="3" height="3"/><rect x="8" y="13" width="3" height="3"/><path d="M14 14h2v2h-2z"/></svg>
+        <span data-i18n="navDevices">Devices</span>
+      </button>
+    </nav>
   </div>
+
+  <!-- Unified Nothing-Themed Selection Popup -->
+  <div id="picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet">
+      <div class="row-between">
+        <h3 id="picker-title">Select</h3>
+        <button id="picker-close-x" type="button" class="btn btn-ghost btn-sm" aria-label="Close">&times;</button>
+      </div>
+      <div id="picker-options" class="modal-options"></div>
+      <button id="picker-cancel" type="button" class="btn btn-secondary">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Unified Nothing-Themed Delete Confirmation Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet">
+      <h3 id="confirm-title">Remove device?</h3>
+      <p id="confirm-desc" class="sub"></p>
+      <div id="confirm-target" class="origin-box"></div>
+      <div class="actions-row">
+        <button id="confirm-cancel" type="button" class="btn btn-secondary flex-1">Cancel</button>
+        <button id="confirm-ok" type="button" class="btn btn-danger flex-1">Remove</button>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="popup.js"></script>
 </body>
 </html>

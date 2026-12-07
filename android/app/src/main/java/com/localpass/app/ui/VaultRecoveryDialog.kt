@@ -24,28 +24,29 @@ fun VaultRecoveryDialog(
     onDismiss: () -> Unit,
     onRestore: (String, String?) -> Unit
 ) {
+    val strings = LocalAppStrings.current
     var recoveryKey by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Recover vault from backup") },
+        title = { Text(strings.recoveryDialogTitle) },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Recovery replaces this vault with the entries in your encrypted backup. It requires the backup recovery key and strong biometrics.")
+                Text(strings.recoveryDialogDesc)
                 OutlinedTextField(
                     value = recoveryKey,
                     onValueChange = { recoveryKey = it },
-                    label = { Text("Recovery key") },
+                    label = { Text(strings.recoveryKeyLabel) },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true
                 )
                 OutlinedTextField(
                     value = passphrase,
                     onValueChange = { passphrase = it },
-                    label = { Text("Backup passphrase (if set)") },
+                    label = { Text(strings.backupPassphraseHint) },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true
                 )
@@ -56,10 +57,10 @@ fun VaultRecoveryDialog(
                 enabled = recoveryKey.isNotBlank(),
                 onClick = { onRestore(recoveryKey, passphrase.ifEmpty { null }) }
             ) {
-                Text("Continue")
+                Text(strings.continueAction)
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(strings.cancel) } },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
     )
 }

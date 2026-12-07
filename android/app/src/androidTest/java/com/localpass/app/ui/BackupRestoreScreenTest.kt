@@ -69,30 +69,29 @@ class BackupRestoreScreenTest {
             }
         }
 
+        compose.onNodeWithText("Export Encrypted Backup (LPBK v1)").performClick()
+
         val generate = compose.onNodeWithText("Generate New 256-bit Recovery Key")
         val copyKey = compose.onNodeWithText("Copy Recovery Key")
         val exportPassphrase = compose.onNodeWithText("Optional Passphrase (Argon2id)")
-        val importKey = compose.onNodeWithText("56-char Recovery Key (XXXX-XXXX-...)")
-        val importPassphrase = compose.onNodeWithText("Backup Passphrase (if set)")
         val export = compose.onNodeWithText("Export .lpbk via SAF")
 
         generate.performScrollTo().performClick()
         copyKey.assertExists()
         exportPassphrase.performScrollTo().performTextInput("export secret")
-        importKey.performScrollTo().performTextInput("entered recovery key")
-        importPassphrase.performScrollTo().performTextInput("import secret")
         export.performScrollTo().performClick()
 
         compose.runOnIdle { vault.value = vault.value.copy(unlockSession = null) }
         compose.onNodeWithText("Unlock your vault on the Vault tab before exporting or restoring backups.")
             .assertExists()
-        listOf(generate, copyKey, exportPassphrase, importKey, importPassphrase).forEach {
+        listOf(generate, copyKey, exportPassphrase).forEach {
             it.assertDoesNotExist()
         }
 
         compose.runOnIdle { vault.value = vault.value.copy(unlockSession = VaultUnlockSession()) }
+        compose.onNodeWithText("Export Encrypted Backup (LPBK v1)").performClick()
         val emptyText = SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(""))
-        listOf(exportPassphrase, importKey, importPassphrase).forEach { it.assert(emptyText) }
+        exportPassphrase.assert(emptyText)
         copyKey.assertDoesNotExist()
 
         // A fresh key and passphrase must never be used to finish the earlier export.
@@ -102,6 +101,8 @@ class BackupRestoreScreenTest {
             assertEquals(listOf(true, false), pickerTransitions)
             assertEquals(emptyList<String>(), statuses)
         }
+        compose.onNodeWithText("Back").performClick()
+        compose.onNodeWithText("Restore from Backup").performClick()
         compose.onNodeWithText("Select .lpbk File & Restore").assertIsNotEnabled()
     }
 }

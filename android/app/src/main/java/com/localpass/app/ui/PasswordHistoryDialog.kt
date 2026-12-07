@@ -14,6 +14,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -41,9 +45,14 @@ fun PasswordHistoryDialog(
     onResetHistory: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
+    var showResetConfirm by remember { mutableStateOf(false) }
+
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("Password history") },
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.extraLarge,
+        title = { Text(strings.historyTitle) },
         text = {
             Column(
                 modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
@@ -54,20 +63,20 @@ fun PasswordHistoryDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 if (items.isEmpty()) {
                     Text(
-                        "No previous passwords are stored for this login.",
+                        strings.historyEmpty,
                         style = MaterialTheme.typography.bodyMedium
                     )
                 } else {
                     Text(
-                        "Restoring a previous password or resetting history requires fresh biometric confirmation.",
+                        strings.historyBiometricNote,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     items.forEach { item ->
                         val title = if (item.pinned) {
-                            "Pinned original password"
+                            strings.historyPinned
                         } else {
-                            "Recent replaced password #${(item.recentIndex ?: 0) + 1}"
+                            strings.historyRecent((item.recentIndex ?: 0) + 1)
                         }
                         val timestamp = formatReplacedAt(item.replacedAtEpochSec)
                         Row(
@@ -78,37 +87,53 @@ fun PasswordHistoryDialog(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(title, style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "Replaced $timestamp",
+                                    strings.historyReplacedAt(timestamp),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             OutlinedButton(
+                                shape = MaterialTheme.shapes.small,
                                 onClick = { onRestore(item) },
                                 enabled = !busy
                             ) {
-                                Text("Restore")
+                                Text(strings.restoreAction)
                             }
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     OutlinedButton(
-                        onClick = onResetHistory,
+                        shape = MaterialTheme.shapes.small,
+                        onClick = { showResetConfirm = true },
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Reset history")
+                        Text(strings.resetHistory, color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = onDismiss, enabled = !busy) {
-                Text("Close")
+                Text(strings.close)
             }
         },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
     )
+
+    if (showResetConfirm) {
+        LocalPassConfirmDialog(
+            title = strings.resetHistoryTitle,
+            description = strings.resetHistoryDesc,
+            targetDetail = "$origin ($username)",
+            confirmLabel = strings.resetHistory,
+            onConfirm = {
+                showResetConfirm = false
+                onResetHistory()
+            },
+            onDismiss = { showResetConfirm = false }
+        )
+    }
 }
 
 private fun formatReplacedAt(epochSec: Long): String {

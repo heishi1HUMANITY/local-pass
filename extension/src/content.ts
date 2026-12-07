@@ -41,36 +41,35 @@ function ensureOverlay(): ShadowRoot | null {
       pointer-events: auto;
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      height: 24px;
-      padding: 0 7px;
-      border: 1px solid rgba(37, 99, 235, 0.35);
-      border-radius: 6px;
-      background: rgba(15, 23, 42, 0.92);
-      color: #e2e8f0;
+      gap: 5px;
+      height: 26px;
+      padding: 0 8px;
+      border: 1px solid #3C3C3C;
+      border-radius: 7px;
+      background: #1E1E1E;
+      color: #F4F4F4;
       font-family: system-ui, -apple-system, Segoe UI, sans-serif;
       font-size: 11px;
       font-weight: 600;
       line-height: 1;
       cursor: pointer;
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
       transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
     }
     .lp-trigger:hover {
-      background: #1d4ed8;
-      border-color: #60a5fa;
-      color: #ffffff;
+      background: #2A2A2A;
+      border-color: #A0ACD0;
+      color: #F4F4F4;
     }
     .lp-trigger:active {
       transform: scale(0.96);
     }
     .lp-trigger[data-loading="true"] {
-      opacity: 0.75;
+      opacity: 0.72;
       cursor: wait;
     }
     .lp-icon {
-      width: 12px;
-      height: 12px;
+      width: 15px;
+      height: 15px;
       flex-shrink: 0;
     }
     .lp-toast {
@@ -80,14 +79,13 @@ function ensureOverlay(): ShadowRoot | null {
       pointer-events: auto;
       max-width: 320px;
       padding: 10px 14px;
-      border-radius: 8px;
+      border-radius: 12px;
       font-family: system-ui, -apple-system, Segoe UI, sans-serif;
       font-size: 12px;
       font-weight: 500;
-      color: #f8fafc;
-      background: #0f172a;
-      border: 1px solid #334155;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      color: #F4F4F4;
+      background: #1E1E1E;
+      border: 1px solid #3C3C3C;
       opacity: 0;
       transform: translateY(6px);
       transition: opacity 0.16s ease, transform 0.16s ease;
@@ -97,12 +95,14 @@ function ensureOverlay(): ShadowRoot | null {
       transform: translateY(0);
     }
     .lp-toast[data-kind="error"] {
-      background: #7f1d1d;
-      border-color: #ef4444;
+      background: #452329;
+      border-color: #FFB4AC;
+      color: #FFDAD6;
     }
     .lp-toast[data-kind="success"] {
-      background: #064e3b;
-      border-color: #10b981;
+      background: #1E1E1E;
+      border-color: #A0ACD0;
+      color: #F4F4F4;
     }
   `;
 
@@ -141,18 +141,30 @@ function createTriggerButton(input: HTMLInputElement): HTMLButtonElement {
   btn.setAttribute("aria-label", "Fill with LocalPass");
 
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2.2");
+  svg.setAttribute("viewBox", "0 0 108 108");
   svg.setAttribute("class", "lp-icon");
+  svg.setAttribute("aria-hidden", "true");
 
-  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute(
-    "d",
-    "M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"
-  );
-  svg.appendChild(path);
+  const frame = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  frame.setAttribute("stroke", "#F4F4F4");
+  frame.setAttribute("stroke-width", "6");
+  frame.setAttribute("stroke-linecap", "round");
+  frame.setAttribute("fill", "none");
+  frame.setAttribute("d", "M80,41 V39 Q80,28 69,28 H39 Q28,28 28,39 V69 Q28,80 39,80 H69 Q80,80 80,69 V55");
+
+  const keyhole = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  keyhole.setAttribute("fill", "#F4F4F4");
+  keyhole.setAttribute("d", "M54,42 A8,8 0,0 1,58 57 V66 H50 V57 A8,8 0,0 1,54 42 Z");
+
+  const bar = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  bar.setAttribute("stroke", "#A0ACD0");
+  bar.setAttribute("stroke-width", "6");
+  bar.setAttribute("stroke-linecap", "round");
+  bar.setAttribute("d", "M76,48 H84");
+
+  svg.appendChild(frame);
+  svg.appendChild(keyhole);
+  svg.appendChild(bar);
 
   const label = document.createElement("span");
   label.textContent = "LocalPass";
