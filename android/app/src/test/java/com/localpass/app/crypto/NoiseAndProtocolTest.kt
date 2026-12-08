@@ -72,7 +72,7 @@ class NoiseAndProtocolTest {
         val pairReq = CborCodec.encodePairingRequest(
             PairingRequest(
                 token = ByteArray(16) { 0x55 },
-                phoneId = "phone-uuid",
+                phoneId = "11111111-2222-4333-8444-555555555555",
                 phoneName = "Pixel 9"
             )
         )

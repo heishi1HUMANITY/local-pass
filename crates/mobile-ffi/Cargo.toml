@@ -1,0 +1,32 @@
+[package]
+name = "localpass-core-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "localpass_core_ffi"
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+localpass-core = { path = "../localpass-core" }
+localpass-vault = { path = "../vault" }
+uniffi = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+ciborium = { workspace = true }
+
+[lints]
+workspace = true

@@ -43,7 +43,6 @@ export const ALLOWED_LICENSE_WITH_EXCEPTIONS = new Set([
 
 // Keep aligned with android/app/build.gradle.kts `licensee { allowUrl(...) }`
 export const ALLOWED_ANDROID_LICENSE_URLS = new Set([
-  "https://www.bouncycastle.org/licence.html",
   "https://chromium.googlesource.com/libyuv/libyuv/+/refs/heads/main/README.chromium",
 ]);
 

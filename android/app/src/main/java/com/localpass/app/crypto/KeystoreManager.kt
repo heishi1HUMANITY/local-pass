@@ -8,6 +8,8 @@ import android.security.keystore.KeyInfo
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
+import uniffi.localpass_core_ffi.FfiDeviceKeyWrapper
+import uniffi.localpass_core_ffi.MobileFfiException
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.ProviderException
@@ -71,6 +73,7 @@ class KeystoreManager(
     @Synchronized
     private fun pairingKey(create: Boolean): SecretKey {
         val existing = keyStore.getEntry(PAIRING_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        val newlyCreated = existing == null
         val key = existing?.secretKey ?: run {
             check(create) { "Android Keystore pairing key is missing" }
             val strongBox = context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
@@ -84,10 +87,7 @@ class KeystoreManager(
                 generatePairingKey(false)
             }
         }
-        val factory = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
-        val info = factory.getKeySpec(key, KeyInfo::class.java) as KeyInfo
-        @Suppress("DEPRECATION")
-        check(info.isInsideSecureHardware) { "Pairing key requires hardware-backed Android Keystore" }
+        requireHardwareBacked(key, PAIRING_KEY_ALIAS, deleteOnFailure = newlyCreated)
         return key
     }
 
@@ -121,7 +121,9 @@ class KeystoreManager(
      * @return true if the resulting key is StrongBox-backed, false if TEE-backed.
      */
     fun ensureDeviceKek(invalidatedByBiometricEnrollment: Boolean = true): Boolean {
-        if (hasDeviceKek()) {
+        val existing = getSecretKeyOrNull()
+        if (existing != null) {
+            requireHardwareBacked(existing, keyAlias, deleteOnFailure = false)
             return isStrongBoxBacked()
         }
 
@@ -131,13 +133,13 @@ class KeystoreManager(
             false
         }
 
+        var generatedKey: SecretKey? = null
         if (hasStrongBoxFeature) {
             try {
-                generateKey(
+                generatedKey = generateKey(
                     useStrongBox = true,
                     invalidatedByBiometricEnrollment = invalidatedByBiometricEnrollment
                 )
-                return true
             } catch (_: StrongBoxUnavailableException) {
                 // Fall back to TEE below
             } catch (_: ProviderException) {
@@ -145,17 +147,21 @@ class KeystoreManager(
             }
         }
 
-        generateKey(
-            useStrongBox = false,
-            invalidatedByBiometricEnrollment = invalidatedByBiometricEnrollment
-        )
-        return false
+        if (generatedKey == null) {
+            generatedKey = generateKey(
+                useStrongBox = false,
+                invalidatedByBiometricEnrollment = invalidatedByBiometricEnrollment
+            )
+        }
+
+        requireHardwareBacked(generatedKey, keyAlias, deleteOnFailure = true)
+        return isStrongBoxBacked()
     }
 
     private fun generateKey(
         useStrongBox: Boolean,
         invalidatedByBiometricEnrollment: Boolean
-    ) {
+    ): SecretKey {
         val builder = KeyGenParameterSpec.Builder(
             keyAlias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
@@ -183,16 +189,32 @@ class KeystoreManager(
             ANDROID_KEYSTORE
         )
         keyGenerator.init(builder.build())
-        keyGenerator.generateKey()
+        return keyGenerator.generateKey()
     }
 
     fun isStrongBoxBacked(): Boolean {
         val secretKey = getSecretKeyOrNull() ?: return false
         return try {
-            val factory = SecretKeyFactory.getInstance(secretKey.algorithm, ANDROID_KEYSTORE)
-            val keyInfo = factory.getKeySpec(secretKey, KeyInfo::class.java) as KeyInfo
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val factory = SecretKeyFactory.getInstance(secretKey.algorithm, ANDROID_KEYSTORE)
+                val keyInfo = factory.getKeySpec(secretKey, KeyInfo::class.java) as KeyInfo
                 keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX
+            } else {
+                // API 29-30 KeyInfo cannot distinguish StrongBox from TEE post-creation.
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun requireHardwareBacked(key: SecretKey, alias: String, deleteOnFailure: Boolean) {
+        val hardwareBacked = try {
+            val factory = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+            val keyInfo = factory.getKeySpec(key, KeyInfo::class.java) as KeyInfo
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX ||
+                    keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT
             } else {
                 @Suppress("DEPRECATION")
                 keyInfo.isInsideSecureHardware
@@ -200,7 +222,16 @@ class KeystoreManager(
         } catch (_: Exception) {
             false
         }
+        if (!hardwareBacked) {
+            if (deleteOnFailure) {
+                runCatching { keyStore.deleteEntry(alias) }
+            }
+            throw IllegalStateException("Keystore key '$alias' requires hardware-backed TEE or StrongBox")
+        }
     }
+
+    fun asDeviceKeyWrapper(authenticatedCipher: Cipher): FfiDeviceKeyWrapper =
+        authenticatedKeyWrapper(authenticatedCipher)
 
     /**
      * Creates an unauthenticated ENCRYPT Cipher bound to the Device KEK.
@@ -269,10 +300,50 @@ class KeystoreManager(
         return entry?.secretKey
     }
 
-    private fun requireSecretKey(): SecretKey =
-        getSecretKeyOrNull() ?: throw MissingDeviceKekException()
+    private fun requireSecretKey(): SecretKey {
+        val key = getSecretKeyOrNull() ?: throw MissingDeviceKekException()
+        requireHardwareBacked(key, keyAlias, deleteOnFailure = false)
+        return key
+    }
 
     companion object {
+        fun authenticatedKeyWrapper(authenticatedCipher: Cipher): FfiDeviceKeyWrapper =
+            object : FfiDeviceKeyWrapper {
+                override fun wrapDek(dek: ByteArray): ByteArray = try {
+                    require(dek.size == VaultCrypto.KEY_SIZE_BYTES) {
+                        "DEK must be ${VaultCrypto.KEY_SIZE_BYTES} bytes"
+                    }
+                    val iv = authenticatedCipher.iv
+                    require(iv != null && iv.size == GCM_IV_BYTES) {
+                        "Expected $GCM_IV_BYTES-byte GCM IV from Keystore cipher"
+                    }
+                    val ciphertext = authenticatedCipher.doFinal(dek)
+                    ByteArray(iv.size + ciphertext.size).apply {
+                        System.arraycopy(iv, 0, this, 0, iv.size)
+                        System.arraycopy(ciphertext, 0, this, iv.size, ciphertext.size)
+                    }
+                } catch (error: Exception) {
+                    throw MobileFfiException.KeyWrapper(error.message ?: "wrapDek failed")
+                } finally {
+                    dek.zeroize()
+                }
+
+                override fun unwrapDek(wrappedDek: ByteArray): ByteArray = try {
+                    require(wrappedDek.size >= GCM_IV_BYTES + VaultCrypto.KEY_SIZE_BYTES + GCM_TAG_BYTES) {
+                        "Wrapped DEK malformed"
+                    }
+                    val ciphertext = wrappedDek.copyOfRange(GCM_IV_BYTES, wrappedDek.size)
+                    val dek = authenticatedCipher.doFinal(ciphertext)
+                    require(dek.size == VaultCrypto.KEY_SIZE_BYTES) {
+                        "Unwrapped DEK has unexpected length: ${dek.size}"
+                    }
+                    // Note: UniFFI JNA FfiConverterByteArray.lower() copies this ByteArray into RustBuffer
+                    // before Rust wraps it in Zeroizing<[u8; 32]> (tracked in Issue #59 Threat Model).
+                    dek
+                } catch (error: Exception) {
+                    throw MobileFfiException.KeyWrapper(error.message ?: "unwrapDek failed")
+                }
+            }
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val PAIRING_KEY_ALIAS = "localpass_pairing_kek_v1"
         private val PAIRING_AAD = "localpass-pairing-store-v1".toByteArray(Charsets.UTF_8)

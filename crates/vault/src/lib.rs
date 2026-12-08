@@ -19,5 +19,5 @@ pub use crypto::{
 };
 pub use error::VaultError;
 pub use password_history::{HistoryValue, PasswordHistory, MAX_HISTORY_BYTES, MAX_RECENT_HISTORY};
-pub use totp::generate_totp_code;
+pub use totp::{generate_totp_code, generate_totp_code_with_period, is_valid_totp_secret};
 pub use vault::{BackupVaultEntry, NewVaultEntry, Vault, VaultEntry, VaultSnapshot};

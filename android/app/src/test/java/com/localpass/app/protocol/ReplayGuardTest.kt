@@ -45,5 +45,9 @@ class ReplayGuardTest {
         // After > 60s cache TTL, old entry is evicted and fresh timestamp is accepted
         val later = now + 61_000L
         assertEquals(ReplayCheckResult.Accepted, guard.checkAndRecord(id, later, later))
+
+        // Negative signed Long timestamps (e.g. Long.MIN_VALUE) must be rejected without wraparound
+        val minTs = guard.checkAndRecord(ByteArray(16) { 10 }, Long.MIN_VALUE, now)
+        assertTrue(minTs is ReplayCheckResult.Rejected)
     }
 }

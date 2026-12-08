@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   checkAndroidInvariants,
+  checkAntiSlopRules,
   checkConformanceHygiene,
   checkCsprngAndTestRngGuardrails,
   checkRustCrateBoundaries,
@@ -72,6 +73,8 @@ class KeystoreManager {
     fun build() {
         builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
     }
+    fun isStrongBoxBacked(): Boolean = if (Build.VERSION.SDK_INT >= 31) keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX else false
+    fun requireHardwareBacked() { check(keyInfo.isInsideSecureHardware) }
 }
 `
   );
@@ -207,25 +210,22 @@ pub const BACKUP: &str = "localpass-backup-v1";
 
   writeFixtureFile(
     root,
+    "crates/mobile-ffi/Cargo.toml",
+    `[package]
+name = "localpass-core-ffi"
+[dependencies]
+localpass-core = { path = "../localpass-core" }
+localpass-vault = { path = "../vault" }
+`
+  );
+
+  writeFixtureFile(
+    root,
     "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt",
     `package com.localpass.app.protocol
-object ProtocolConstants {
-    const val PAIR = "localpass-v1-pair"
-    const val SESS = "localpass-v1-sess"
-    const val SAS = "localpass-sas-v1"
-    const val VAULT = "localpass-vault-v1"
-    const val BACKUP = "localpass-backup-v1"
-    const val MAX_FRAME = 65536
-    const val TIMEOUT = 5000
-    const val DEMUX_SAVE: Byte = 0x03
-    const val SAVE_PROLOGUE = "localpass-v1-save"
-    const val MAX_USER = 512
-    const val MAX_PASS = 1024
-    const val MAX_TTL = 120_000
-    val TYPES = setOf(
-        "save_quote_req", "save_quote_res", "save_req", "save_res",
-        "save_status_req", "save_status_res", "save_cancel_req", "save_cancel_res"
-    )
+import uniffi.localpass_core_ffi.decodeSaveCommand
+object SaveWire {
+    fun decode(bytes: ByteArray) = decodeSaveCommand(bytes)
 }
 `
   );
@@ -498,21 +498,21 @@ test("LP-SPEC-001 passes on valid fixture (accepting 120_000 and 120000 in code)
   });
 });
 
-test("LP-SPEC-001 rejects missing save constants across spec, Rust, and Android", () => {
+test("LP-SPEC-001 rejects missing save constants across spec and Rust, and missing UniFFI binding on Android", () => {
   const cases = [
     { file: "spec/protocol.md", token: "0x03", expected: "0x03" },
     { file: "crates/localpass-core/src/save.rs", token: "localpass-v1-save", expected: "localpass-v1-save" },
-    { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "512", expected: "512" },
+    { file: "crates/localpass-core/src/save.rs", token: "512", expected: "512" },
     { file: "crates/localpass-core/src/save.rs", token: "1024", expected: "1024" },
-    { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "120_000", expected: "120000" },
+    { file: "crates/localpass-core/src/save.rs", token: "120_000", expected: "120000" },
     { file: "spec/protocol.md", token: "save_quote_req", expected: "save_quote_req" },
     { file: "crates/localpass-core/src/save.rs", token: "save_quote_res", expected: "save_quote_res" },
-    { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "save_req", expected: "save_req" },
+    { file: "crates/localpass-core/src/save.rs", token: "save_req", expected: "save_req" },
     { file: "crates/localpass-core/src/save.rs", token: "save_res", expected: "save_res" },
     { file: "spec/protocol.md", token: "save_status_req", expected: "save_status_req" },
-    { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "save_status_res", expected: "save_status_res" },
+    { file: "crates/localpass-core/src/save.rs", token: "save_status_res", expected: "save_status_res" },
     { file: "crates/localpass-core/src/save.rs", token: "save_cancel_req", expected: "save_cancel_req" },
-    { file: "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt", token: "save_cancel_res", expected: "save_cancel_res" },
+    { file: "crates/localpass-core/src/save.rs", token: "save_cancel_res", expected: "save_cancel_res" },
   ];
 
   for (const { file, token, expected } of cases) {
@@ -1253,7 +1253,7 @@ test("LP-CI-001 catches workflow npm install, raw gradle, cargo +toolchain, .git
   );
 });
 
-test("LP-ARCH-001 enforces pure-sync localpass-core and vault boundaries", () => {
+test("LP-ARCH-001 enforces pure-sync localpass-core, mobile-ffi, pc-helper, and vault boundaries", () => {
   withTempFixture(
     (root) => {
       writeFixtureFile(
@@ -1271,11 +1271,101 @@ test("LP-ARCH-001 enforces pure-sync localpass-core and vault boundaries", () =>
         "crates/localpass-transport/Cargo.toml",
         `[package]\nname = "localpass-transport"\n[dependencies]\nlocalpass-vault = { path = "../vault" }\n`
       );
+      writeFixtureFile(
+        root,
+        "crates/pc-helper/Cargo.toml",
+        `[package]\nname = "localpass-pc-helper"\n[dependencies]\nlocalpass-vault = { path = "../vault" }\n`
+      );
+      writeFixtureFile(
+        root,
+        "crates/mobile-ffi/Cargo.toml",
+        `[package]\nname = "localpass-core-ffi"\n[dependencies]\ntokio = "1"\nlocalpass-transport = { path = "../localpass-transport" }\n`
+      );
     },
     (root) => {
       const violations = checkRustCrateBoundaries(root);
-      assert.equal(violations.length, 4);
+      assert.equal(violations.length, 7);
       assert.ok(violations.every((v) => v.ruleId === "LP-ARCH-001"));
+    }
+  );
+});
+
+test("LP-SEC-002 rejects isStrongBoxBacked fallback and BouncyCastle/cbor:0.9 on Android", () => {
+  withTempFixture(
+    (root) => {
+      createValidAndroidFixture(root);
+      const kmPath = path.join(root, "android/app/src/main/java/com/localpass/app/crypto/KeystoreManager.kt");
+      fs.writeFileSync(
+        kmPath,
+        fs.readFileSync(kmPath, "utf8").replace(
+          "fun isStrongBoxBacked(): Boolean = if (Build.VERSION.SDK_INT >= 31) keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX else false",
+          "fun isStrongBoxBacked(): Boolean { return keyInfo.isInsideSecureHardware }"
+        ),
+        "utf8"
+      );
+      writeFixtureFile(
+        root,
+        "android/app/build.gradle.kts",
+        `dependencies {
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78")
+    implementation("co.nstant.in:cbor:0.9")
+}
+`
+      );
+      writeFixtureFile(
+        root,
+        "android/app/src/main/java/com/localpass/app/protocol/LegacyCbor.kt",
+        `package com.localpass.app.protocol
+import co.nstant.in.cbor.CborDecoder
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+class LegacyCbor
+`
+      );
+    },
+    (root) => {
+      const violations = checkAndroidInvariants(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-002" && /isStrongBoxBacked/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-002" && /BouncyCastle/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SEC-002" && /cbor/.test(v.message)));
+    }
+  );
+});
+
+test("LP-SLOP-001 rejects hand-written unsafe in crates/mobile-ffi/src", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "crates/mobile-ffi/src/lib.rs",
+        `pub fn demo() {
+    unsafe { core::ptr::null::<u8>().read(); }
+}
+`
+      );
+    },
+    (root) => {
+      const violations = checkAntiSlopRules(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-SLOP-001" && /unsafe/.test(v.message)));
+    }
+  );
+});
+
+test("LP-SPEC-001 rejects missing mobile-ffi crate or missing uniffi.localpass_core_ffi import on Android", () => {
+  withTempFixture(
+    (root) => {
+      createValidSpecFixture(root);
+      fs.rmSync(path.join(root, "crates/mobile-ffi/Cargo.toml"));
+      const saveWire = path.join(root, "android/app/src/main/java/com/localpass/app/protocol/SaveWire.kt");
+      fs.writeFileSync(
+        saveWire,
+        fs.readFileSync(saveWire, "utf8").replace("uniffi.localpass_core_ffi.decodeSaveCommand", "local.decodeSaveCommand"),
+        "utf8"
+      );
+    },
+    (root) => {
+      const violations = checkSpecSync(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-SPEC-001" && /crates\/mobile-ffi\/Cargo\.toml/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-SPEC-001" && /uniffi\.localpass_core_ffi/.test(v.message)));
     }
   );
 });

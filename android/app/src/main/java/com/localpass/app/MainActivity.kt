@@ -73,6 +73,8 @@ import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PendingPairingHandshake
 import com.localpass.app.vault.VaultEntryMetadata
 import com.localpass.app.vault.VaultRepository
+import uniffi.localpass_core_ffi.vaultUnwrapDekWithWrapper
+import uniffi.localpass_core_ffi.vaultWrapDekWithWrapper
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -1068,7 +1070,10 @@ class MainActivity : FragmentActivity() {
                     if (!runtime.visible) return@runVaultOperation
                     val dek = VaultCrypto.generateDek()
                     try {
-                        vaultRepository.initializeNewVault(dek, keystoreManager.wrapDek(cipher, dek))
+                        vaultRepository.initializeNewVault(
+                            dek,
+                            vaultWrapDekWithWrapper(keystoreManager.asDeviceKeyWrapper(cipher), dek)
+                        )
                     } finally {
                         dek.zeroize()
                     }
@@ -1081,7 +1086,7 @@ class MainActivity : FragmentActivity() {
                         key.createUnwrapCipher(wrap.bytes)
                     )
                     if (!runtime.visible) return@runVaultOperation
-                    val dek = key.unwrapDek(cipher, wrap.bytes)
+                    val dek = vaultUnwrapDekWithWrapper(key.asDeviceKeyWrapper(cipher), wrap.bytes)
                     try {
                         vaultRepository.unlockWithDek(dek)
                     } finally {
@@ -1134,7 +1139,10 @@ class MainActivity : FragmentActivity() {
                     val dek = VaultCrypto.generateDek()
                     try {
                         vaultRepository.recoverFromSnapshot(previous, snapshot, dek, generation) {
-                            VaultRepository.DeviceWrap(key.wrapDek(cipher, it), keyId)
+                            VaultRepository.DeviceWrap(
+                                vaultWrapDekWithWrapper(key.asDeviceKeyWrapper(cipher), it),
+                                keyId
+                            )
                         }.also {
                             installed = true
                             // The stored envelope now points only to the new alias.

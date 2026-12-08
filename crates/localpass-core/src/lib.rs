@@ -38,10 +38,11 @@ pub use noise::{
 };
 pub use origin::{has_punycode_label, is_registrable_domain, CanonicalOrigin, OriginValidator};
 pub use password_gen::{
-    generate_password, map_byte_to_alphabet_index, validate_password_policy, PasswordClassId,
-    PasswordClassPolicy, PasswordPolicy, PasswordPolicyClasses, PolicyErrorCode,
-    PolicyValidationError, ValidatedPasswordPolicy,
+    generate_password, generate_password_bytes, map_byte_to_alphabet_index, sanitize_exclusions,
+    validate_password_policy, PasswordClassId, PasswordClassPolicy, PasswordPolicy,
+    PasswordPolicyClasses, PolicyErrorCode, PolicyValidationError, ValidatedPasswordPolicy,
 };
 pub use replay::{
-    ReplayGuard, DEFAULT_MAX_REPLAY_CAPACITY, DEFAULT_REPLAY_TTL_MS, MAX_CLOCK_SKEW_MS,
+    ReplayGuard, ScopedReplayGuard, DEFAULT_MAX_REPLAY_CAPACITY, DEFAULT_REPLAY_TTL_MS,
+    DEFAULT_SCOPED_MAX_PER_OWNER, DEFAULT_SCOPED_MAX_TOTAL, MAX_CLOCK_SKEW_MS,
 };

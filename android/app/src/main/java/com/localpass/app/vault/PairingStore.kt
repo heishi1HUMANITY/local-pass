@@ -1,7 +1,6 @@
 package com.localpass.app.vault
 
 import android.os.Build
-import android.net.InetAddresses
 import com.localpass.app.crypto.PairingKeyWrapper
 import com.localpass.app.crypto.zeroize
 import com.localpass.app.crypto.NoiseCrypto
@@ -20,8 +19,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.Closeable
-import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -30,6 +29,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Base64
 import java.util.UUID
+import uniffi.localpass_core_ffi.parseLocalEndpointFfi
 
 data class PairedPcRecord(
     val pcId: String,
@@ -321,17 +321,14 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
         }
 
     private fun parseEndpoint(endpoint: String): InetSocketAddress? {
-        val separator = endpoint.lastIndexOf(':')
-        if (separator <= 0 || separator == endpoint.lastIndex) return null
-        val port = endpoint.substring(separator + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-        val host = endpoint.substring(0, separator)
-        if (host.contains(':') && !(host.startsWith('[') && host.endsWith(']'))) return null
-        val address = runCatching { InetAddresses.parseNumericAddress(host.removePrefix("[").removeSuffix("]")) }
-            .getOrNull() ?: return null
-        val local = address.isLoopbackAddress || address.isLinkLocalAddress ||
-            (address is Inet4Address && address.isSiteLocalAddress) ||
-            (address is Inet6Address && (address.address[0].toInt() and 0xfe) == 0xfc)
-        return if (local) InetSocketAddress(address, port) else null
+        val parsed = parseLocalEndpointFfi(endpoint) ?: return null
+        val scopeId = parsed.scopeId
+        val address = if (scopeId != null && scopeId != 0u) {
+            Inet6Address.getByAddress(null, parsed.ipBytes, scopeId.toInt())
+        } else {
+            InetAddress.getByAddress(parsed.ipBytes)
+        }
+        return InetSocketAddress(address, parsed.port.toInt())
     }
 
     private fun persistLocked() {

@@ -56,7 +56,15 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
           log-accepted-android-sdk-licenses: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - name: Build host localpass-core-ffi shared library for UniFFI bindings
+        run: cargo build --locked -p localpass-core-ffi
+      - name: Build Android jniLibs (16 KB page-size aligned)
+        run: bash scripts/build-android-ffi.sh
       - run: ./android/gradlew -p android assembleDebug --no-daemon
       - run: |
           mkdir package

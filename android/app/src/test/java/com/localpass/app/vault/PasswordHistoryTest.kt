@@ -37,7 +37,9 @@ class PasswordHistoryTest {
         var len = 4096
         while (len > 0) {
             val candidate = "a".repeat(len)
-            val size = base.copy(recent = listOf(HistoryValue(candidate, 20L))).encode().size
+            val size = runCatching {
+                base.copy(recent = listOf(HistoryValue(candidate, 20L))).encode().size
+            }.getOrNull()
             if (size == PasswordHistory.MAX_HISTORY_BYTES) break
             len--
         }

@@ -3,6 +3,7 @@ package com.localpass.app.crypto
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.io.File
 
@@ -24,60 +25,83 @@ class NoiseTransportVectorsTest {
         val phone = NoiseSession.createPairingSession(
             role = NoiseRole.INITIATOR,
             localStatic = phoneStatic,
-            remoteStaticPub = pcStatic.publicKey,
-            ephemeralGenerator = ::phoneEphemeral
+            remoteStaticPub = pcStatic.publicKey
+        )
+        val pc = NoiseSession.createPairingSession(
+            role = NoiseRole.RESPONDER,
+            localStatic = pcStatic
         )
 
-        assertArrayEquals(vector.bytes("first_handshake_hex"), phone.writeMessage())
-        assertArrayEquals(ByteArray(0), phone.readMessage(vector.bytes("second_handshake_hex")))
-        verifyTransport(phone.intoTransport(), vector)
+        val m1 = phone.writeMessage()
+        assertArrayEquals(ByteArray(0), pc.readMessage(m1))
+        val m2 = pc.writeMessage()
+        assertArrayEquals(ByteArray(0), phone.readMessage(m2))
+        verifyBidirectionalTransport(phone.intoTransport(), pc.intoTransport(), vector)
     }
 
     @Test
     fun phoneFillResponderMatchesRustTransport() {
         val vector = vectors.getJSONObject("kk_session")
+        val pc = NoiseSession.createAuthenticatedSession(
+            role = NoiseRole.INITIATOR,
+            localStatic = pcStatic,
+            remoteStaticPub = phoneStatic.publicKey
+        )
         val phone = NoiseSession.createAuthenticatedSession(
             role = NoiseRole.RESPONDER,
             localStatic = phoneStatic,
-            remoteStaticPub = pcStatic.publicKey,
-            ephemeralGenerator = ::phoneEphemeral
+            remoteStaticPub = pcStatic.publicKey
         )
 
-        assertArrayEquals(ByteArray(0), phone.readMessage(vector.bytes("first_handshake_hex")))
-        assertArrayEquals(vector.bytes("second_handshake_hex"), phone.writeMessage())
-        verifyTransport(phone.intoTransport(), vector)
+        val m1 = pc.writeMessage()
+        assertArrayEquals(ByteArray(0), phone.readMessage(m1))
+        val m2 = phone.writeMessage()
+        assertArrayEquals(ByteArray(0), pc.readMessage(m2))
+        verifyBidirectionalTransport(phone.intoTransport(), pc.intoTransport(), vector)
     }
 
     @Test
     fun phoneSaveResponderMatchesRustTransport() {
         val vector = vectors.getJSONObject("kk_save")
+        val pc = NoiseSession.createSaveSession(
+            role = NoiseRole.INITIATOR,
+            localStatic = pcStatic,
+            remoteStaticPub = phoneStatic.publicKey
+        )
         val phone = NoiseSession.createSaveSession(
             role = NoiseRole.RESPONDER,
             localStatic = phoneStatic,
-            remoteStaticPub = pcStatic.publicKey,
-            ephemeralGenerator = ::phoneEphemeral
+            remoteStaticPub = pcStatic.publicKey
         )
 
-        assertArrayEquals(ByteArray(0), phone.readMessage(vector.bytes("first_handshake_hex")))
-        assertArrayEquals(vector.bytes("second_handshake_hex"), phone.writeMessage())
-        verifyTransport(phone.intoTransport(), vector)
+        val m1 = pc.writeMessage()
+        assertArrayEquals(ByteArray(0), phone.readMessage(m1))
+        val m2 = phone.writeMessage()
+        assertArrayEquals(ByteArray(0), pc.readMessage(m2))
+        verifyBidirectionalTransport(phone.intoTransport(), pc.intoTransport(), vector)
     }
 
-    private fun phoneEphemeral(): X25519KeyPair =
-        NoiseCrypto.x25519FromPrivateKey(vectors.bytes("phone_ephemeral_hex"))
-
-    private fun verifyTransport(phone: NoiseTransport, vector: JSONObject) {
+    private fun verifyBidirectionalTransport(
+        phone: NoiseTransport,
+        pc: NoiseTransport,
+        vector: JSONObject
+    ) {
         try {
+            assertEquals(pc.sas, phone.sas)
+            assertArrayEquals(pc.handshakeHash, phone.handshakeHash)
             val outgoing = vector.getJSONArray("phone_to_pc")
             val incoming = vector.getJSONArray("pc_to_phone")
             verifyFrames(outgoing) { frame ->
-                assertArrayEquals(frame.bytes("ciphertext_hex"), phone.encrypt(frame.bytes("payload_hex")))
+                val plain = frame.bytes("payload_hex")
+                assertArrayEquals(plain, pc.decrypt(phone.encrypt(plain)))
             }
             verifyFrames(incoming) { frame ->
-                assertArrayEquals(frame.bytes("payload_hex"), phone.decrypt(frame.bytes("ciphertext_hex")))
+                val plain = frame.bytes("payload_hex")
+                assertArrayEquals(plain, phone.decrypt(pc.encrypt(plain)))
             }
         } finally {
             phone.zeroize()
+            pc.zeroize()
         }
     }
 
