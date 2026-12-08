@@ -1710,7 +1710,170 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
     }
   }
 
-  // 4) docs/FEATURE_MAP.md — model sync, links, repo paths, rule IDs, and TLA+ actions/properties
+  // 4) docs/security/THREAT_MODEL.md — links, repo paths, LP-* rule IDs, TLA+ models/operators & pentest suite traceability
+  const knownRuleIds = collectKnownGuardrailRuleIds(root);
+  const tlaOpsCache = new Map();
+  const cfgPropsCache = new Map();
+  const getTlaOps = (filePath) => {
+    if (!tlaOpsCache.has(filePath)) {
+      tlaOpsCache.set(filePath, fs.existsSync(filePath) ? parseTlaOperators(fs.readFileSync(filePath, "utf8")) : null);
+    }
+    return tlaOpsCache.get(filePath);
+  };
+  const getCfgProps = (filePath) => {
+    if (!cfgPropsCache.has(filePath)) {
+      cfgPropsCache.set(filePath, fs.existsSync(filePath) ? parseCfgProperties(fs.readFileSync(filePath, "utf8")) : null);
+    }
+    return cfgPropsCache.get(filePath);
+  };
+
+  const threatModelPath = path.join(root, "docs", "security", "THREAT_MODEL.md");
+  const pentestArtifacts = [
+    ".github/workflows/security-pentest.yml",
+    "crates/e2e-tests/tests/pentest_protocol_crypto.rs",
+    "extension/tests/pentest-dom-extension.test.ts",
+    "android/app/src/test/java/com/localpass/app/security/AndroidSecurityPentestTest.kt",
+    "crates/pc-helper/tests/pentest_ipc_installer.rs",
+    "scripts/pentest-installer.test.mjs",
+  ];
+  for (const relArtifact of pentestArtifacts) {
+    const absArtifact = path.join(root, ...relArtifact.split("/"));
+    if (!fs.existsSync(absArtifact)) {
+      addViolation(
+        "LP-DOC-001",
+        absArtifact,
+        1,
+        `Missing continuous pentest artifact '${relArtifact}'.`,
+        "Maintain .github/workflows/security-pentest.yml and all 5 automated pentest suite files."
+      );
+    }
+  }
+  if (!fs.existsSync(threatModelPath)) {
+    addViolation(
+      "LP-DOC-001",
+      threatModelPath,
+      1,
+      "Missing docs/security/THREAT_MODEL.md.",
+      "Maintain docs/security/THREAT_MODEL.md synchronized with repo paths, TLA+ models, LP-* rules, and pentest suites."
+    );
+  } else {
+    const tmText = fs.readFileSync(threatModelPath, "utf8");
+    const tmDir = path.dirname(threatModelPath);
+    const tmLines = tmText.split(/\r?\n/);
+    const nonFencedLines = [];
+    const repoPrefixes = ["./", "../", "crates/", "extension/", "android/", "formal/", "scripts/", "spec/", "docs/", ".github/"];
+    let inFence = false;
+    for (let i = 0; i < tmLines.length; i++) {
+      const line = tmLines[i];
+      const lineNo = i + 1;
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      nonFencedLines.push(line);
+
+      for (const match of line.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+        const rawTarget = match[1].trim();
+        if (!rawTarget || /^(?:https?:|mailto:|#)/i.test(rawTarget)) continue;
+        const cleanTarget = rawTarget.split(/[?#]/)[0];
+        if (!cleanTarget) continue;
+        const resolved = path.resolve(tmDir, cleanTarget);
+        if (!fs.existsSync(resolved)) {
+          addViolation(
+            "LP-DOC-001",
+            threatModelPath,
+            lineNo,
+            `Broken relative markdown link '${rawTarget}' in docs/security/THREAT_MODEL.md.`,
+            "Update or remove the broken link in docs/security/THREAT_MODEL.md."
+          );
+        }
+      }
+
+      for (const match of line.matchAll(/`([^`]+)`/g)) {
+        const token = match[1].trim();
+        if (!token || /\s/.test(token) || /:\/\/|[<>|*]/.test(token)) continue;
+        if (token.includes("/") && repoPrefixes.some((p) => token.startsWith(p))) {
+          const cleanPath = token.replace(/:L?\d+(?:-L?\d+)?$/, "");
+          const resolved =
+            cleanPath.startsWith("./") || cleanPath.startsWith("../")
+              ? path.resolve(tmDir, cleanPath)
+              : path.join(root, cleanPath);
+          if (!fs.existsSync(resolved)) {
+            addViolation(
+              "LP-DOC-001",
+              threatModelPath,
+              lineNo,
+              `Backticked repository path '${token}' in docs/security/THREAT_MODEL.md does not exist on disk.`,
+              "Update docs/security/THREAT_MODEL.md so every repo-prefixed path matches an existing file or directory."
+            );
+          }
+        }
+      }
+
+      for (const match of line.matchAll(/\b(LP-[A-Z]+-\d+)\b/g)) {
+        const ruleId = match[1];
+        if (!knownRuleIds.has(ruleId)) {
+          addViolation(
+            "LP-DOC-001",
+            threatModelPath,
+            lineNo,
+            `Unknown guardrail rule ID '${ruleId}' referenced in docs/security/THREAT_MODEL.md.`,
+            `Use a valid guardrail rule ID from scripts/guardrails.mjs (${[...knownRuleIds].sort().join(", ")}).`
+          );
+        }
+      }
+
+      for (const match of line.matchAll(/(?<![A-Za-z0-9_*])([A-Za-z_][A-Za-z0-9_]*)\.(tla|cfg)\b/g)) {
+        const modelName = match[1];
+        const ext = match[2];
+        const modelFile = path.join(formalDir, `${modelName}.${ext}`);
+        if (!fs.existsSync(modelFile)) {
+          addViolation(
+            "LP-DOC-001",
+            threatModelPath,
+            lineNo,
+            `Referenced TLA+ file '${modelName}.${ext}' in docs/security/THREAT_MODEL.md does not exist in formal/.`,
+            "Reference only existing formal/*.tla and formal/*.cfg files in docs/security/THREAT_MODEL.md."
+          );
+        }
+      }
+
+      for (const match of line.matchAll(/`([A-Za-z_][A-Za-z0-9_]*)\.tla`\s*\(([^)\r\n]+)\)/g)) {
+        const modelName = match[1];
+        const ops = getTlaOps(path.join(formalDir, `${modelName}.tla`));
+        if (!ops) continue;
+        for (const opMatch of match[2].matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
+          const opName = opMatch[1];
+          if (!ops.has(opName)) {
+            addViolation(
+              "LP-DOC-001",
+              threatModelPath,
+              lineNo,
+              `TLA+ action/operator '${opName}' referenced in docs/security/THREAT_MODEL.md is not defined in ${modelName}.tla.`,
+              `Keep action/operator names in docs/security/THREAT_MODEL.md synchronized with definitions in formal/${modelName}.tla.`
+            );
+          }
+        }
+      }
+    }
+
+    const nonFencedText = nonFencedLines.join("\n");
+    for (const relArtifact of pentestArtifacts) {
+      const base = path.basename(relArtifact);
+      if (!nonFencedText.includes(relArtifact) && !nonFencedText.includes(base)) {
+        addViolation(
+          "LP-DOC-001",
+          threatModelPath,
+          1,
+          `docs/security/THREAT_MODEL.md does not reference continuous pentest artifact '${relArtifact}'.`,
+          "Document every pentest suite and .github/workflows/security-pentest.yml in docs/security/THREAT_MODEL.md."
+        );
+      }
+    }
+  }
+
+  // 5) docs/FEATURE_MAP.md — model sync, links, repo paths, rule IDs, and TLA+ actions/properties
   const featureMapPath = path.join(root, "docs", "FEATURE_MAP.md");
   if (!fs.existsSync(featureMapPath)) {
     addViolation("LP-DOC-001", featureMapPath, 1, "Missing docs/FEATURE_MAP.md.", syncRemediation);
@@ -1743,7 +1906,6 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
     syncRemediation
   );
 
-  const knownRuleIds = collectKnownGuardrailRuleIds(root);
   const repoBasenames = buildRepoBasenameIndex(root);
   const lines = featureMapText.split(/\r?\n/);
 
@@ -1839,20 +2001,6 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
   }
 
   // Validate TLA+ action/operator names and .cfg invariants/properties in FEATURE_MAP tables
-  const tlaOpsCache = new Map();
-  const cfgPropsCache = new Map();
-  const getTlaOps = (filePath) => {
-    if (!tlaOpsCache.has(filePath)) {
-      tlaOpsCache.set(filePath, fs.existsSync(filePath) ? parseTlaOperators(fs.readFileSync(filePath, "utf8")) : null);
-    }
-    return tlaOpsCache.get(filePath);
-  };
-  const getCfgProps = (filePath) => {
-    if (!cfgPropsCache.has(filePath)) {
-      cfgPropsCache.set(filePath, fs.existsSync(filePath) ? parseCfgProperties(fs.readFileSync(filePath, "utf8")) : null);
-    }
-    return cfgPropsCache.get(filePath);
-  };
 
   for (const table of parseMarkdownTables(featureMapText)) {
     const tlaColIdx = table.headers.findIndex((h) => /TLA\+\s+Module/i.test(h));

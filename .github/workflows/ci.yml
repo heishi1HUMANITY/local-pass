@@ -20,6 +20,7 @@ jobs:
           node-version: "22"
       - run: node scripts/guardrails.mjs
       - run: node --test scripts/guardrails.test.mjs
+      - run: node --test scripts/pentest-installer.test.mjs
 
   supply-chain-audit:
     name: Supply-Chain Audit (cargo-deny / npm audit / Licenses)
