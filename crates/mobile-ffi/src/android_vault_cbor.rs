@@ -127,7 +127,7 @@ mod optional_bytes_serde {
                         Ok(v)
                     }
                 }
-                d.deserialize_bytes(BytesVisitor).map(Some)
+                d.deserialize_byte_buf(BytesVisitor).map(Some)
             }
         }
         deserializer.deserialize_option(OptBytesVisitor)

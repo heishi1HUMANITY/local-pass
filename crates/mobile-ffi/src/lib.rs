@@ -1946,7 +1946,39 @@ mod tests {
 
         let encoded =
             encode_entry_secret_cbor("alice".into(), second_secret.clone(), None, h1).unwrap();
-        let decoded = decode_entry_secret_cbor(encoded, true).unwrap();
+        let dek = generate_dek();
+        let ciphertext = vault_encrypt_entry(
+            dek.clone(),
+            "a".into(),
+            "https://example.com".into(),
+            encoded,
+            None,
+        )
+        .unwrap();
+        assert!(ciphertext.len() > 4096);
+        let index_cbor = encode_android_vault_index(vec![FfiStoredVaultEntry {
+            entry_id: "a".into(),
+            canonical_origin: "https://example.com".into(),
+            allow_subdomains: false,
+            username: "alice".into(),
+            has_totp: false,
+            created_at: now,
+            updated_at: now,
+            native_package: None,
+            native_signers: None,
+            encrypted_secret: Some(ciphertext),
+        }])
+        .unwrap();
+        let decoded_index = decode_android_vault_index(index_cbor, false).unwrap();
+        assert_eq!(decoded_index.len(), 1);
+        let decrypted = vault_decrypt_entry(
+            dek,
+            "a".into(),
+            "https://example.com".into(),
+            decoded_index[0].encrypted_secret.clone().unwrap(),
+        )
+        .unwrap();
+        let decoded = decode_entry_secret_cbor(decrypted, true).unwrap();
         assert_eq!(decoded.secret, second_secret);
         assert_eq!(
             decoded.history.pinned.as_ref().unwrap().password,

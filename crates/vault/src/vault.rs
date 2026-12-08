@@ -50,7 +50,7 @@ mod bytes_serde {
                 Ok(v)
             }
         }
-        deserializer.deserialize_bytes(VecVisitor)
+        deserializer.deserialize_byte_buf(VecVisitor)
     }
 
     pub fn serialize_12<S>(bytes: &[u8; 12], serializer: S) -> Result<S::Ok, S::Error>
