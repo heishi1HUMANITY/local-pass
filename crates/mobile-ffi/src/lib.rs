@@ -1925,4 +1925,41 @@ mod tests {
         ));
         assert_eq!(generate_password_bytes(policy).unwrap().len(), 24);
     }
+
+    #[test]
+    fn strict_history_capacity_ffi_roundtrip() {
+        let initial_secret = "x".repeat(4000);
+        let second_secret = "y".repeat(200);
+        let now = 1_796_711_315u64;
+
+        let h1 = password_history_displace_strict(
+            FfiPasswordHistory {
+                pinned: None,
+                recent: Vec::new(),
+            },
+            initial_secret.clone(),
+            second_secret.clone(),
+            now,
+        )
+        .unwrap()
+        .expect("4000-byte pinned history should fit <= 4096 bytes");
+
+        let encoded =
+            encode_entry_secret_cbor("alice".into(), second_secret.clone(), None, h1).unwrap();
+        let decoded = decode_entry_secret_cbor(encoded, true).unwrap();
+        assert_eq!(decoded.secret, second_secret);
+        assert_eq!(
+            decoded.history.pinned.as_ref().unwrap().password,
+            initial_secret
+        );
+
+        let rejected = password_history_displace_strict(
+            decoded.history,
+            decoded.secret,
+            "new-gen".into(),
+            now + 1,
+        )
+        .unwrap();
+        assert!(rejected.is_none());
+    }
 }
