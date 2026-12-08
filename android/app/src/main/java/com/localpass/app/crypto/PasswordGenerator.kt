@@ -132,7 +132,7 @@ object PasswordGenerator {
         val rawBytes = try {
             ffiGeneratePasswordBytes(policy.toFfi())
         } catch (error: MobileFfiException.PasswordPolicy) {
-            throw IllegalArgumentException(error.message ?: "Invalid password policy", error)
+            throw IllegalArgumentException(error.reason, error)
         } catch (error: MobileFfiException) {
             throw PasswordGenerationException(error.message ?: "Password generation failed", error)
         }

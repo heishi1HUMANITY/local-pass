@@ -35,7 +35,7 @@ object VaultCrypto {
     private inline fun <T> mapCryptoErrors(block: () -> T): T = try {
         block()
     } catch (error: MobileFfiException.Crypto) {
-        throw AEADBadTagException(error.message ?: "AEAD authentication failed")
+        throw AEADBadTagException(error.reason)
     } catch (error: MobileFfiException) {
         throw IllegalArgumentException(error.message ?: "Vault crypto error", error)
     }

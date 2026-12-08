@@ -284,7 +284,7 @@ object CborCodec {
         try {
             ffiRequirePairingReady(bytes)
         } catch (error: MobileFfiException.InvalidState) {
-            error(error.message ?: "PC did not accept the pairing request")
+            error(error.reason)
         } catch (error: MobileFfiException) {
             error(error.message ?: "Expected type='pair_ready'")
         }

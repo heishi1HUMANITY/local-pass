@@ -445,7 +445,7 @@ pub fn decode_wire_frame_length(header4: Vec<u8>) -> Result<u32, MobileFfiError>
         .map_err(|_| MobileFfiError::invalid_arg("Expected 4-byte length header"))?;
     let len = decode_frame_header(arr)?;
     u32::try_from(len).map_err(|_| MobileFfiError::FrameLength {
-        message: "Frame length overflow".to_string(),
+        reason: "Frame length overflow".to_string(),
     })
 }
 
@@ -666,13 +666,13 @@ pub fn require_pairing_ready(bytes: Vec<u8>) -> Result<(), MobileFfiError> {
     }
     if let Ok(res) = PairingResponse::from_cbor(&bytes) {
         return Err(MobileFfiError::InvalidState {
-            message: res
+            reason: res
                 .error
                 .unwrap_or_else(|| "PC did not accept the pairing request".to_string()),
         });
     }
     Err(MobileFfiError::Cbor {
-        message: "Expected type='pair_ready'".to_string(),
+        reason: "Expected type='pair_ready'".to_string(),
     })
 }
 
@@ -1785,7 +1785,7 @@ mod tests {
             self.unwraps.fetch_add(1, Ordering::SeqCst);
             if wrapped_dek.len() != 60 {
                 return Err(MobileFfiError::Crypto {
-                    message: "bad wrap".to_string(),
+                    reason: "bad wrap".to_string(),
                 });
             }
             Ok(wrapped_dek[12..44].to_vec())

@@ -322,8 +322,9 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
 
     private fun parseEndpoint(endpoint: String): InetSocketAddress? {
         val parsed = parseLocalEndpointFfi(endpoint) ?: return null
-        val address = if (parsed.scopeId != null && parsed.scopeId != 0u) {
-            Inet6Address.getByAddress(null, parsed.ipBytes, parsed.scopeId.toInt())
+        val scopeId = parsed.scopeId
+        val address = if (scopeId != null && scopeId != 0u) {
+            Inet6Address.getByAddress(null, parsed.ipBytes, scopeId.toInt())
         } else {
             InetAddress.getByAddress(parsed.ipBytes)
         }

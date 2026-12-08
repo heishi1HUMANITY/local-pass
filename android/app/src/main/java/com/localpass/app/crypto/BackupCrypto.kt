@@ -39,7 +39,7 @@ object BackupCrypto {
     private inline fun <T> mapBackupErrors(block: () -> T): T = try {
         block()
     } catch (error: MobileFfiException.Crypto) {
-        throw AEADBadTagException(error.message ?: "Backup decryption failed")
+        throw AEADBadTagException(error.reason)
     } catch (error: MobileFfiException) {
         throw IllegalArgumentException(error.message ?: "Backup error", error)
     }
