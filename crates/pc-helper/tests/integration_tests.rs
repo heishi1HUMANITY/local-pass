@@ -1239,7 +1239,7 @@ async fn save_duplicate_save_req_on_active_operation_id_is_non_destructive() {
         .await
         .is_err());
 
-    // Standalone save_password sent on a new native port without a quote must also fail without touching the phone.
+    // Standalone save_password sent on a new native port without a quote must return "save unavailable" and exit cleanly without touching the phone.
     let mut rogue = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
         .arg("--data-dir")
         .arg(dir.path())
@@ -1248,6 +1248,7 @@ async fn save_duplicate_save_req_on_active_operation_id_is_non_destructive() {
         .spawn()
         .unwrap();
     let mut rogue_in = rogue.stdin.take().unwrap();
+    let mut rogue_out = rogue.stdout.take().unwrap();
     let rogue_msg = serde_json::json!({
         "cmd": "save_password",
         "origin": "https://example.com",
@@ -1259,6 +1260,17 @@ async fn save_duplicate_save_req_on_active_operation_id_is_non_destructive() {
     });
     write_native_frame(&mut rogue_in, &serde_json::to_vec(&rogue_msg).unwrap()).unwrap();
     drop(rogue_in);
+    let rogue_reply_frame = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || read_native_frame(&mut rogue_out).unwrap().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let rogue_reply: NativeResponse = serde_json::from_slice(&rogue_reply_frame).unwrap();
+    assert!(!rogue_reply.ok);
+    assert_eq!(rogue_reply.cmd, "save_password");
+    assert_eq!(rogue_reply.error.as_deref(), Some("save unavailable"));
     let rogue_exit = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::task::spawn_blocking(move || rogue.wait()),
@@ -1267,7 +1279,7 @@ async fn save_duplicate_save_req_on_active_operation_id_is_non_destructive() {
     .unwrap()
     .unwrap()
     .unwrap();
-    assert!(!rogue_exit.success());
+    assert!(rogue_exit.success());
 
     // Active operation_id remains intact on both the original session and a fresh status session.
     assert_eq!(session.status().await.unwrap(), SaveStatus::Pending);
@@ -2075,4 +2087,224 @@ async fn save_quote_and_save_lifecycle_rejects_trailing_dot_and_writes_zero_cana
             }
         }
     }
+}
+
+#[tokio::test]
+async fn save_native_invalid_operation_id_returns_save_unavailable_and_exits_zero() {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let (dir, _svc, _phone, _pc_pub, _listener) = setup_save_fixture(false).await;
+    for cmd in ["save_status", "save_cancel"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+            .arg("--data-dir")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let req = serde_json::json!({
+            "cmd": cmd,
+            "phone_id": "phone-save",
+            "operation_id": "not-valid-b64",
+        });
+        write_native_frame(&mut input, &serde_json::to_vec(&req).unwrap()).unwrap();
+        drop(input);
+
+        let reply_frame = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || read_native_frame(&mut output).unwrap().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let reply: NativeResponse = serde_json::from_slice(&reply_frame).unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.cmd, cmd);
+        assert_eq!(reply.error.as_deref(), Some("save unavailable"));
+        let exited = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || child.wait()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(exited.success());
+    }
+}
+
+#[tokio::test]
+async fn save_native_uses_mdns_when_last_endpoint_is_none_and_caches_endpoint() {
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+    use localpass_core::{ProtocolError, ReplayGuard};
+    use localpass_pc_helper::save_native::run_with_channel_and_resolver;
+    use localpass_transport::{DiscoveredDevice, EndpointResolver, PhoneEndpointBrowser};
+    use std::time::Duration;
+
+    struct StaticBrowser(DiscoveredDevice);
+    impl PhoneEndpointBrowser for StaticBrowser {
+        async fn browse_phone(
+            &self,
+            phone_id: String,
+            _timeout: Duration,
+        ) -> Result<Option<DiscoveredDevice>, ProtocolError> {
+            Ok((self.0.phone_id == phone_id).then(|| self.0.clone()))
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let svc =
+        PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let phone = StaticKeypair::generate().unwrap();
+    let pc_pub = *svc.store().lock().await.pc_pub();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Paired phone starts with last_endpoint: None (just like post-pairing!)
+    svc.store()
+        .lock()
+        .await
+        .upsert_device(localpass_pc_helper::keystore::PairedPhone::new(
+            "phone-mdns".into(),
+            "Phone".into(),
+            phone.public_bytes(),
+            None,
+        ))
+        .unwrap();
+    assert!(svc
+        .store()
+        .lock()
+        .await
+        .resolve_device(Some("phone-mdns"))
+        .unwrap()
+        .last_endpoint
+        .is_none());
+
+    let resolver = EndpointResolver::with_browser(StaticBrowser(DiscoveredDevice {
+        phone_id: "phone-mdns".into(),
+        instance_name: "Phone".into(),
+        hostname: "phone.local.".into(),
+        addresses: vec![addr],
+        version: Some("1".into()),
+    }));
+
+    let server = tokio::spawn(async move {
+        let (mut transport, mut noise) = accept_save_session(&listener, &phone, &pc_pub).await;
+        let qid = match recv_save_command(&mut transport, &mut noise).await {
+            SaveCommand::Quote { request_id, .. } => request_id,
+            _ => panic!("expected quote"),
+        };
+        send_save_reply(
+            &mut transport,
+            &mut noise,
+            &SaveReply::Quote {
+                request_id: qid,
+                status: QuoteStatus::Ready,
+                operation_id: Some([0xAB; 16]),
+                ttl_ms: Some(10_000),
+            },
+        )
+        .await;
+        let pid = match recv_save_command(&mut transport, &mut noise).await {
+            SaveCommand::Password {
+                request_id,
+                operation_id,
+                ..
+            } => {
+                assert_eq!(operation_id, [0xAB; 16]);
+                request_id
+            }
+            _ => panic!("expected password"),
+        };
+        send_save_reply(
+            &mut transport,
+            &mut noise,
+            &SaveReply::Password {
+                request_id: pid,
+                operation_id: [0xAB; 16],
+                status: SaveStatus::Done,
+            },
+        )
+        .await;
+    });
+
+    struct FrameChannelWriter {
+        buf: Vec<u8>,
+        tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+    impl std::io::Write for FrameChannelWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            while self.buf.len() >= 4 {
+                let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                if self.buf.len() < 4 + len {
+                    break;
+                }
+                let frame = self.buf[4..4 + len].to_vec();
+                self.buf.drain(..4 + len);
+                let _ = self.tx.send(frame);
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+    let svc_clone = svc.clone();
+    let task = tokio::spawn(async move {
+        let mut writer = FrameChannelWriter {
+            buf: Vec::new(),
+            tx: out_tx,
+        };
+        run_with_channel_and_resolver(
+            br#"{"cmd":"save_quote","phone_id":"phone-mdns"}"#,
+            &svc_clone,
+            &mut rx,
+            &mut writer,
+            &resolver,
+        )
+        .await
+        .unwrap();
+    });
+
+    let f1: NativeResponse = serde_json::from_slice(&out_rx.recv().await.unwrap()).unwrap();
+    assert!(f1.ok);
+    assert_eq!(f1.data["status"], "READY");
+
+    let candidate = serde_json::json!({
+        "cmd": "save_password",
+        "origin": "https://example.com",
+        "top_level_origin": "https://example.com",
+        "mode": "create",
+        "username": "alice",
+        "new_password": "synthetic-password",
+        "deadline_ms": ReplayGuard::now_ms() + 4_500,
+    });
+    tx.send(Some(zeroize::Zeroizing::new(
+        serde_json::to_vec(&candidate).unwrap(),
+    )))
+    .await
+    .unwrap();
+    let f2: NativeResponse = serde_json::from_slice(&out_rx.recv().await.unwrap()).unwrap();
+    assert!(f2.ok);
+    assert_eq!(f2.data["status"], "DONE");
+    drop(tx);
+    task.await.unwrap();
+    assert_eq!(
+        svc.store()
+            .lock()
+            .await
+            .resolve_device(Some("phone-mdns"))
+            .unwrap()
+            .last_endpoint
+            .as_deref(),
+        Some(addr.to_string().as_str())
+    );
+    server.await.unwrap();
 }

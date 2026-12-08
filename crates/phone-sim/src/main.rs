@@ -1,13 +1,18 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use localpass_phone_sim::error::PhoneError;
 use localpass_phone_sim::pair::pair_with_pc;
 use localpass_phone_sim::server::{start_phone_server, ServeConfig};
 use localpass_phone_sim::state::{default_data_dir, PhoneState};
 use localpass_vault::{NewVaultEntry, OfflineBackup, RecoveryKey};
 use std::fs;
+use std::io::{IsTerminal, Read, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use zeroize::Zeroize;
+use std::path::{Path, PathBuf};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_SECRET_LINE_BYTES: usize = 4096;
+const MAX_QR_INPUT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,15 +45,15 @@ enum Commands {
         #[command(subcommand)]
         action: BackupCommands,
     },
-    /// Pair with a PC using the Pairing QR JSON string or file path.
+    /// Pair with a PC using a Pairing QR file path or `-` to read JSON from stdin.
     Pair {
-        qr_json_or_file: String,
+        qr_file_or_stdin: String,
         #[arg(long)]
         endpoint: Option<String>,
         #[arg(long)]
         yes_trust_sas: bool,
     },
-    /// Serve Noise_KK fill listener, mDNS advertisement, and Approval Gate HTTP UI.
+    /// Serve Noise_KK fill/save listener, mDNS advertisement, and Approval Gate HTTP UI.
     Serve {
         #[arg(long, default_value = "0.0.0.0:0")]
         bind: SocketAddr,
@@ -67,16 +72,15 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum VaultCommands {
-    /// Add a credential entry to the encrypted vault.
+    /// Add a credential entry to the encrypted vault (reads password, and optional TOTP seed, from stdin).
     Add {
         #[arg(long)]
         origin: String,
         #[arg(long)]
         username: String,
+        /// Read a Base32 TOTP seed from the second line of stdin.
         #[arg(long)]
-        secret: String,
-        #[arg(long)]
-        totp: Option<String>,
+        with_totp: bool,
         #[arg(long)]
         allow_subdomains: bool,
     },
@@ -90,18 +94,134 @@ enum BackupCommands {
     Export {
         #[arg(long)]
         out: PathBuf,
+        /// Read optional backup passphrase from stdin.
         #[arg(long)]
-        passphrase: Option<String>,
+        with_passphrase: bool,
     },
-    /// Restore an LPBK encrypted backup into the local vault.
+    /// Restore an LPBK encrypted backup into the local vault (reads Recovery Key from stdin).
     Restore {
         #[arg(long, name = "in")]
         input: PathBuf,
+        /// Read optional backup passphrase from the second line of stdin.
         #[arg(long)]
-        recovery_key: String,
-        #[arg(long)]
-        passphrase: Option<String>,
+        with_passphrase: bool,
     },
+}
+
+/// Reads a single bounded secret line byte-by-byte into `Zeroizing` storage without
+/// over-reading past `\n` so sequential reads work across both pipes and TTYs.
+fn read_secret_line_from<R: Read>(
+    reader: &mut R,
+    prompt: Option<&str>,
+    max_bytes: usize,
+    trim_ws: bool,
+) -> Result<Zeroizing<String>, PhoneError> {
+    if let Some(prompt) = prompt {
+        let mut err = std::io::stderr().lock();
+        err.write_all(prompt.as_bytes())?;
+        err.flush()?;
+    }
+
+    let mut raw = Zeroizing::new(Vec::new());
+    let mut byte = [0u8; 1];
+    let limit = max_bytes.saturating_add(2);
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if raw.len() >= limit {
+                    return Err(PhoneError::CliInput(format!(
+                        "secret input exceeds {max_bytes} bytes"
+                    )));
+                }
+                raw.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PhoneError::Io(e)),
+        }
+    }
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+
+    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
+        let mut bad = e.into_bytes();
+        bad.zeroize();
+        PhoneError::CliInput("secret input must be valid UTF-8".into())
+    })?);
+
+    let out = if trim_ws {
+        Zeroizing::new(text.trim().to_string())
+    } else {
+        text
+    };
+    if out.is_empty() || out.len() > max_bytes {
+        return Err(PhoneError::CliInput(format!(
+            "secret input must be 1..={max_bytes} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+fn read_secret_line_stdin(
+    prompt: &str,
+    max_bytes: usize,
+    trim_ws: bool,
+) -> Result<Zeroizing<String>, PhoneError> {
+    let is_tty = std::io::stdin().is_terminal();
+    let mut stdin = std::io::stdin().lock();
+    read_secret_line_from(&mut stdin, is_tty.then_some(prompt), max_bytes, trim_ws)
+}
+
+fn read_bounded_qr_from_reader<R: Read>(reader: &mut R) -> Result<Zeroizing<String>, PhoneError> {
+    let mut buf = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0u8; 1024]);
+    loop {
+        match reader.read(&mut *chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() + n > MAX_QR_INPUT_BYTES {
+                    return Err(PhoneError::InvalidQrInput(format!(
+                        "QR JSON exceeds {MAX_QR_INPUT_BYTES} bytes"
+                    )));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PhoneError::Io(e)),
+        }
+    }
+    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *buf)).map_err(|e| {
+        let mut bad = e.into_bytes();
+        bad.zeroize();
+        PhoneError::InvalidQrInput("QR JSON must be valid UTF-8".into())
+    })?);
+    if text.trim().is_empty() {
+        return Err(PhoneError::InvalidQrInput("empty QR JSON input".into()));
+    }
+    Ok(text)
+}
+
+fn load_cli_qr_json(arg: &str, yes_trust_sas: bool) -> Result<Zeroizing<String>, PhoneError> {
+    let trimmed = arg.trim();
+    if trimmed.starts_with('{') {
+        return Err(PhoneError::CliInput(
+            "raw QR JSON on command line is prohibited; pass a file path or '-' for stdin".into(),
+        ));
+    }
+    if trimmed == "-" {
+        if yes_trust_sas {
+            let mut stdin = std::io::stdin().lock();
+            return read_bounded_qr_from_reader(&mut stdin);
+        }
+        // Single-line read keeps line 2 free for interactive SAS confirmation ("yes").
+        return read_secret_line_stdin("Paste Pairing QR JSON: ", MAX_QR_INPUT_BYTES, true);
+    }
+    let mut file = fs::File::open(Path::new(trimmed))?;
+    read_bounded_qr_from_reader(&mut file)
 }
 
 fn main() -> Result<()> {
@@ -131,16 +251,29 @@ fn main() -> Result<()> {
                 VaultCommands::Add {
                     origin,
                     username,
-                    mut secret,
-                    mut totp,
+                    with_totp,
                     allow_subdomains,
                 } => {
+                    let mut secret = read_secret_line_stdin(
+                        "Credential secret: ",
+                        MAX_SECRET_LINE_BYTES,
+                        false,
+                    )?;
+                    let mut totp = if with_totp {
+                        Some(read_secret_line_stdin(
+                            "TOTP Base32 seed: ",
+                            MAX_SECRET_LINE_BYTES,
+                            true,
+                        )?)
+                    } else {
+                        None
+                    };
                     let entry = vault.add_entry(NewVaultEntry {
                         origin,
                         allow_subdomains,
                         username,
-                        secret: std::mem::take(&mut secret),
-                        totp_secret: totp.take(),
+                        secret: std::mem::take(&mut *secret),
+                        totp_secret: totp.as_mut().map(|t| std::mem::take(&mut **t)),
                     })?;
                     println!(
                         "Added entry {} for {} (username={})",
@@ -173,14 +306,24 @@ fn main() -> Result<()> {
             match action {
                 BackupCommands::Export {
                     out,
-                    mut passphrase,
+                    with_passphrase,
                 } => {
+                    let passphrase = if with_passphrase {
+                        Some(read_secret_line_stdin(
+                            "Backup passphrase: ",
+                            MAX_SECRET_LINE_BYTES,
+                            false,
+                        )?)
+                    } else {
+                        None
+                    };
                     let snapshot = vault.export_snapshot()?;
                     let rk = RecoveryKey::generate();
-                    let lpbk = OfflineBackup::export(&snapshot, &rk, passphrase.as_deref())?;
-                    if let Some(ref mut p) = passphrase {
-                        p.zeroize();
-                    }
+                    let lpbk = OfflineBackup::export(
+                        &snapshot,
+                        &rk,
+                        passphrase.as_deref().map(|s| s.as_str()),
+                    )?;
                     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                         fs::create_dir_all(parent)?;
                     }
@@ -190,15 +333,26 @@ fn main() -> Result<()> {
                 }
                 BackupCommands::Restore {
                     input,
-                    recovery_key,
-                    mut passphrase,
+                    with_passphrase,
                 } => {
+                    let recovery_key =
+                        read_secret_line_stdin("Recovery Key: ", MAX_SECRET_LINE_BYTES, true)?;
+                    let passphrase = if with_passphrase {
+                        Some(read_secret_line_stdin(
+                            "Backup passphrase: ",
+                            MAX_SECRET_LINE_BYTES,
+                            false,
+                        )?)
+                    } else {
+                        None
+                    };
                     let rk = RecoveryKey::from_formatted_str(&recovery_key)?;
                     let bytes = fs::read(&input)?;
-                    let snapshot = OfflineBackup::restore(&bytes, &rk, passphrase.as_deref())?;
-                    if let Some(ref mut p) = passphrase {
-                        p.zeroize();
-                    }
+                    let snapshot = OfflineBackup::restore(
+                        &bytes,
+                        &rk,
+                        passphrase.as_deref().map(|s| s.as_str()),
+                    )?;
                     let count = snapshot.entries.len();
                     vault.restore_snapshot(snapshot)?;
                     println!(
@@ -211,15 +365,16 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Pair {
-            qr_json_or_file,
+            qr_file_or_stdin,
             endpoint,
             yes_trust_sas,
         } => {
+            let qr_json = load_cli_qr_json(&qr_file_or_stdin, yes_trust_sas)?;
             let mut state = PhoneState::load_or_init(&data_dir, None)?;
             let rt = tokio::runtime::Runtime::new()?;
             let res = rt.block_on(pair_with_pc(
                 &mut state,
-                &qr_json_or_file,
+                &qr_json,
                 endpoint.as_deref(),
                 |sas| {
                     if yes_trust_sas {
@@ -248,7 +403,7 @@ fn main() -> Result<()> {
             let state = PhoneState::load(&data_dir)?;
             let phone_id = state.phone_id.clone();
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(async move {
+            Ok(rt.block_on(async move {
                 let server = start_phone_server(
                     state,
                     ServeConfig {
@@ -274,8 +429,52 @@ fn main() -> Result<()> {
                 }
                 tokio::signal::ctrl_c().await?;
                 server.abort();
-                Ok(())
-            })
+                Ok::<_, anyhow::Error>(())
+            })?)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_secret_line_handles_exact_max_crlf_and_sequential_reads() {
+        let exact = format!("{}\r\nsecond-line\n", "x".repeat(8));
+        let mut cursor = Cursor::new(exact.as_bytes());
+        let first = read_secret_line_from(&mut cursor, None, 8, false).unwrap();
+        assert_eq!(first.as_str(), "xxxxxxxx");
+        let second = read_secret_line_from(&mut cursor, None, 32, false).unwrap();
+        assert_eq!(second.as_str(), "second-line");
+
+        // Preserves leading/trailing spaces when trim_ws == false
+        let mut spaced = Cursor::new(b"  pw with spaces  \n");
+        let pw = read_secret_line_from(&mut spaced, None, 64, false).unwrap();
+        assert_eq!(pw.as_str(), "  pw with spaces  ");
+
+        // Trims whitespace when trim_ws == true
+        let mut key = Cursor::new(b"  ABCD-1234  \r\n");
+        let k = read_secret_line_from(&mut key, None, 64, true).unwrap();
+        assert_eq!(k.as_str(), "ABCD-1234");
+    }
+
+    #[test]
+    fn read_secret_line_rejects_empty_oversize_and_invalid_utf8() {
+        let mut empty = Cursor::new(b"\r\n");
+        assert!(read_secret_line_from(&mut empty, None, 32, false).is_err());
+
+        let mut oversize = Cursor::new(b"123456789\n");
+        assert!(read_secret_line_from(&mut oversize, None, 8, false).is_err());
+
+        let mut bad_utf8 = Cursor::new(vec![0xff, 0xfe, b'\n']);
+        assert!(read_secret_line_from(&mut bad_utf8, None, 32, false).is_err());
+    }
+
+    #[test]
+    fn load_cli_qr_json_rejects_inline_json() {
+        let err = load_cli_qr_json(r#"{"v":1}"#, true).unwrap_err();
+        assert!(matches!(err, PhoneError::CliInput(_)));
     }
 }

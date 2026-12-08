@@ -159,20 +159,19 @@ To remove the host registration later:
 # Initialize phone-sim identity and zero-knowledge vault
 cargo run -p localpass-phone-sim -- init --name "Dev-Phone-Sim"
 
-# Add a credential for the local demo page
-cargo run -p localpass-phone-sim -- vault add `
+# Add a credential for the local demo page (reads password from stdin/prompt)
+"DemoPass!2026" | cargo run -p localpass-phone-sim -- vault add `
   --origin "http://localhost:8080" `
-  --username "alice@example.com" `
-  --secret "DemoPass!2026"
+  --username "alice@example.com"
 ```
 
 **Browser — Start pairing from the extension popup:**
 
 1. Click the **LocalPass** extension icon in the toolbar and click **Pair New Phone**.
-2. Copy the QR JSON or use `localpass-pc-helper.exe --pair-test` for CLI testing, then pair `phone-sim`:
+2. Save the QR JSON to a file or pipe via stdin (`-`) — or use `localpass-pc-helper.exe --pair-test` for CLI testing — then pair `phone-sim`:
 
 ```powershell
-cargo run -p localpass-phone-sim -- pair '<PASTE_QR_JSON_HERE>'
+cargo run -p localpass-phone-sim -- pair -
 ```
 
 Verify the 6-digit SAS printed by `phone-sim` matches the SAS displayed in the extension popup.
@@ -203,14 +202,13 @@ python -m http.server 8080
 ### 5. Offline Backup & Restore (`LPBK`)
 
 ```powershell
-# Export encrypted LPBK backup (prints 56-char Recovery Key with BLAKE2s checksum)
-cargo run -p localpass-phone-sim -- backup export --out .\vault-backup.lpbk --passphrase "optional-passphrase"
+# Export encrypted LPBK backup (prints 56-char Recovery Key with BLAKE2s checksum; use --with-passphrase to prompt/read passphrase on stdin)
+cargo run -p localpass-phone-sim -- backup export --out .\vault-backup.lpbk --with-passphrase
 
-# Restore into a fresh phone-sim data directory
+# Restore into a fresh phone-sim data directory (reads Recovery Key, and passphrase when --with-passphrase is set, from stdin)
 cargo run -p localpass-phone-sim -- --data-dir .\restored-phone backup restore `
   --in .\vault-backup.lpbk `
-  --recovery-key "XXXX-XXXX-..." `
-  --passphrase "optional-passphrase"
+  --with-passphrase
 ```
 
 ---

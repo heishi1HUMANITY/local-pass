@@ -1,5 +1,4 @@
-use anyhow::{anyhow, Context, Result};
-use localpass_core::{FillStatus, StaticKeypair};
+use localpass_core::StaticKeypair;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
+use crate::error::HelperError;
 use crate::fill::{execute_fill, FillOutcome, FillParams};
 use crate::keystore::{protect_local, unprotect_local, write_atomic, PcKeyStore};
 use crate::native_messaging::{
@@ -65,7 +65,7 @@ impl PcHelperService {
         data_dir: PathBuf,
         allow_dev_localhost: bool,
         pairing_mode: PairingMode,
-    ) -> Result<Self> {
+    ) -> Result<Self, HelperError> {
         let store = PcKeyStore::load_or_create(&data_dir, None, || {
             let kp = StaticKeypair::generate()?;
             Ok((
@@ -151,14 +151,15 @@ impl PcHelperService {
         if self.allow_dev_localhost {
             return true;
         }
-        let result = (|| -> Result<bool> {
+        let result = (|| -> Result<bool, HelperError> {
             let ciphertext = std::fs::read(self.data_dir.join(PREFERENCES_FILE))?;
             let plaintext = Zeroizing::new(unprotect_local(
                 &self.data_dir,
                 PREFERENCES_AAD,
                 &ciphertext,
             )?);
-            let preferences: RuntimePreferences = serde_json::from_slice(&plaintext)?;
+            let preferences: RuntimePreferences = serde_json::from_slice(&plaintext)
+                .map_err(|e| HelperError::Keystore(e.to_string()))?;
             Ok(preferences.permits_localhost(crate::pairing::now_unix_secs()))
         })();
         result.unwrap_or(false)
@@ -173,8 +174,11 @@ impl PcHelperService {
         let preferences = RuntimePreferences {
             dev_localhost_expires_at: expires,
         };
-        let result = (|| -> Result<()> {
-            let plaintext = Zeroizing::new(serde_json::to_vec(&preferences)?);
+        let result = (|| -> Result<(), HelperError> {
+            let plaintext = Zeroizing::new(
+                serde_json::to_vec(&preferences)
+                    .map_err(|e| HelperError::Keystore(e.to_string()))?,
+            );
             let bytes = protect_local(&self.data_dir, PREFERENCES_AAD, &plaintext)?;
             write_atomic(&self.data_dir.join(PREFERENCES_FILE), &bytes)
         })();
@@ -249,11 +253,15 @@ impl PcHelperService {
         }
     }
 
-    pub async fn start_pair_cli(&self, bind_addr: Option<String>) -> Result<StartPairOutcome> {
-        anyhow::ensure!(
-            self.pairing_mode == PairingMode::InProcess,
-            "CLI pairing requires a local listener"
-        );
+    pub async fn start_pair_cli(
+        &self,
+        bind_addr: Option<String>,
+    ) -> Result<StartPairOutcome, HelperError> {
+        if self.pairing_mode != PairingMode::InProcess {
+            return Err(HelperError::Pairing(
+                "CLI pairing requires a local listener".into(),
+            ));
+        }
         self.start_pair(None, bind_addr).await
     }
 
@@ -261,7 +269,7 @@ impl PcHelperService {
         &self,
         pc_name: Option<String>,
         bind: Option<String>,
-    ) -> Result<StartPairOutcome> {
+    ) -> Result<StartPairOutcome, HelperError> {
         if let Some(name) = pc_name {
             self.store.lock().await.set_pc_name(name)?;
         }
@@ -289,8 +297,11 @@ impl PcHelperService {
         }
     }
 
-    async fn start_detached_pair(&self, input: PairWorkerInput) -> Result<StartPairOutcome> {
-        let command = std::env::current_exe().context("failed to locate current executable")?;
+    async fn start_detached_pair(
+        &self,
+        input: PairWorkerInput,
+    ) -> Result<StartPairOutcome, HelperError> {
+        let command = std::env::current_exe()?;
         let mut cmd = Command::new(command);
         cmd.arg("--data-dir")
             .arg(&self.data_dir)
@@ -305,27 +316,31 @@ impl PcHelperService {
             const DETACHED_PROCESS: u32 = 0x0000_0008;
             cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
         }
-        let mut worker = cmd.spawn().context("failed to start pairing worker")?;
+        let mut worker = cmd.spawn()?;
         {
             let mut stdin = worker
                 .stdin
                 .take()
-                .context("missing pairing worker stdin")?;
-            let input_json = Zeroizing::new(serde_json::to_vec(&input)?);
+                .ok_or_else(|| HelperError::Pairing("missing pairing worker stdin".into()))?;
+            let input_json = Zeroizing::new(
+                serde_json::to_vec(&input).map_err(|e| HelperError::Pairing(e.to_string()))?,
+            );
             stdin.write_all(&input_json)?;
             stdin.write_all(b"\n")?;
         }
         let stdout = worker
             .stdout
             .take()
-            .context("missing pairing worker stdout")?;
-        let listen_addr = tokio::task::spawn_blocking(move || -> Result<String> {
+            .ok_or_else(|| HelperError::Pairing("missing pairing worker stdout".into()))?;
+        let listen_addr = tokio::task::spawn_blocking(move || -> Result<String, HelperError> {
             let mut line = String::new();
             BufReader::new(stdout).read_line(&mut line)?;
-            serde_json::from_str::<String>(line.trim())
-                .context("pairing worker did not report a listening address")
+            serde_json::from_str::<String>(line.trim()).map_err(|_| {
+                HelperError::Pairing("pairing worker did not report a listening address".into())
+            })
         })
-        .await??;
+        .await
+        .map_err(|e| HelperError::Pairing(e.to_string()))??;
         make_pair_qr(&*self.store.lock().await, &input, listen_addr)
     }
 
@@ -347,7 +362,7 @@ impl PcHelperService {
             let stage = response.data["stage"].as_str();
             if stage == Some("paired") && self.pairing_mode == PairingMode::DetachedWorker {
                 if let Ok(store) = PcKeyStore::load_or_create(&self.data_dir, None, || {
-                    Err(anyhow!("keystore missing"))
+                    Err(HelperError::Keystore("keystore missing".into()))
                 }) {
                     *self.store.lock().await = store;
                 }
@@ -394,18 +409,21 @@ impl PcHelperService {
                 error: outcome.diagnostic.take(),
                 data: outcome,
             },
-            Err(error) => NativeResponse::failure(
-                "fill",
-                error.to_string(),
-                FillOutcome {
-                    status: FillStatus::Denied,
-                    username: None,
-                    secret: None,
-                    max_use_ttl_ms: None,
-                    origin,
-                    diagnostic: None,
-                },
-            ),
+            Err(error) => {
+                let status = error.to_fill_status();
+                NativeResponse::failure(
+                    "fill",
+                    error.to_string(),
+                    FillOutcome {
+                        status,
+                        username: None,
+                        secret: None,
+                        max_use_ttl_ms: None,
+                        origin,
+                        diagnostic: None,
+                    },
+                )
+            }
         }
     }
 }
@@ -415,7 +433,7 @@ pub async fn run_stdio_loop_with_io<R: Read, W: Write>(
     service: PcHelperService,
     mut reader: R,
     mut writer: W,
-) -> Result<()> {
+) -> Result<(), HelperError> {
     while let Some(frame) = read_native_frame(&mut reader)? {
         let response = match serde_json::from_slice::<NativeRequest>(&frame) {
             Ok(request) => service.dispatch(request).await,
@@ -425,19 +443,22 @@ pub async fn run_stdio_loop_with_io<R: Read, W: Write>(
                 serde_json::Value::Null,
             )),
         };
-        let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
+        let encoded = Zeroizing::new(
+            serde_json::to_vec(&response).map_err(|e| HelperError::NativeFraming(e.to_string()))?,
+        );
         write_native_frame(&mut writer, &encoded)?;
     }
     Ok(())
 }
 
-pub fn run_pair_worker(data_dir: &Path) -> Result<()> {
+pub fn run_pair_worker(data_dir: &Path) -> Result<(), HelperError> {
     let mut input_json = Zeroizing::new(String::new());
     std::io::stdin()
         .lock()
         .take(4096)
         .read_line(&mut input_json)?;
-    let input: PairWorkerInput = serde_json::from_str(&input_json)?;
+    let input: PairWorkerInput =
+        serde_json::from_str(&input_json).map_err(|e| HelperError::Pairing(e.to_string()))?;
     drop(input_json);
     let listener_lock = acquire_listener(data_dir)?;
     let store = PcKeyStore::load_or_create(data_dir, None, || {
@@ -450,7 +471,8 @@ pub fn run_pair_worker(data_dir: &Path) -> Result<()> {
         let status = init_pair_status(data_dir, &input, listen_addr.clone())?;
         {
             let mut out = std::io::stdout().lock();
-            serde_json::to_writer(&mut out, &listen_addr)?;
+            serde_json::to_writer(&mut out, &listen_addr)
+                .map_err(|e| HelperError::Pairing(e.to_string()))?;
             writeln!(out)?;
             out.flush()?;
         }

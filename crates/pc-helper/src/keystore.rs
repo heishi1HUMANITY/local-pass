@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use crate::error::HelperError;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -28,15 +28,15 @@ pub struct PairedPhone {
 }
 
 impl PairedPhone {
-    pub fn phone_pub_bytes(&self) -> Result<[u8; 32]> {
+    pub fn phone_pub_bytes(&self) -> Result<[u8; 32], HelperError> {
         let raw = URL_SAFE_NO_PAD
             .decode(&self.phone_pub_b64)
-            .context("invalid phone_pub base64url")?;
+            .map_err(|e| HelperError::InvalidPhonePublicKey(format!("invalid base64url: {e}")))?;
         if raw.len() != 32 {
-            return Err(anyhow!(
-                "invalid phone_pub length: expected 32, got {}",
+            return Err(HelperError::InvalidPhonePublicKey(format!(
+                "expected 32 bytes, got {}",
                 raw.len()
-            ));
+            )));
         }
         let mut out = [0u8; 32];
         out.copy_from_slice(&raw);
@@ -88,12 +88,11 @@ impl PcKeyStore {
         data_dir: &Path,
         default_pc_name: Option<String>,
         keygen: F,
-    ) -> Result<Self>
+    ) -> Result<Self, HelperError>
     where
-        F: FnOnce() -> Result<(Zeroizing<[u8; 32]>, [u8; 32])>,
+        F: FnOnce() -> Result<(Zeroizing<[u8; 32]>, [u8; 32]), HelperError>,
     {
-        fs::create_dir_all(data_dir)
-            .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
+        fs::create_dir_all(data_dir)?;
         let path = data_dir.join(KEYSTORE_FILENAME);
         let _lock = lock_keystore(data_dir)?;
 
@@ -127,10 +126,11 @@ impl PcKeyStore {
         Ok(store)
     }
 
-    fn read_store(path: &Path) -> Result<(Self, bool)> {
-        let data_dir = path.parent().context("missing keystore directory")?;
-        let protected = fs::read(path)
-            .with_context(|| format!("failed to read keystore {}", path.display()))?;
+    fn read_store(path: &Path) -> Result<(Self, bool), HelperError> {
+        let data_dir = path
+            .parent()
+            .ok_or_else(|| HelperError::Keystore("missing keystore directory".into()))?;
+        let protected = fs::read(path)?;
         #[cfg(unix)]
         let (payload, migrate) = if let Some(plaintext) = protected.strip_prefix(LEGACY_MAGIC) {
             (Zeroizing::new(plaintext.to_vec()), true)
@@ -146,18 +146,21 @@ impl PcKeyStore {
             false,
         );
         let plaintext = payload;
-        let disk: KeyStoreDisk = serde_json::from_slice(&plaintext)
-            .context("failed to deserialize protected PC keystore")?;
+        let disk: KeyStoreDisk = serde_json::from_slice(&plaintext).map_err(|e| {
+            HelperError::Keystore(format!("failed to deserialize protected PC keystore: {e}"))
+        })?;
         let priv_vec = Zeroizing::new(
             URL_SAFE_NO_PAD
                 .decode(&disk.pc_priv_b64)
-                .context("invalid pc_priv_b64")?,
+                .map_err(|e| HelperError::Keystore(format!("invalid pc_priv_b64: {e}")))?,
         );
         let pub_vec = URL_SAFE_NO_PAD
             .decode(&disk.pc_pub_b64)
-            .context("invalid pc_pub_b64")?;
+            .map_err(|e| HelperError::Keystore(format!("invalid pc_pub_b64: {e}")))?;
         if priv_vec.len() != 32 || pub_vec.len() != 32 {
-            return Err(anyhow!("corrupted PC key lengths in keystore"));
+            return Err(HelperError::Keystore(
+                "corrupted PC key lengths in keystore".into(),
+            ));
         }
         let mut pc_priv = Zeroizing::new([0u8; 32]);
         pc_priv.copy_from_slice(&priv_vec);
@@ -175,8 +178,14 @@ impl PcKeyStore {
         Ok((store, migrate))
     }
 
-    fn mutate<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<(T, bool)>) -> Result<T> {
-        let data_dir = self.path.parent().context("missing keystore directory")?;
+    fn mutate<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<(T, bool), HelperError>,
+    ) -> Result<T, HelperError> {
+        let data_dir = self
+            .path
+            .parent()
+            .ok_or_else(|| HelperError::Keystore("missing keystore directory".into()))?;
         let _lock = lock_keystore(data_dir)?;
         let (mut current, migrate) = Self::read_store(&self.path)?;
         let (result, changed) = op(&mut current)?;
@@ -187,7 +196,7 @@ impl PcKeyStore {
         Ok(result)
     }
 
-    fn save(&self) -> Result<()> {
+    fn save(&self) -> Result<(), HelperError> {
         let disk = KeyStoreDisk {
             version: 1,
             pc_id: self.pc_id.clone(),
@@ -196,9 +205,13 @@ impl PcKeyStore {
             pc_pub_b64: URL_SAFE_NO_PAD.encode(self.pc_pub),
             devices: self.devices.clone(),
         };
-        let plaintext = Zeroizing::new(serde_json::to_vec(&disk)?);
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&disk).map_err(|e| HelperError::Keystore(e.to_string()))?,
+        );
         let protected = protect_local(
-            self.path.parent().context("missing keystore directory")?,
+            self.path
+                .parent()
+                .ok_or_else(|| HelperError::Keystore("missing keystore directory".into()))?,
             KEYSTORE_AAD,
             &plaintext,
         )?;
@@ -213,10 +226,10 @@ impl PcKeyStore {
         &self.pc_name
     }
 
-    pub fn set_pc_name(&mut self, name: String) -> Result<()> {
+    pub fn set_pc_name(&mut self, name: String) -> Result<(), HelperError> {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.len() > 64 {
-            return Err(anyhow!("pc_name must be 1..64 characters"));
+            return Err(HelperError::InvalidPcName);
         }
         self.mutate(|current| {
             let changed = current.pc_name != trimmed;
@@ -241,15 +254,23 @@ impl PcKeyStore {
         &self.devices
     }
 
-    pub fn upsert_device(&mut self, phone: PairedPhone) -> Result<()> {
+    pub fn upsert_device(&mut self, phone: PairedPhone) -> Result<(), HelperError> {
         self.commit_pairing(phone).map(drop)
     }
 
-    pub(crate) fn commit_pairing(&mut self, phone: PairedPhone) -> Result<Option<PairedPhone>> {
+    pub(crate) fn commit_pairing(
+        &mut self,
+        phone: PairedPhone,
+    ) -> Result<Option<PairedPhone>, HelperError> {
         self.mutate(|current| {
-            let previous = if let Some(existing) = current.devices.iter_mut().find(|device| device.phone_id == phone.phone_id) {
-                anyhow::ensure!(existing.phone_pub_b64 == phone.phone_pub_b64,
-                    "phone ID already registered to a different key; remove it before pairing again");
+            let previous = if let Some(existing) = current
+                .devices
+                .iter_mut()
+                .find(|device| device.phone_id == phone.phone_id)
+            {
+                if existing.phone_pub_b64 != phone.phone_pub_b64 {
+                    return Err(HelperError::DeviceKeyConflict);
+                }
                 Some(std::mem::replace(existing, phone))
             } else {
                 current.devices.push(phone);
@@ -263,7 +284,7 @@ impl PcKeyStore {
         &mut self,
         phone: &PairedPhone,
         previous: Option<PairedPhone>,
-    ) -> Result<()> {
+    ) -> Result<(), HelperError> {
         self.mutate(|current| {
             let Some(index) = current.devices.iter().position(|device| device == phone) else {
                 return Ok(((), false));
@@ -277,7 +298,7 @@ impl PcKeyStore {
         })
     }
 
-    pub fn update_endpoint(&mut self, phone_id: &str, endpoint: String) -> Result<()> {
+    pub fn update_endpoint(&mut self, phone_id: &str, endpoint: String) -> Result<(), HelperError> {
         self.record_contact(phone_id, endpoint, false)
     }
 
@@ -286,7 +307,7 @@ impl PcKeyStore {
         phone_id: &str,
         endpoint: String,
         approved: bool,
-    ) -> Result<()> {
+    ) -> Result<(), HelperError> {
         let Some(expected_pub) = self
             .devices
             .iter()
@@ -320,7 +341,7 @@ impl PcKeyStore {
         })
     }
 
-    pub fn remove_device(&mut self, phone_id: &str) -> Result<bool> {
+    pub fn remove_device(&mut self, phone_id: &str) -> Result<bool, HelperError> {
         self.mutate(|current| {
             let before = current.devices.len();
             current.devices.retain(|d| d.phone_id != phone_id);
@@ -329,18 +350,18 @@ impl PcKeyStore {
         })
     }
 
-    pub fn resolve_device(&self, phone_id: Option<&str>) -> Result<&PairedPhone> {
+    pub fn resolve_device(&self, phone_id: Option<&str>) -> Result<&PairedPhone, HelperError> {
         if let Some(id) = phone_id {
             return self
                 .devices
                 .iter()
                 .find(|d| d.phone_id == id)
-                .ok_or_else(|| anyhow!("paired phone '{}' not found", id));
+                .ok_or_else(|| HelperError::DeviceNotFound(id.to_string()));
         }
         self.devices
             .iter()
             .max_by_key(|device| device.paired_at.max(device.last_used_at))
-            .ok_or_else(|| anyhow!("no paired phones; pair a phone first"))
+            .ok_or(HelperError::NoPairedDevices)
     }
 
     pub fn path(&self) -> &Path {
@@ -348,7 +369,7 @@ impl PcKeyStore {
     }
 }
 
-fn lock_keystore(data_dir: &Path) -> Result<fs::File> {
+fn lock_keystore(data_dir: &Path) -> Result<fs::File, HelperError> {
     let lock = fs::File::options()
         .read(true)
         .write(true)
@@ -394,13 +415,15 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HelperError> {
     use std::io::Write;
-    let parent = path.parent().context("invalid keystore path")?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| HelperError::Keystore("invalid keystore path".into()))?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path)?;
+    file.persist(path).map_err(|e| HelperError::Io(e.error))?;
     Ok(())
 }
 
@@ -410,7 +433,7 @@ pub(crate) fn protect_local(
     _data_dir: &Path,
     entropy_bytes: &[u8],
     plaintext: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>, HelperError> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -418,7 +441,8 @@ pub(crate) fn protect_local(
     };
 
     let data_in = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(plaintext.len()).context("keystore too large for DPAPI")?,
+        cbData: u32::try_from(plaintext.len())
+            .map_err(|_| HelperError::Keystore("keystore too large for DPAPI".into()))?,
         pbData: plaintext.as_ptr() as *mut u8,
     };
     let entropy = CRYPT_INTEGER_BLOB {
@@ -444,10 +468,10 @@ pub(crate) fn protect_local(
         )
     };
     if ok == 0 {
-        return Err(anyhow!(
+        return Err(HelperError::Keystore(format!(
             "DPAPI CryptProtectData failed: {}",
             std::io::Error::last_os_error()
-        ));
+        )));
     }
     let out = unsafe {
         let slice = std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize);
@@ -464,7 +488,7 @@ pub(crate) fn unprotect_local(
     _data_dir: &Path,
     entropy_bytes: &[u8],
     ciphertext: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>, HelperError> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -472,7 +496,8 @@ pub(crate) fn unprotect_local(
     };
 
     let data_in = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(ciphertext.len()).context("DPAPI payload too large")?,
+        cbData: u32::try_from(ciphertext.len())
+            .map_err(|_| HelperError::Keystore("DPAPI payload too large".into()))?,
         pbData: ciphertext.as_ptr() as *mut u8,
     };
     let entropy = CRYPT_INTEGER_BLOB {
@@ -498,10 +523,10 @@ pub(crate) fn unprotect_local(
         )
     };
     if ok == 0 {
-        return Err(anyhow!(
+        return Err(HelperError::Keystore(format!(
             "DPAPI CryptUnprotectData failed: {}",
             std::io::Error::last_os_error()
-        ));
+        )));
     }
     let out = unsafe {
         let slice = std::slice::from_raw_parts_mut(data_out.pbData, data_out.cbData as usize);
@@ -514,7 +539,7 @@ pub(crate) fn unprotect_local(
 }
 
 #[cfg(unix)]
-fn local_wrap_key(data_dir: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>> {
+fn local_wrap_key(data_dir: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, HelperError> {
     use rand::{rngs::OsRng, RngCore};
     use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
@@ -531,28 +556,33 @@ fn local_wrap_key(data_dir: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>> 
         match file.persist_noclobber(&path) {
             Ok(_) => return Ok(key),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(HelperError::Io(error.error)),
         }
     }
-    anyhow::ensure!(
-        !fs::symlink_metadata(&path)?.file_type().is_symlink(),
-        "invalid keystore wrap key"
-    );
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        return Err(HelperError::Keystore("invalid keystore wrap key".into()));
+    }
     let mut file = fs::File::open(&path)?;
     let metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file()
-            && metadata.permissions().mode() & 0o777 == 0o600
-            && metadata.len() == 32,
-        "keystore wrap key must be a 32-byte file with permissions 0600"
-    );
+    if !(metadata.is_file()
+        && metadata.permissions().mode() & 0o777 == 0o600
+        && metadata.len() == 32)
+    {
+        return Err(HelperError::Keystore(
+            "keystore wrap key must be a 32-byte file with permissions 0600".into(),
+        ));
+    }
     let mut key = Zeroizing::new([0; 32]);
     file.read_exact(key.as_mut())?;
     Ok(key)
 }
 
 #[cfg(unix)]
-pub(crate) fn protect_local(data_dir: &Path, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn protect_local(
+    data_dir: &Path,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, HelperError> {
     use aes_gcm::{
         aead::{Aead, Payload},
         Aes256Gcm, KeyInit, Nonce,
@@ -570,20 +600,28 @@ pub(crate) fn protect_local(data_dir: &Path, aad: &[u8], plaintext: &[u8]) -> Re
                 aad,
             },
         )
-        .map_err(|_| anyhow!("keystore encryption failed"))?;
+        .map_err(|_| HelperError::Keystore("keystore encryption failed".into()))?;
     Ok([NON_WINDOWS_MAGIC, &nonce, &encrypted].concat())
 }
 
 #[cfg(unix)]
-pub(crate) fn unprotect_local(data_dir: &Path, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unprotect_local(
+    data_dir: &Path,
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, HelperError> {
     use aes_gcm::{
         aead::{Aead, Payload},
         Aes256Gcm, KeyInit, Nonce,
     };
     let payload = ciphertext
         .strip_prefix(NON_WINDOWS_MAGIC)
-        .context("invalid protected keystore envelope")?;
-    anyhow::ensure!(payload.len() >= 28, "truncated protected keystore envelope");
+        .ok_or_else(|| HelperError::Keystore("invalid protected keystore envelope".into()))?;
+    if payload.len() < 28 {
+        return Err(HelperError::Keystore(
+            "truncated protected keystore envelope".into(),
+        ));
+    }
     let (nonce, encrypted) = payload.split_at(12);
     let key = local_wrap_key(data_dir, false)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("256-bit wrap key");
@@ -595,7 +633,7 @@ pub(crate) fn unprotect_local(data_dir: &Path, aad: &[u8], ciphertext: &[u8]) ->
                 aad,
             },
         )
-        .map_err(|_| anyhow!("keystore authentication failed"))
+        .map_err(|_| HelperError::Keystore("keystore authentication failed".into()))
 }
 
 #[cfg(test)]
@@ -604,7 +642,7 @@ mod tests {
     use rand::RngCore;
     use tempfile::TempDir;
 
-    fn dummy_keygen() -> Result<(Zeroizing<[u8; 32]>, [u8; 32])> {
+    fn dummy_keygen() -> Result<(Zeroizing<[u8; 32]>, [u8; 32]), HelperError> {
         let mut priv_k = Zeroizing::new([0u8; 32]);
         let mut pub_k = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut *priv_k);

@@ -1,3 +1,4 @@
+pub mod error;
 pub mod fill;
 pub mod keystore;
 pub mod native_messaging;

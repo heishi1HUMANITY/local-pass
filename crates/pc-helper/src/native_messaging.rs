@@ -1,5 +1,5 @@
+use crate::error::HelperError;
 use crate::pairing::{DeviceInfoView, PairStage, PairStatus};
-use anyhow::{anyhow, Context, Result};
 use localpass_core::{
     save::{SaveMode, SaveStatus},
     FillAction,
@@ -260,7 +260,7 @@ impl<T> NativeResponse<T> {
 
 /// Reads one Native Messaging frame `[u32 LE length][UTF-8 JSON]`.
 /// Returns `Ok(None)` on clean EOF before the 4-byte length header.
-pub fn read_native_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>> {
+pub fn read_native_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, HelperError> {
     let mut len_buf = [0u8; 4];
     let mut read_so_far = 0usize;
     while read_so_far < 4 {
@@ -269,48 +269,53 @@ pub fn read_native_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>> {
                 if read_so_far == 0 {
                     return Ok(None);
                 }
-                return Err(anyhow!("unexpected EOF while reading native frame header"));
+                return Err(HelperError::NativeFraming(
+                    "unexpected EOF while reading native frame header".into(),
+                ));
             }
             Ok(n) => read_so_far += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e).context("failed reading native frame header"),
+            Err(e) => return Err(HelperError::Io(e)),
         }
     }
 
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_NATIVE_MSG_BYTES {
-        return Err(anyhow!(
+        return Err(HelperError::NativeFraming(format!(
             "invalid native messaging frame length: {} (max {})",
-            len,
-            MAX_NATIVE_MSG_BYTES
-        ));
+            len, MAX_NATIVE_MSG_BYTES
+        )));
     }
 
     let mut payload = vec![0u8; len];
-    reader
-        .read_exact(&mut payload)
-        .context("failed reading native frame payload")?;
+    reader.read_exact(&mut payload)?;
     Ok(Some(payload))
 }
 
 /// Reads a native frame into an owner that clears even partially read payloads.
 pub fn read_secure_native_frame<R: Read>(
     reader: &mut R,
-) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, HelperError> {
     let mut header = [0u8; 4];
     let mut used = 0;
     while used < header.len() {
         match reader.read(&mut header[used..]) {
             Ok(0) if used == 0 => return Ok(None),
-            Ok(0) => return Err(anyhow!("unexpected EOF while reading native frame header")),
+            Ok(0) => {
+                return Err(HelperError::NativeFraming(
+                    "unexpected EOF while reading native frame header".into(),
+                ))
+            }
             Ok(n) => used += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(HelperError::Io(e)),
         }
     }
     let len = u32::from_le_bytes(header) as usize;
     if len == 0 || len > MAX_NATIVE_MSG_BYTES {
-        return Err(anyhow!("invalid native frame length"));
+        return Err(HelperError::NativeFraming(
+            "invalid native frame length".into(),
+        ));
     }
     let mut payload = zeroize::Zeroizing::new(vec![0; len]);
     reader.read_exact(&mut payload)?;
@@ -318,14 +323,15 @@ pub fn read_secure_native_frame<R: Read>(
 }
 
 /// Writes one Native Messaging frame `[u32 LE length][UTF-8 JSON]` and flushes.
-pub fn write_native_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<()> {
+pub fn write_native_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), HelperError> {
     if payload.is_empty() || payload.len() > MAX_NATIVE_MSG_BYTES {
-        return Err(anyhow!(
+        return Err(HelperError::NativeFraming(format!(
             "native messaging output payload length out of bounds: {}",
             payload.len()
-        ));
+        )));
     }
-    let len = u32::try_from(payload.len())?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| HelperError::NativeFraming("payload length overflow".into()))?;
     writer.write_all(&len.to_le_bytes())?;
     writer.write_all(payload)?;
     writer.flush()?;

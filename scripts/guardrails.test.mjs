@@ -1493,3 +1493,46 @@ test("LP-ARCH-001, LP-ARCH-002, LP-SEC-001, LP-SEC-005, LP-SLOP-001, LP-SPEC-001
     }
   );
 });
+
+test("LP-ARCH-001 enforces transport NoiseSession, typed library errors, and no CLI secret argv flags", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "crates/pc-helper/src/fill.rs",
+        `use anyhow::Result;\npub fn connect() { let _ = NoiseHandshake::new_session_initiator; }\n`
+      );
+      writeFixtureFile(
+        root,
+        "crates/localpass-transport/src/session.rs",
+        `use anyhow::Result;\npub fn open() -> Result<()> { Ok(()) }\n`
+      );
+      writeFixtureFile(
+        root,
+        "crates/phone-sim/src/main.rs",
+        `enum VaultCommands { Add { secret: String, with_totp: bool } }\n`
+      );
+    },
+    (root) => {
+      const arch = checkRustCrateBoundaries(root);
+      assert.ok(arch.some((v) => v.ruleId === "LP-ARCH-001" && /NoiseSession\/EndpointResolver/.test(v.message)));
+      assert.ok(arch.some((v) => v.ruleId === "LP-ARCH-001" && /pc-helper library modules/.test(v.message)));
+      assert.ok(arch.some((v) => v.ruleId === "LP-ARCH-001" && /localpass-transport library modules/.test(v.message)));
+      assert.ok(arch.some((v) => v.ruleId === "LP-ARCH-001" && /string-valued secret/.test(v.message)));
+    }
+  );
+
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "crates/phone-sim/src/main.rs",
+        `enum VaultCommands { Add { with_totp: bool } }\nenum BackupCommands { Export { with_passphrase: bool } }\n`
+      );
+    },
+    (root) => {
+      const arch = checkRustCrateBoundaries(root);
+      assert.equal(arch.length, 0);
+    }
+  );
+});

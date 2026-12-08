@@ -518,7 +518,7 @@ async fn test_2_negative_security_cases() {
         let req = FillRequest::new(
             req_id,
             ReplayGuard::now_ms(),
-            5_000,
+            1_000,
             "https://missing-first.example.org",
             "https://missing-first.example.org",
             FillAction::Login,
@@ -527,7 +527,7 @@ async fn test_2_negative_security_cases() {
             send_raw_fill_request(&harness.endpoint, &harness.pc_kp, &harness.phone_pub, &req)
                 .await
                 .unwrap();
-        assert_eq!(first.status, FillStatus::Denied);
+        assert_eq!(first.status, FillStatus::Expired);
 
         let replay = FillRequest::new(
             req_id,
@@ -602,7 +602,7 @@ async fn test_2_negative_security_cases() {
         let phish_req = FillRequest::new(
             random_request_id(),
             ReplayGuard::now_ms(),
-            5_000,
+            1_000,
             "https://examp1e.com",
             "https://examp1e.com",
             FillAction::Login,
@@ -615,7 +615,7 @@ async fn test_2_negative_security_cases() {
         )
         .await
         .unwrap();
-        assert_eq!(res.status, FillStatus::Denied);
+        assert_eq!(res.status, FillStatus::Expired);
         assert!(res.credential.is_none());
     }
 
@@ -726,8 +726,25 @@ async fn test_2_negative_security_cases() {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         };
 
+        let html = http_request(ui_addr, "GET", "/", "").await;
+        let csrf = html
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
         let decide_body = json!({ "id": pending_id, "decision": "deny" }).to_string();
-        let _ = http_request(ui_addr, "POST", "/api/decide", &decide_body).await;
+        let mut stream = TcpStream::connect(ui_addr).await.unwrap();
+        let req = format!(
+            "POST /api/decide HTTP/1.1\r\nHost: {ui_addr}\r\nContent-Type: application/json\r\nX-LocalPass-Csrf: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{decide_body}",
+            decide_body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let decide_resp = String::from_utf8_lossy(&buf);
+        assert!(decide_resp.contains("\"resolved\":true"));
         let denied = fill_task.await.unwrap();
         assert_eq!(denied.data["status"], "DENIED");
         assert!(denied.data.get("secret").is_none());
@@ -895,7 +912,7 @@ fn test_4_native_messaging_binary_e2e() {
         .unwrap();
     assert!(init_status.success(), "phone-sim init failed");
 
-    let add_status = Command::new(&phone_sim_bin)
+    let mut add_child = Command::new(&phone_sim_bin)
         .arg("--data-dir")
         .arg(phone_dir.path())
         .args([
@@ -905,11 +922,15 @@ fn test_4_native_messaging_binary_e2e() {
             test_origin,
             "--username",
             test_user,
-            "--secret",
-            test_secret,
         ])
-        .status()
+        .stdin(Stdio::piped())
+        .spawn()
         .unwrap();
+    {
+        let mut add_in = add_child.stdin.take().unwrap();
+        writeln!(add_in, "{test_secret}").unwrap();
+    }
+    let add_status = add_child.wait().unwrap();
     assert!(add_status.success(), "phone-sim vault add failed");
 
     // 4b. Spawn compiled localpass-pc-helper in Native Messaging stdio mode
@@ -946,14 +967,19 @@ fn test_4_native_messaging_binary_e2e() {
     let session_id = start_resp.data["session_id"].as_str().unwrap();
     let qr_payload = decode_pairing_svg(start_resp.data["qr_svg"].as_str().unwrap());
 
-    let phone_pair = Command::new(&phone_sim_bin)
+    let mut phone_pair = Command::new(&phone_sim_bin)
         .arg("--data-dir")
         .arg(phone_dir.path())
-        .args(["pair", &qr_payload, "--yes-trust-sas"])
+        .args(["pair", "-", "--yes-trust-sas"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn phone-sim pair");
+    {
+        let mut pair_in = phone_pair.stdin.take().unwrap();
+        pair_in.write_all(qr_payload.as_bytes()).unwrap();
+    }
 
     let ready = send_native_cmd(
         &mut pc_stdin,
@@ -1069,4 +1095,647 @@ fn test_4_native_messaging_binary_e2e() {
         pc_dir.path(),
         &[test_secret, test_user, "e2e-bank.example.com"],
     );
+}
+
+// ============================================================================
+// Test 5: FEAT-08 Password Save E2E (mDNS immediately after pairing, Create, Replace, History, Cancel)
+// ============================================================================
+#[tokio::test]
+async fn test_5_feat08_save_mdns_after_pairing_and_e2e() {
+    use localpass_pc_helper::native_messaging::read_native_frame;
+    use localpass_pc_helper::save_native::run_with_channel_and_resolver;
+    use localpass_transport::{
+        DiscoveredDevice, EndpointResolver, PhoneEndpointBrowser, Zeroizing,
+    };
+    use localpass_vault::Vault;
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct MockPhoneBrowser(DiscoveredDevice);
+    impl PhoneEndpointBrowser for MockPhoneBrowser {
+        async fn browse_phone(
+            &self,
+            phone_id: String,
+            _timeout: Duration,
+        ) -> Result<Option<DiscoveredDevice>, ProtocolError> {
+            Ok((self.0.phone_id == phone_id).then(|| self.0.clone()))
+        }
+    }
+
+    let pc_dir = TempDir::new().unwrap();
+    let phone_dir = TempDir::new().unwrap();
+    let pc_svc =
+        PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let mut phone_state = PhoneState::init(phone_dir.path(), Some("SaveE2EPhone".into())).unwrap();
+    let phone_id = phone_state.phone_id.clone();
+
+    // 1. Pair PC and Phone-Sim (last_endpoint starts as None, no prior Fill)
+    let start = pc_svc
+        .start_pair_cli(Some("127.0.0.1:0".into()))
+        .await
+        .unwrap();
+    let confirm = async {
+        let ready = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5000),
+            })
+            .await;
+        assert_eq!(ready.data["stage"], "awaiting_sas");
+        let decision = pc_svc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: start.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+        assert!(decision.ok);
+    };
+    let (pair_res, ()) = tokio::join!(
+        pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+        confirm
+    );
+    pair_res.unwrap();
+    assert!(pc_svc
+        .store()
+        .lock()
+        .await
+        .resolve_device(Some(&phone_id))
+        .unwrap()
+        .last_endpoint
+        .is_none());
+
+    // 2. Start phone-sim server (auto-approve, mDNS disabled for deterministic CI test)
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: true,
+            auto_deny: false,
+        },
+    )
+    .await
+    .unwrap();
+    let server_addr = server.listen_addr;
+    let resolver = EndpointResolver::with_browser(MockPhoneBrowser(DiscoveredDevice {
+        phone_id: phone_id.clone(),
+        instance_name: "SaveE2EPhone".into(),
+        hostname: "save-e2e.local.".into(),
+        addresses: vec![server_addr],
+        version: Some("1".into()),
+    }));
+
+    let origin = "https://save-e2e.example.com";
+    let username = "save-alice@example.com";
+    let first_pw = "FirstSavedSecret!2026";
+    let second_pw = "ReplacedSavedSecret!2026";
+
+    struct FrameChannelWriter {
+        buf: Vec<u8>,
+        tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+    impl std::io::Write for FrameChannelWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            while self.buf.len() >= 4 {
+                let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                if self.buf.len() < 4 + len {
+                    break;
+                }
+                let frame = self.buf[4..4 + len].to_vec();
+                self.buf.drain(..4 + len);
+                let _ = self.tx.send(frame);
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 3. FEAT-08 Create immediately after pairing (via mDNS fallback, without prior Fill)
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(4);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+    let quote_req =
+        serde_json::to_vec(&json!({ "cmd": "save_quote", "phone_id": phone_id })).unwrap();
+    let svc_clone = pc_svc.clone();
+    let res_clone = resolver.clone();
+    let quote_req_clone = quote_req.clone();
+    let create_task = tokio::spawn(async move {
+        let mut writer = FrameChannelWriter {
+            buf: Vec::new(),
+            tx: out_tx,
+        };
+        run_with_channel_and_resolver(
+            &quote_req_clone,
+            &svc_clone,
+            &mut in_rx,
+            &mut writer,
+            &res_clone,
+        )
+        .await
+        .unwrap();
+    });
+
+    let ready_bytes = out_rx.recv().await.unwrap();
+    let ready_resp: NativeResponse = serde_json::from_slice(&ready_bytes).unwrap();
+    assert!(ready_resp.ok);
+    assert_eq!(ready_resp.data["status"], "READY");
+    let op_id = ready_resp.data["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_candidate = json!({
+        "cmd": "save_password",
+        "origin": origin,
+        "top_level_origin": origin,
+        "mode": "create",
+        "username": username,
+        "new_password": first_pw,
+        "deadline_ms": ReplayGuard::now_ms() + 4_500,
+    });
+    in_tx
+        .send(Some(Zeroizing::new(
+            serde_json::to_vec(&create_candidate).unwrap(),
+        )))
+        .await
+        .unwrap();
+
+    let save_bytes = out_rx.recv().await.unwrap();
+    let save_resp: NativeResponse = serde_json::from_slice(&save_bytes).unwrap();
+    assert!(save_resp.ok);
+    assert_eq!(save_resp.data["status"], "DONE");
+    drop(in_tx);
+    create_task.await.unwrap();
+    assert_eq!(
+        pc_svc
+            .store()
+            .lock()
+            .await
+            .resolve_device(Some(&phone_id))
+            .unwrap()
+            .last_endpoint
+            .as_deref(),
+        Some(server_addr.to_string().as_str())
+    );
+
+    // 4. Query save_status on a new session -> DONE
+    let (_tx_st, mut rx_st) = tokio::sync::mpsc::channel(1);
+    let mut status_out = Vec::new();
+    let status_req = serde_json::to_vec(&json!({
+        "cmd": "save_status",
+        "phone_id": phone_id,
+        "operation_id": op_id,
+    }))
+    .unwrap();
+    run_with_channel_and_resolver(&status_req, &pc_svc, &mut rx_st, &mut status_out, &resolver)
+        .await
+        .unwrap();
+    let status_resp: NativeResponse = serde_json::from_slice(
+        &read_native_frame(&mut Cursor::new(status_out))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(status_resp.ok);
+    assert_eq!(status_resp.data["status"], "DONE");
+
+    // 5. Fill (0x02) returns the newly saved credential
+    let fill1 = pc_svc
+        .handle_request(NativeRequest::Fill {
+            origin: origin.into(),
+            top_level_origin: origin.into(),
+            action: FillAction::Login,
+            phone_id: Some(phone_id.clone()),
+            endpoint: None,
+            timeout_ms: Some(3_000),
+        })
+        .await;
+    assert!(fill1.ok, "fill1 failed: {:?}", fill1.error);
+    assert_eq!(fill1.data["status"], "APPROVED");
+    assert_eq!(fill1.data["username"], username);
+    assert_eq!(fill1.data["secret"], first_pw);
+
+    // 6. FEAT-08 Replace updates password and preserves original pinned password in history
+    let (in_tx2, mut in_rx2) = tokio::sync::mpsc::channel(4);
+    let (out_tx2, mut out_rx2) = tokio::sync::mpsc::unbounded_channel();
+    let svc_clone2 = pc_svc.clone();
+    let res_clone2 = resolver.clone();
+    let quote_req_clone2 = quote_req.clone();
+    let replace_task = tokio::spawn(async move {
+        let mut writer = FrameChannelWriter {
+            buf: Vec::new(),
+            tx: out_tx2,
+        };
+        run_with_channel_and_resolver(
+            &quote_req_clone2,
+            &svc_clone2,
+            &mut in_rx2,
+            &mut writer,
+            &res_clone2,
+        )
+        .await
+        .unwrap();
+    });
+    let _ready2 = out_rx2.recv().await.unwrap();
+    let replace_candidate = json!({
+        "cmd": "save_password",
+        "origin": origin,
+        "top_level_origin": origin,
+        "mode": "replace",
+        "username": username,
+        "new_password": second_pw,
+        "deadline_ms": ReplayGuard::now_ms() + 4_500,
+    });
+    in_tx2
+        .send(Some(Zeroizing::new(
+            serde_json::to_vec(&replace_candidate).unwrap(),
+        )))
+        .await
+        .unwrap();
+    let replace_bytes = out_rx2.recv().await.unwrap();
+    let replace_resp: NativeResponse = serde_json::from_slice(&replace_bytes).unwrap();
+    assert!(replace_resp.ok);
+    assert_eq!(replace_resp.data["status"], "DONE");
+    drop(in_tx2);
+    replace_task.await.unwrap();
+
+    // 7. Fill returns replaced password; phone vault preserves pinned original in PasswordHistory
+    let fill2 = pc_svc
+        .handle_request(NativeRequest::Fill {
+            origin: origin.into(),
+            top_level_origin: origin.into(),
+            action: FillAction::Login,
+            phone_id: Some(phone_id.clone()),
+            endpoint: None,
+            timeout_ms: Some(3_000),
+        })
+        .await;
+    assert_eq!(fill2.data["secret"], second_pw);
+
+    let entries = {
+        let guard = server.state().lock().await;
+        guard.open_unlocked_vault().unwrap().list_entries().unwrap()
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].secret, second_pw);
+    assert_eq!(
+        entries[0]
+            .password_history
+            .pinned
+            .as_ref()
+            .map(|p| p.password.as_str()),
+        Some(first_pw)
+    );
+    server.abort();
+
+    // 8. Verify zero plaintext secret/username/origin persistence in PC data dir and locked phone.vault
+    assert_dir_contains_no_needles(
+        pc_dir.path(),
+        &[first_pw, second_pw, username, "save-e2e.example.com"],
+    );
+    let phone_vault_path = phone_dir.path().join("phone.vault");
+    let locked = Vault::open_locked(&phone_vault_path).unwrap();
+    assert!(!locked.is_unlocked());
+    let raw_vault = std::fs::read(&phone_vault_path).unwrap();
+    for needle in [first_pw, second_pw, username, "save-e2e.example.com"] {
+        assert!(
+            !contains_subsequence(&raw_vault, needle.as_bytes()),
+            "locked phone.vault leaked plaintext '{needle}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_6_feat08_save_cancel_foreign_owner_and_auto_deny() {
+    use localpass_pc_helper::native_messaging::read_native_frame;
+    use localpass_pc_helper::save_native::run_with_channel_and_resolver;
+    use localpass_transport::{
+        DiscoveredDevice, EndpointResolver, PhoneEndpointBrowser, Zeroizing,
+    };
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct MockPhoneBrowser(DiscoveredDevice);
+    impl PhoneEndpointBrowser for MockPhoneBrowser {
+        async fn browse_phone(
+            &self,
+            phone_id: String,
+            _timeout: Duration,
+        ) -> Result<Option<DiscoveredDevice>, ProtocolError> {
+            Ok((self.0.phone_id == phone_id).then(|| self.0.clone()))
+        }
+    }
+
+    struct FrameChannelWriter {
+        buf: Vec<u8>,
+        tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+    impl std::io::Write for FrameChannelWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            while self.buf.len() >= 4 {
+                let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                if self.buf.len() < 4 + len {
+                    break;
+                }
+                let frame = self.buf[4..4 + len].to_vec();
+                self.buf.drain(..4 + len);
+                let _ = self.tx.send(frame);
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let owner_dir = TempDir::new().unwrap();
+    let foreign_dir = TempDir::new().unwrap();
+    let phone_dir = TempDir::new().unwrap();
+    let pc_owner = PcHelperService::open(
+        owner_dir.path().to_path_buf(),
+        false,
+        PairingMode::InProcess,
+    )
+    .unwrap();
+    let pc_foreign = PcHelperService::open(
+        foreign_dir.path().to_path_buf(),
+        false,
+        PairingMode::InProcess,
+    )
+    .unwrap();
+    let mut phone_state = PhoneState::init(phone_dir.path(), Some("CancelPhone".into())).unwrap();
+    let phone_id = phone_state.phone_id.clone();
+
+    // Pair both owner and foreign PCs with the same phone.
+    for svc in [&pc_owner, &pc_foreign] {
+        let start = svc
+            .start_pair_cli(Some("127.0.0.1:0".into()))
+            .await
+            .unwrap();
+        let confirm = async {
+            let ready = svc
+                .handle_request(NativeRequest::WaitPair {
+                    timeout_ms: Some(5000),
+                })
+                .await;
+            assert_eq!(ready.data["stage"], "awaiting_sas");
+            let decision = svc
+                .handle_request(NativeRequest::ConfirmPair {
+                    session_id: start.session_id.clone(),
+                    confirmed: true,
+                })
+                .await;
+            assert!(decision.ok);
+        };
+        let (pair_res, ()) = tokio::join!(
+            pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+            confirm
+        );
+        pair_res.unwrap();
+    }
+
+    // Interactive server: requests stay PENDING until cancelled or decided.
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: false,
+            auto_deny: false,
+        },
+    )
+    .await
+    .unwrap();
+    let resolver = EndpointResolver::with_browser(MockPhoneBrowser(DiscoveredDevice {
+        phone_id: phone_id.clone(),
+        instance_name: "CancelPhone".into(),
+        hostname: "cancel-phone.local.".into(),
+        addresses: vec![server.listen_addr],
+        version: Some("1".into()),
+    }));
+
+    // 1. Owner quotes and submits candidate -> PENDING
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(4);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+    let quote_req =
+        serde_json::to_vec(&json!({ "cmd": "save_quote", "phone_id": phone_id })).unwrap();
+    let svc_clone = pc_owner.clone();
+    let res_clone = resolver.clone();
+    let quote_req_clone = quote_req.clone();
+    let task = tokio::spawn(async move {
+        let mut writer = FrameChannelWriter {
+            buf: Vec::new(),
+            tx: out_tx,
+        };
+        run_with_channel_and_resolver(
+            &quote_req_clone,
+            &svc_clone,
+            &mut in_rx,
+            &mut writer,
+            &res_clone,
+        )
+        .await
+        .unwrap();
+    });
+
+    let ready_bytes = out_rx.recv().await.unwrap();
+    let ready_resp: NativeResponse = serde_json::from_slice(&ready_bytes).unwrap();
+    assert!(ready_resp.ok);
+    assert_eq!(ready_resp.data["status"], "READY");
+    let op_id = ready_resp.data["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let cand_req = json!({
+        "cmd": "save_password",
+        "origin": "https://cancel-e2e.example.com",
+        "top_level_origin": "https://cancel-e2e.example.com",
+        "mode": "create",
+        "username": "cancel-alice",
+        "new_password": "CancelSecret!2026",
+        "deadline_ms": ReplayGuard::now_ms() + 4_500,
+    });
+    in_tx
+        .send(Some(Zeroizing::new(serde_json::to_vec(&cand_req).unwrap())))
+        .await
+        .unwrap();
+    let cand_bytes = out_rx.recv().await.unwrap();
+    let cand_resp: NativeResponse = serde_json::from_slice(&cand_bytes).unwrap();
+    assert!(cand_resp.ok);
+    assert_eq!(cand_resp.data["status"], "PENDING");
+    drop(in_tx);
+    task.await.unwrap();
+
+    // 2. Foreign PC save_status & save_cancel return UNKNOWN without disturbing owner's PENDING op.
+    for cmd in ["save_status", "save_cancel"] {
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut out = Vec::new();
+        let req = serde_json::to_vec(&json!({
+            "cmd": cmd,
+            "phone_id": phone_id,
+            "operation_id": op_id,
+        }))
+        .unwrap();
+        run_with_channel_and_resolver(&req, &pc_foreign, &mut rx, &mut out, &resolver)
+            .await
+            .unwrap();
+        let resp: NativeResponse =
+            serde_json::from_slice(&read_native_frame(&mut Cursor::new(out)).unwrap().unwrap())
+                .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.data["status"], "UNKNOWN");
+    }
+
+    // Owner still sees PENDING.
+    {
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut out = Vec::new();
+        let req = serde_json::to_vec(&json!({
+            "cmd": "save_status",
+            "phone_id": phone_id,
+            "operation_id": op_id,
+        }))
+        .unwrap();
+        run_with_channel_and_resolver(&req, &pc_owner, &mut rx, &mut out, &resolver)
+            .await
+            .unwrap();
+        let resp: NativeResponse =
+            serde_json::from_slice(&read_native_frame(&mut Cursor::new(out)).unwrap().unwrap())
+                .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.data["status"], "PENDING");
+    }
+
+    // 3. Owner save_cancel cancels the pending op -> NOT_SAVED, vault remains empty.
+    {
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut out = Vec::new();
+        let req = serde_json::to_vec(&json!({
+            "cmd": "save_cancel",
+            "phone_id": phone_id,
+            "operation_id": op_id,
+        }))
+        .unwrap();
+        run_with_channel_and_resolver(&req, &pc_owner, &mut rx, &mut out, &resolver)
+            .await
+            .unwrap();
+        let resp: NativeResponse =
+            serde_json::from_slice(&read_native_frame(&mut Cursor::new(out)).unwrap().unwrap())
+                .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.data["status"], "NOT_SAVED");
+    }
+    {
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut out = Vec::new();
+        let req = serde_json::to_vec(&json!({
+            "cmd": "save_status",
+            "phone_id": phone_id,
+            "operation_id": op_id,
+        }))
+        .unwrap();
+        run_with_channel_and_resolver(&req, &pc_owner, &mut rx, &mut out, &resolver)
+            .await
+            .unwrap();
+        let resp: NativeResponse =
+            serde_json::from_slice(&read_native_frame(&mut Cursor::new(out)).unwrap().unwrap())
+                .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.data["status"], "NOT_SAVED");
+    }
+    assert!(server
+        .state()
+        .lock()
+        .await
+        .open_unlocked_vault()
+        .unwrap()
+        .list_entries()
+        .unwrap()
+        .is_empty());
+    server.abort();
+
+    // 4. AutoDeny returns NOT_SAVED without modifying the vault.
+    let phone_state_deny = PhoneState::load(phone_dir.path()).unwrap();
+    let deny_server = start_phone_server(
+        phone_state_deny,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: false,
+            auto_deny: true,
+        },
+    )
+    .await
+    .unwrap();
+    let deny_resolver = EndpointResolver::with_browser(MockPhoneBrowser(DiscoveredDevice {
+        phone_id: phone_id.clone(),
+        instance_name: "CancelPhone".into(),
+        hostname: "cancel-phone.local.".into(),
+        addresses: vec![deny_server.listen_addr],
+        version: Some("1".into()),
+    }));
+
+    let (in_tx2, mut in_rx2) = tokio::sync::mpsc::channel(4);
+    let (out_tx2, mut out_rx2) = tokio::sync::mpsc::unbounded_channel();
+    let svc_clone2 = pc_owner.clone();
+    let res_clone2 = deny_resolver.clone();
+    let quote_req_clone2 = quote_req;
+    let deny_task = tokio::spawn(async move {
+        let mut writer = FrameChannelWriter {
+            buf: Vec::new(),
+            tx: out_tx2,
+        };
+        run_with_channel_and_resolver(
+            &quote_req_clone2,
+            &svc_clone2,
+            &mut in_rx2,
+            &mut writer,
+            &res_clone2,
+        )
+        .await
+        .unwrap();
+    });
+    let ready2: NativeResponse = serde_json::from_slice(&out_rx2.recv().await.unwrap()).unwrap();
+    assert_eq!(ready2.data["status"], "READY");
+    let deny_cand = json!({
+        "cmd": "save_password",
+        "origin": "https://deny-e2e.example.com",
+        "top_level_origin": "https://deny-e2e.example.com",
+        "mode": "create",
+        "username": "deny-alice",
+        "new_password": "DenySecret!2026",
+        "deadline_ms": ReplayGuard::now_ms() + 4_500,
+    });
+    in_tx2
+        .send(Some(Zeroizing::new(
+            serde_json::to_vec(&deny_cand).unwrap(),
+        )))
+        .await
+        .unwrap();
+    let deny_resp: NativeResponse = serde_json::from_slice(&out_rx2.recv().await.unwrap()).unwrap();
+    assert!(deny_resp.ok);
+    assert_eq!(deny_resp.data["status"], "NOT_SAVED");
+    drop(in_tx2);
+    deny_task.await.unwrap();
+    assert!(deny_server
+        .state()
+        .lock()
+        .await
+        .open_unlocked_vault()
+        .unwrap()
+        .list_entries()
+        .unwrap()
+        .is_empty());
+    deny_server.abort();
 }

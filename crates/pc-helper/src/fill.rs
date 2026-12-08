@@ -1,26 +1,19 @@
-use anyhow::{anyhow, Context, Result};
-use localpass_core::NoiseHandshake;
 use localpass_core::{
     ct_eq, FillAction, FillRequest, FillResponse, FillStatus, OriginValidator, ReplayGuard,
     SessionKind, StaticKeypair, MAX_CREDENTIAL_TTL_MS,
 };
-use localpass_transport::{
-    is_local_endpoint, parse_local_endpoint, MdnsDiscovery, ReliableFrameTransport,
-    TcpFrameTransport,
-};
+use localpass_transport::{EndpointResolver, PhoneEndpointBrowser};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::Serialize;
-use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::error::HelperError;
 use crate::keystore::PcKeyStore;
 
-const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2000);
 const DEFAULT_FILL_TIMEOUT_MS: u32 = 30_000;
 
 #[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
@@ -60,11 +53,11 @@ impl std::fmt::Debug for FillOutcome {
     }
 }
 
-pub fn parse_fill_action(action: &str) -> Result<FillAction> {
+pub fn parse_fill_action(action: &str) -> Result<FillAction, HelperError> {
     match action.trim().to_ascii_lowercase().as_str() {
         "login" => Ok(FillAction::Login),
         "totp" => Ok(FillAction::Totp),
-        other => Err(anyhow!("unsupported fill action: {}", other)),
+        other => Err(HelperError::UnsupportedFillAction(other.to_string())),
     }
 }
 
@@ -79,16 +72,23 @@ pub struct FillParams<'a> {
     pub allow_dev_localhost: bool,
 }
 
-/// Resolves endpoint and executes a `Noise_KK` authenticated fill request.
+/// Resolves endpoint (`explicit -> cached -> mDNS`) and executes a `Noise_KK` authenticated fill request.
 pub async fn execute_fill(
     store: &Mutex<PcKeyStore>,
     params: FillParams<'_>,
-) -> Result<FillOutcome> {
+) -> Result<FillOutcome, HelperError> {
+    execute_fill_with_resolver(store, params, &EndpointResolver::new()).await
+}
+
+/// Executes a `Noise_KK` authenticated fill request using an injected `EndpointResolver`.
+pub async fn execute_fill_with_resolver<B: PhoneEndpointBrowser>(
+    store: &Mutex<PcKeyStore>,
+    params: FillParams<'_>,
+    resolver: &EndpointResolver<B>,
+) -> Result<FillOutcome, HelperError> {
     let action = parse_fill_action(params.action)?;
     let validator = OriginValidator::new(params.allow_dev_localhost);
-    let canon = validator
-        .validate_frame_origins(params.origin, params.top_level_origin)
-        .map_err(|e| anyhow!("origin validation failed: {}", e))?;
+    let canon = validator.validate_frame_origins(params.origin, params.top_level_origin)?;
 
     let (device, pc_kp) = {
         let store = store.lock().await;
@@ -98,14 +98,16 @@ pub async fn execute_fill(
         )
     };
     let phone_pub = device.phone_pub_bytes()?;
-    let ((mut transport, mut noise), endpoint) = connect_phone(
-        &device.phone_id,
-        params.explicit_endpoint,
-        device.last_endpoint.as_deref(),
-        &pc_kp,
-        &phone_pub,
-    )
-    .await?;
+    let mut session = resolver
+        .connect_kk_session(
+            &device.phone_id,
+            SessionKind::Session,
+            params.explicit_endpoint,
+            device.last_endpoint.as_deref(),
+            &pc_kp,
+            &phone_pub,
+        )
+        .await?;
 
     let mut request_id = [0u8; 16];
     OsRng.fill_bytes(&mut request_id);
@@ -123,21 +125,21 @@ pub async fn execute_fill(
     );
 
     let req_cbor = req.to_cbor()?;
-    let req_ct = noise.encrypt(&req_cbor)?;
-    let res_ct = timeout(
+    let res_cbor = timeout(
         Duration::from_millis(u64::from(req.timeout_ms) + 5_000),
         async {
-            transport.send_frame(&req_ct).await?;
-            transport.recv_frame().await
+            session.send_encrypted(&req_cbor).await?;
+            session.recv_encrypted().await
         },
     )
     .await
-    .context("phone approval timed out")??;
-    let res_cbor = Zeroizing::new(noise.decrypt(&res_ct)?);
+    .map_err(|_| HelperError::FillTimeout)??;
+    let endpoint = session.endpoint();
+    let _ = session.close().await;
 
     let mut resp = FillResponse::from_cbor(&res_cbor)?;
     if !ct_eq(&resp.request_id, &request_id) {
-        return Err(anyhow!("fill response request_id mismatch"));
+        return Err(HelperError::FillRequestIdMismatch);
     }
 
     let _ = store.lock().await.record_contact(
@@ -151,13 +153,12 @@ pub async fn execute_fill(
             let cred = resp
                 .credential
                 .as_mut()
-                .ok_or_else(|| anyhow!("APPROVED response missing credential"))?;
+                .ok_or(HelperError::MissingApprovedCredential)?;
             if cred.max_use_ttl_ms > MAX_CREDENTIAL_TTL_MS {
-                return Err(anyhow!(
-                    "credential max_use_ttl_ms {} exceeds limit {}",
-                    cred.max_use_ttl_ms,
-                    MAX_CREDENTIAL_TTL_MS
-                ));
+                return Err(HelperError::CredentialTtlExceeded {
+                    actual: cred.max_use_ttl_ms,
+                    limit: MAX_CREDENTIAL_TTL_MS,
+                });
             }
             let username = std::mem::take(&mut cred.username);
             let secret = std::mem::take(&mut cred.secret);
@@ -180,71 +181,4 @@ pub async fn execute_fill(
             diagnostic: resp.error.clone(),
         }),
     }
-}
-
-async fn connect_phone(
-    phone_id: &str,
-    explicit: Option<&str>,
-    cached: Option<&str>,
-    pc: &StaticKeypair,
-    phone_pub: &[u8; 32],
-) -> Result<(
-    (TcpFrameTransport, localpass_core::NoiseTransport),
-    SocketAddr,
-)> {
-    let explicit = explicit
-        .map(|raw| {
-            parse_local_endpoint(raw)
-                .context("explicit endpoint must be a local IP address and port")
-        })
-        .transpose()?;
-    let cached = cached.and_then(parse_local_endpoint);
-    let mut tried = HashSet::new();
-    for (addr, wait) in [(explicit, 3_000), (cached, 800)] {
-        if let Some(addr) = addr.filter(|a| tried.insert(*a)) {
-            if let Ok(session) = connect_authenticated(addr, wait, pc, phone_pub).await {
-                return Ok((session, addr));
-            }
-        }
-    }
-    if let Ok(Some(discovered)) =
-        MdnsDiscovery::browse_for_phone_async(phone_id.to_string(), MDNS_DISCOVERY_TIMEOUT).await
-    {
-        for addr in discovered
-            .addresses
-            .into_iter()
-            .filter(|addr| is_local_endpoint(*addr))
-        {
-            if tried.insert(addr) {
-                if let Ok(session) = connect_authenticated(addr, 3_000, pc, phone_pub).await {
-                    return Ok((session, addr));
-                }
-            }
-        }
-    }
-    Err(anyhow!(
-        "could not establish an authenticated connection to paired phone"
-    ))
-}
-
-async fn connect_authenticated(
-    addr: SocketAddr,
-    wait_ms: u64,
-    pc: &StaticKeypair,
-    phone_pub: &[u8; 32],
-) -> Result<(TcpFrameTransport, localpass_core::NoiseTransport)> {
-    let mut transport = timeout(
-        Duration::from_millis(wait_ms),
-        TcpFrameTransport::connect(addr),
-    )
-    .await??;
-    let noise = timeout(Duration::from_secs(5), async {
-        transport.send_demux(SessionKind::Session).await?;
-        let mut hs = NoiseHandshake::new_session_initiator(pc, phone_pub)?;
-        transport.send_frame(&hs.write_message(b"")?).await?;
-        hs.read_message(&transport.recv_frame().await?)?;
-        hs.into_transport()
-    })
-    .await??;
-    Ok((transport, noise))
 }

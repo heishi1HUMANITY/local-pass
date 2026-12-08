@@ -66,7 +66,7 @@ fn main() -> Result<()> {
     }
 
     if cli.pair_worker {
-        return run_pair_worker(&data_dir);
+        return Ok(run_pair_worker(&data_dir)?);
     }
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -159,7 +159,7 @@ fn main() -> Result<()> {
                 "save_quote" | "save_status" | "save_cancel" | "save_password"
             )
         }) {
-            return localpass_pc_helper::save_native::run(&first, &service).await;
+            return Ok(localpass_pc_helper::save_native::run(&first, &service).await?);
         }
         let mut framed = Zeroizing::new(Vec::with_capacity(first.len() + 4));
         framed.extend_from_slice(&(first.len() as u32).to_le_bytes());
@@ -172,6 +172,7 @@ fn main() -> Result<()> {
             Cursor::new(&*framed).chain(stdin_lock),
             stdout_lock,
         )
-        .await
+        .await?;
+        Ok(())
     })
 }

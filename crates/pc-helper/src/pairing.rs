@@ -1,9 +1,10 @@
-use anyhow::{anyhow, ensure, Context, Result};
+use crate::error::HelperError;
+use crate::keystore::{protect_local, unprotect_local, write_atomic, PairedPhone, PcKeyStore};
 use localpass_core::{
-    ct_eq, NoiseHandshake, NoiseTransport, PairingConfirmation, PairingQrPayload, PairingReady,
-    PairingRequest, PairingResponse, SessionKind, StaticKeypair,
+    ct_eq, PairingConfirmation, PairingQrPayload, PairingReady, PairingRequest, PairingResponse,
+    StaticKeypair,
 };
-use localpass_transport::{ReliableFrameTransport, TcpFrameTransport};
+use localpass_transport::{accept_pairing_session, NoiseSession, DEFAULT_HANDSHAKE_TIMEOUT};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use rand::rngs::OsRng;
@@ -20,8 +21,6 @@ use tokio::task::JoinSet;
 use tokio::time::{timeout_at, Instant};
 use uuid::Uuid;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
-
-use crate::keystore::{protect_local, unprotect_local, write_atomic, PairedPhone, PcKeyStore};
 
 pub const PAIR_TTL_SECS: u64 = 120;
 const PENDING_PAIR_FILENAME: &str = "pending_pair.dat";
@@ -121,8 +120,9 @@ pub fn detect_local_ipv4() -> IpAddr {
 }
 
 /// Renders an SVG QR code string for the given JSON payload.
-pub fn render_qr_svg(qr_json: &str) -> Result<String> {
-    let code = QrCode::new(qr_json.as_bytes()).context("failed to encode QR code")?;
+pub fn render_qr_svg(qr_json: &str) -> Result<String, HelperError> {
+    let code = QrCode::new(qr_json.as_bytes())
+        .map_err(|e| HelperError::Pairing(format!("failed to encode QR code: {e}")))?;
     let image = code
         .render::<svg::Color<'_>>()
         .min_dimensions(220, 220)
@@ -132,7 +132,7 @@ pub fn render_qr_svg(qr_json: &str) -> Result<String> {
     Ok(image)
 }
 
-fn lock_file(data_dir: &Path, filename: &str) -> Result<File> {
+fn lock_file(data_dir: &Path, filename: &str) -> Result<File, HelperError> {
     Ok(File::options()
         .read(true)
         .write(true)
@@ -141,10 +141,10 @@ fn lock_file(data_dir: &Path, filename: &str) -> Result<File> {
         .open(data_dir.join(filename))?)
 }
 
-pub(crate) fn acquire_listener(data_dir: &Path) -> Result<File> {
+pub(crate) fn acquire_listener(data_dir: &Path) -> Result<File, HelperError> {
     let lock = lock_file(data_dir, ".pair-worker.lock")?;
     lock.try_lock()
-        .context("a pairing session is already active")?;
+        .map_err(|_| HelperError::Pairing("a pairing session is already active".into()))?;
     remove_legacy_pending(data_dir)?;
     remove_file_if_exists(&data_dir.join(PAIR_RESULT_FILENAME))?;
     Ok(lock)
@@ -154,29 +154,37 @@ fn read_protected<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
     name: &str,
     aad: &[u8],
-) -> Result<Option<T>> {
+) -> Result<Option<T>, HelperError> {
     let ciphertext = match fs::read(data_dir.join(name)) {
         Ok(ciphertext) => ciphertext,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
     let plaintext = Zeroizing::new(unprotect_local(data_dir, aad, &ciphertext)?);
-    Ok(Some(serde_json::from_slice(&plaintext)?))
+    Ok(Some(
+        serde_json::from_slice(&plaintext).map_err(|e| HelperError::Pairing(e.to_string()))?,
+    ))
 }
 
-fn write_protected<T: Serialize>(data_dir: &Path, name: &str, aad: &[u8], value: &T) -> Result<()> {
-    let plaintext = Zeroizing::new(serde_json::to_vec(value)?);
+fn write_protected<T: Serialize>(
+    data_dir: &Path,
+    name: &str,
+    aad: &[u8],
+    value: &T,
+) -> Result<(), HelperError> {
+    let plaintext =
+        Zeroizing::new(serde_json::to_vec(value).map_err(|e| HelperError::Pairing(e.to_string()))?);
     write_atomic(
         &data_dir.join(name),
         &protect_local(data_dir, aad, &plaintext)?,
     )
 }
 
-pub(crate) fn remove_legacy_pending(data_dir: &Path) -> Result<()> {
+pub(crate) fn remove_legacy_pending(data_dir: &Path) -> Result<(), HelperError> {
     remove_file_if_exists(&data_dir.join("pending_pair.json"))
 }
 
-fn remove_file_if_exists(path: &Path) -> Result<()> {
+fn remove_file_if_exists(path: &Path) -> Result<(), HelperError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -184,15 +192,15 @@ fn remove_file_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-fn save_pending(data_dir: &Path, state: &PendingPair) -> Result<()> {
+fn save_pending(data_dir: &Path, state: &PendingPair) -> Result<(), HelperError> {
     write_protected(data_dir, PENDING_PAIR_FILENAME, PENDING_AAD, state)
 }
 
-fn read_pending(data_dir: &Path) -> Result<Option<PendingPair>> {
+fn read_pending(data_dir: &Path) -> Result<Option<PendingPair>, HelperError> {
     read_protected(data_dir, PENDING_PAIR_FILENAME, PENDING_AAD)
 }
 
-pub(crate) fn read_pair_status(data_dir: &Path) -> Result<Option<PairStatus>> {
+pub(crate) fn read_pair_status(data_dir: &Path) -> Result<Option<PairStatus>, HelperError> {
     if let Some(pending) = read_pending(data_dir)? {
         if now_unix_secs() < pending.status.expires_at {
             return Ok(Some(pending.status));
@@ -208,23 +216,26 @@ pub(crate) fn confirm_pair(
     data_dir: &Path,
     session_id: &str,
     confirmed: bool,
-) -> Result<PairStatus> {
+) -> Result<PairStatus, HelperError> {
     let lock = lock_file(data_dir, ".pair-state.lock")?;
     lock.lock()?;
-    let mut pending = read_pending(data_dir)?.context("no pairing session awaits confirmation")?;
-    ensure!(
-        pending.status.session_id == session_id
-            && pending.status.stage == PairStage::AwaitingSas
-            && now_unix_secs() < pending.status.expires_at,
-        "pairing session is inactive"
-    );
-    ensure!(
-        pending
-            .status
-            .pc_confirmed
-            .is_none_or(|prior| prior == confirmed),
-        "pairing decision already recorded"
-    );
+    let mut pending = read_pending(data_dir)?
+        .ok_or_else(|| HelperError::Pairing("no pairing session awaits confirmation".into()))?;
+    if !(pending.status.session_id == session_id
+        && pending.status.stage == PairStage::AwaitingSas
+        && now_unix_secs() < pending.status.expires_at)
+    {
+        return Err(HelperError::Pairing("pairing session is inactive".into()));
+    }
+    if !pending
+        .status
+        .pc_confirmed
+        .is_none_or(|prior| prior == confirmed)
+    {
+        return Err(HelperError::Pairing(
+            "pairing decision already recorded".into(),
+        ));
+    }
     pending.status.pc_confirmed = Some(confirmed);
     save_pending(data_dir, &pending)?;
     Ok(pending.status)
@@ -254,7 +265,7 @@ pub(crate) fn make_pair_qr(
     store: &PcKeyStore,
     input: &PairWorkerInput,
     listen_addr: String,
-) -> Result<StartPairOutcome> {
+) -> Result<StartPairOutcome, HelperError> {
     let qr = PairingQrPayload::new(
         store.pc_id(),
         store.pc_name(),
@@ -279,7 +290,7 @@ pub(crate) fn init_pair_status(
     data_dir: &Path,
     input: &PairWorkerInput,
     listen_addr: String,
-) -> Result<PairStatus> {
+) -> Result<PairStatus, HelperError> {
     let status = PairStatus {
         session_id: input.session_id.clone(),
         expires_at: input.expires_at,
@@ -308,7 +319,7 @@ pub(crate) async fn run_pairing_listener(
     mut status: PairStatus,
     store: Arc<Mutex<PcKeyStore>>,
     _listener_lock: File,
-) -> Result<()> {
+) -> Result<(), HelperError> {
     let remaining = input.expires_at.saturating_sub(now_unix_secs());
     let deadline = Instant::now() + Duration::from_secs(remaining);
     let negotiated = timeout_at(
@@ -317,11 +328,11 @@ pub(crate) async fn run_pairing_listener(
     )
     .await;
     let result = match negotiated {
-        Ok(Ok((mut transport, mut noise, phone))) => {
-            complete_pairing(&store, &mut transport, &mut noise, phone, deadline).await
+        Ok(Ok((mut session, phone))) => {
+            complete_pairing(&store, &mut session, phone, deadline).await
         }
         Ok(Err(error)) => Err(error),
-        Err(error) => Err(error).context("pairing confirmation expired"),
+        Err(_) => Err(HelperError::Pairing("pairing confirmation expired".into())),
     };
     status.stage = if result.is_ok() {
         PairStage::Paired
@@ -345,30 +356,30 @@ async fn agree_session(
     token: &[u8; 16],
     status: &mut PairStatus,
     store: &Mutex<PcKeyStore>,
-) -> Result<(TcpFrameTransport, NoiseTransport, PairedPhone)> {
+) -> Result<(NoiseSession, PairedPhone), HelperError> {
     let mut connections = JoinSet::new();
     let pc_kp = {
         let guard = store.lock().await;
         StaticKeypair::from_bytes(*guard.pc_priv(), *guard.pc_pub())
     };
-    let (mut transport, mut noise, request, phone_pub) = loop {
+    let (mut session, request, phone_pub) = loop {
         tokio::select! {
             conn = listener.accept(), if connections.len() < 4 => {
                 let (stream, _) = conn?;
                 let pc_kp = StaticKeypair::from_bytes(*pc_kp.private_bytes(), *pc_kp.public_bytes());
                 let token = Zeroizing::new(*token);
                 connections.spawn(async move {
-                    tokio::time::timeout(Duration::from_secs(5), open_pair_connection(stream, &pc_kp, &token)).await
+                    open_pair_connection(stream, &pc_kp, &token).await
                 });
             }
             outcome = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Ok(Ok(Ok(candidate)))) = outcome {
-                    let (_, _, request, phone_pub) = &candidate;
+                if let Some(Ok(Ok(candidate))) = outcome {
+                    let (_, request, phone_pub) = &candidate;
                     let conflict = store.lock().await.devices().iter().any(|device| device.phone_id == request.phone_id
                         && device.phone_pub_bytes().ok().as_ref() != Some(phone_pub));
                     if conflict {
-                        let (mut transport, mut noise, _, _) = candidate;
-                        send_pair_response(&mut transport, &mut noise, PairingResponse::reject("phone ID already belongs to another key")).await?;
+                        let (mut session, _, _) = candidate;
+                        send_pair_response(&mut session, PairingResponse::reject("phone ID already belongs to another key")).await?;
                         continue;
                     }
                     break candidate;
@@ -378,7 +389,7 @@ async fn agree_session(
     };
     connections.abort_all();
     status.stage = PairStage::AwaitingSas;
-    status.sas = Some(noise.sas());
+    status.sas = Some(session.sas());
     status.phone_id = Some(request.phone_id.clone());
     status.phone_name = Some(request.phone_name.clone());
     save_pending(
@@ -388,38 +399,39 @@ async fn agree_session(
             phone_pub: Some(phone_pub),
         },
     )?;
-    transport
-        .send_frame(&noise.encrypt(&PairingReady::PairReady.to_cbor()?)?)
+    session
+        .send_encrypted(&PairingReady::PairReady.to_cbor()?)
         .await?;
 
     let phone = async {
-        let confirmation = noise.decrypt(&transport.recv_frame().await?)?;
+        let confirmation = session.recv_encrypted().await?;
         let PairingConfirmation::PairConfirm { confirmed } =
             PairingConfirmation::from_cbor(&confirmation)?;
-        ensure!(confirmed, "phone rejected the pairing SAS");
-        Ok::<_, anyhow::Error>(())
+        if !confirmed {
+            return Err(HelperError::Pairing(
+                "phone rejected the pairing SAS".into(),
+            ));
+        }
+        Ok::<_, HelperError>(())
     };
     let pc = async {
         loop {
-            let pending = read_pending(data_dir)?.context("pairing session ended")?;
-            ensure!(
-                pending.status.session_id == status.session_id,
-                "pairing session replaced"
-            );
+            let pending = read_pending(data_dir)?
+                .ok_or_else(|| HelperError::Pairing("pairing session ended".into()))?;
+            if pending.status.session_id != status.session_id {
+                return Err(HelperError::Pairing("pairing session replaced".into()));
+            }
             match pending.status.pc_confirmed {
                 Some(true) => return Ok(()),
-                Some(false) => return Err(anyhow!("PC rejected the pairing SAS")),
+                Some(false) => {
+                    return Err(HelperError::Pairing("PC rejected the pairing SAS".into()))
+                }
                 None => tokio::time::sleep(Duration::from_millis(100)).await,
             }
         }
     };
     if let Err(error) = tokio::try_join!(phone, pc) {
-        let _ = send_pair_response(
-            &mut transport,
-            &mut noise,
-            PairingResponse::reject(error.to_string()),
-        )
-        .await;
+        let _ = send_pair_response(&mut session, PairingResponse::reject(error.to_string())).await;
         return Err(error);
     }
     let phone = PairedPhone::new(
@@ -428,33 +440,34 @@ async fn agree_session(
         &phone_pub,
         None,
     );
-    Ok((transport, noise, phone))
+    Ok((session, phone))
 }
 
 async fn complete_pairing(
     store: &Mutex<PcKeyStore>,
-    transport: &mut TcpFrameTransport,
-    noise: &mut NoiseTransport,
+    session: &mut NoiseSession,
     phone: PairedPhone,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<(), HelperError> {
     let mut store = store.lock().await;
-    ensure!(Instant::now() < deadline, "pairing confirmation expired");
+    if Instant::now() >= deadline {
+        return Err(HelperError::Pairing("pairing confirmation expired".into()));
+    }
     let previous = store.commit_pairing(phone.clone())?;
     let write_result = async {
-        ensure!(Instant::now() < deadline, "pairing confirmation expired");
+        if Instant::now() >= deadline {
+            return Err(HelperError::Pairing("pairing confirmation expired".into()));
+        }
         timeout_at(
             deadline,
-            send_pair_response(transport, noise, PairingResponse::accept()),
+            send_pair_response(session, PairingResponse::accept()),
         )
         .await
-        .context("final pairing response timed out")?
+        .map_err(|_| HelperError::Pairing("final pairing response timed out".into()))?
     }
     .await;
     if let Err(error) = write_result {
-        store
-            .roll_back_pairing(&phone, previous)
-            .context("unable to roll back incomplete pairing")?;
+        store.roll_back_pairing(&phone, previous)?;
         return Err(error);
     }
     Ok(())
@@ -464,48 +477,36 @@ async fn open_pair_connection(
     stream: tokio::net::TcpStream,
     pc_kp: &StaticKeypair,
     expected_token: &[u8; 16],
-) -> Result<(TcpFrameTransport, NoiseTransport, PairingRequest, [u8; 32])> {
-    let mut transport = TcpFrameTransport::from_stream(stream);
-    ensure!(
-        transport.recv_demux().await? == SessionKind::Pairing,
-        "unexpected session kind"
-    );
-    let mut hs = NoiseHandshake::new_pairing_responder(pc_kp)?;
-    hs.read_message(&transport.recv_frame().await?)?;
-    transport.send_frame(&hs.write_message(b"")?).await?;
-    let mut noise = hs.into_transport()?;
-    let phone_pub = noise
-        .remote_static()
-        .context("missing Noise_IK remote key")?;
-    let req_bytes = Zeroizing::new(noise.decrypt(&transport.recv_frame().await?)?);
+) -> Result<(NoiseSession, PairingRequest, [u8; 32]), HelperError> {
+    let mut session = accept_pairing_session(stream, pc_kp, DEFAULT_HANDSHAKE_TIMEOUT).await?;
+    let phone_pub = session.remote_static();
+    let req_bytes = tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, session.recv_encrypted())
+        .await
+        .map_err(|_| HelperError::Pairing("pairing request timed out".into()))??;
     let req = PairingRequest::from_cbor(&req_bytes)?;
     if !ct_eq(&req.token, expected_token) {
         send_pair_response(
-            &mut transport,
-            &mut noise,
+            &mut session,
             PairingResponse::reject("invalid pairing token"),
         )
         .await?;
-        return Err(anyhow!("invalid pairing token"));
+        return Err(HelperError::Pairing("invalid pairing token".into()));
     }
-    ensure!(
-        !req.phone_id.is_empty()
-            && req.phone_id.len() <= 128
-            && !req.phone_name.is_empty()
-            && req.phone_name.chars().count() <= 64,
-        "invalid phone identity"
-    );
-    Ok((transport, noise, req, phone_pub))
+    if req.phone_id.is_empty()
+        || req.phone_id.len() > 128
+        || req.phone_name.is_empty()
+        || req.phone_name.chars().count() > 64
+    {
+        return Err(HelperError::Pairing("invalid phone identity".into()));
+    }
+    Ok((session, req, phone_pub))
 }
 
 async fn send_pair_response(
-    transport: &mut TcpFrameTransport,
-    noise: &mut NoiseTransport,
+    session: &mut NoiseSession,
     response: PairingResponse,
-) -> Result<()> {
-    transport
-        .send_frame(&noise.encrypt(&response.to_cbor()?)?)
-        .await?;
+) -> Result<(), HelperError> {
+    session.send_encrypted(&response.to_cbor()?).await?;
     Ok(())
 }
 
