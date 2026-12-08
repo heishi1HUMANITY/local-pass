@@ -84,7 +84,7 @@ struct RawAndroidIndexEntry {
 
 mod optional_bytes_serde {
     use serde::de::{Error as DeError, Visitor};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
     use std::fmt;
 
     pub fn serialize<S>(bytes: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
@@ -101,25 +101,36 @@ mod optional_bytes_serde {
     where
         D: Deserializer<'de>,
     {
-        struct BytesVisitor;
-        impl<'de> Visitor<'de> for BytesVisitor {
-            type Value = Vec<u8>;
+        struct OptBytesVisitor;
+        impl<'de> Visitor<'de> for OptBytesVisitor {
+            type Value = Option<Vec<u8>>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a CBOR byte string")
+                f.write_str("an optional CBOR byte string")
             }
-            fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<Self::Value, E> {
-                Ok(v.to_vec())
+            fn visit_none<E: DeError>(self) -> Result<Self::Value, E> {
+                Ok(None)
             }
-            fn visit_byte_buf<E: DeError>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-                Ok(v)
+            fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                struct BytesVisitor;
+                impl<'de> Visitor<'de> for BytesVisitor {
+                    type Value = Vec<u8>;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a CBOR byte string")
+                    }
+                    fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<Self::Value, E> {
+                        Ok(v.to_vec())
+                    }
+                    fn visit_byte_buf<E: DeError>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                        Ok(v)
+                    }
+                }
+                d.deserialize_bytes(BytesVisitor).map(Some)
             }
         }
-        #[derive(Deserialize)]
-        struct Wrapped(#[serde(deserialize_with = "deserialize_bytes")] Vec<u8>);
-        fn deserialize_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-            d.deserialize_bytes(BytesVisitor)
-        }
-        Option::<Wrapped>::deserialize(deserializer).map(|opt| opt.map(|w| w.0))
+        deserializer.deserialize_option(OptBytesVisitor)
     }
 }
 
