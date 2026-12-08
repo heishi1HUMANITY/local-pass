@@ -309,6 +309,81 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
     "Keep crates/extension-wasm dependent only on localpass-core without async or downstream dependencies."
   );
 
+  // Enforce shared NoiseSession/EndpointResolver usage and typed domain errors in pc-helper & phone-sim.
+  for (const crateName of ["pc-helper", "phone-sim"]) {
+    const srcDir = path.join(root, "crates", crateName, "src");
+    for (const file of walkFiles(srcDir, [".rs"])) {
+      const rel = path.relative(root, file).replace(/\\/g, "/");
+      const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
+      scanLines(
+        addViolation,
+        file,
+        prod,
+        [
+          {
+            regex: /\bNoiseHandshake::(?:new_|accept_session_from_known)/,
+            message: `${crateName} production code must use localpass_transport NoiseSession/EndpointResolver helpers instead of direct NoiseHandshake.`,
+          },
+        ],
+        "LP-ARCH-001",
+        "Route Noise_IK/Noise_KK handshakes through crates/localpass-transport/src/session.rs and resolver.rs."
+      );
+      const isEntrypoint =
+        rel.endsWith("/main.rs") || rel.endsWith("/bin/export_ts_types.rs");
+      if (!isEntrypoint) {
+        scanLines(
+          addViolation,
+          file,
+          prod,
+          [
+            {
+              regex: /\banyhow\b/,
+              message: `${crateName} library modules must use typed domain errors (HelperError/PhoneError) instead of anyhow.`,
+            },
+          ],
+          "LP-ARCH-001",
+          "Return typed HelperError or PhoneError variants from library modules."
+        );
+      }
+    }
+  }
+
+  const transportSrcDir = path.join(root, "crates", "localpass-transport", "src");
+  for (const file of walkFiles(transportSrcDir, [".rs"])) {
+    const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
+    scanLines(
+      addViolation,
+      file,
+      prod,
+      [
+        {
+          regex: /\banyhow\b/,
+          message: "localpass-transport library modules must use TransportError/ProtocolError instead of anyhow.",
+        },
+      ],
+      "LP-ARCH-001",
+      "Return TransportError or ProtocolError from crates/localpass-transport."
+    );
+  }
+
+  const phoneSimMain = path.join(root, "crates", "phone-sim", "src", "main.rs");
+  if (fs.existsSync(phoneSimMain)) {
+    const prod = stripRustTestSection(fs.readFileSync(phoneSimMain, "utf8"));
+    scanLines(
+      addViolation,
+      phoneSimMain,
+      prod,
+      [
+        {
+          regex: /\b(?:secret|totp|passphrase|recovery_key)\s*:\s*(?:Option<\s*)?String\b/,
+          message: "phone-sim CLI must not accept string-valued secret/totp/passphrase/recovery_key arguments in argv.",
+        },
+      ],
+      "LP-ARCH-001",
+      "Read CLI secrets from stdin or interactive prompt (using bool flags like --with-totp / --with-passphrase)."
+    );
+  }
+
   return violations;
 }
 

@@ -1,13 +1,17 @@
-use anyhow::{anyhow, Context, Result};
 use localpass_core::{
-    NoiseHandshake, PairingConfirmation, PairingQrPayload, PairingReady, PairingRequest,
-    PairingResponse, SessionKind,
+    PairingConfirmation, PairingQrPayload, PairingReady, PairingRequest, PairingResponse,
 };
-use localpass_transport::{parse_local_endpoint, ReliableFrameTransport, TcpFrameTransport};
+use localpass_transport::{
+    open_pairing_session, parse_local_endpoint, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+};
+use std::collections::HashSet;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
+use crate::error::PhoneError;
 use crate::state::PhoneState;
 
 #[derive(Debug, Clone)]
@@ -18,30 +22,30 @@ pub struct PairResult {
     pub endpoint: String,
 }
 
-pub fn load_qr_json(qr_json_or_file: &str) -> Result<String> {
+pub fn load_qr_json(qr_json_or_file: &str) -> Result<Zeroizing<String>, PhoneError> {
     let trimmed = qr_json_or_file.trim();
     if trimmed.starts_with('{') {
-        return Ok(trimmed.to_string());
+        return Ok(Zeroizing::new(trimmed.to_string()));
     }
     let path = Path::new(trimmed);
     if path.exists() {
-        return fs::read_to_string(path)
-            .with_context(|| format!("failed reading QR file {}", path.display()));
+        return Ok(Zeroizing::new(fs::read_to_string(path)?));
     }
-    Err(anyhow!(
+    Err(PhoneError::InvalidQrInput(format!(
         "QR argument is neither JSON nor an existing file: {}",
         qr_json_or_file
-    ))
+    )))
 }
 
 pub async fn pair_with_pc(
     state: &mut PhoneState,
     qr_json_or_file: &str,
     endpoint_override: Option<&str>,
-    confirm_sas: impl FnOnce(&str) -> Result<bool>,
-) -> Result<PairResult> {
+    confirm_sas: impl FnOnce(&str) -> Result<bool, PhoneError>,
+) -> Result<PairResult, PhoneError> {
     let json = load_qr_json(qr_json_or_file)?;
     let qr = PairingQrPayload::from_json(&json)?;
+    drop(json);
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -52,66 +56,93 @@ pub async fn pair_with_pc(
         .iter()
         .find(|pc| pc.pc_id == validated.pc_id)
     {
-        anyhow::ensure!(
-            existing.pc_pub_bytes()? == validated.pc_pub,
-            "PC ID already belongs to another key; remove it before pairing again"
-        );
+        if existing.pc_pub_bytes()? != validated.pc_pub {
+            return Err(PhoneError::PairingKeyConflict);
+        }
     }
 
-    let endpoint = endpoint_override
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| validated.endpoints[0].clone());
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(override_ep) = endpoint_override {
+        let addr = parse_local_endpoint(override_ep).ok_or_else(|| {
+            PhoneError::InvalidQrInput(
+                "pairing endpoint must be a local IP address and port".into(),
+            )
+        })?;
+        candidates.push(addr);
+    } else {
+        for raw in &validated.endpoints {
+            if let Some(addr) = parse_local_endpoint(raw) {
+                if seen.insert(addr) {
+                    candidates.push(addr);
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(PhoneError::PairingUnreachable);
+    }
 
-    let addr = parse_local_endpoint(&endpoint)
-        .context("pairing endpoint must be a local IP address and port")?;
-    let mut transport = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        TcpFrameTransport::connect(addr),
-    )
-    .await?
-    .with_context(|| format!("failed to connect to PC pairing endpoint {}", endpoint))?;
-    transport.send_demux(SessionKind::Pairing).await?;
-
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(validated.exp.saturating_sub(now_secs));
     let phone_kp = state.keypair();
-    let mut hs = NoiseHandshake::new_pairing_initiator(&phone_kp, &validated.pc_pub)?;
-    let msg1 = hs.write_message(b"")?;
-    transport.send_frame(&msg1).await?;
-
-    let msg2 = transport.recv_frame().await?;
-    hs.read_message(&msg2)?;
-
-    let mut noise = hs.into_transport()?;
-    let sas = noise.sas();
+    let mut session = None;
+    for addr in candidates {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let connect_timeout = DEFAULT_CONNECT_TIMEOUT.min(remaining);
+        let handshake_timeout = DEFAULT_HANDSHAKE_TIMEOUT.min(remaining);
+        if let Ok(opened) = open_pairing_session(
+            addr,
+            &phone_kp,
+            &validated.pc_pub,
+            connect_timeout,
+            handshake_timeout,
+        )
+        .await
+        {
+            session = Some(opened);
+            break;
+        }
+    }
+    let mut session = session.ok_or(PhoneError::PairingUnreachable)?;
+    let connected_endpoint = session.endpoint().to_string();
+    let sas = session.sas();
 
     let req = PairingRequest::new(validated.token, &state.phone_id, &state.phone_name);
-    let req_cbor = req.to_cbor()?;
-    let req_ct = noise.encrypt(&req_cbor)?;
-    transport.send_frame(&req_ct).await?;
+    let req_cbor = Zeroizing::new(req.to_cbor()?);
+    session.send_encrypted(&req_cbor).await?;
+    drop(req_cbor);
 
-    let deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(validated.exp.saturating_sub(now_secs));
-    let ready = tokio::time::timeout_at(deadline, transport.recv_frame()).await??;
-    let ready = noise.decrypt(&ready)?;
+    let ready = tokio::time::timeout_at(deadline, session.recv_encrypted())
+        .await
+        .map_err(|_| PhoneError::PairingRejected("pairing ready timed out".into()))??;
     if PairingReady::from_cbor(&ready).is_err() {
         let rejected = PairingResponse::from_cbor(&ready)?;
-        anyhow::bail!(
-            "PC rejected pairing: {}",
-            rejected.error.unwrap_or_default()
-        );
+        return Err(PhoneError::PairingRejected(
+            rejected.error.unwrap_or_default(),
+        ));
     }
     let confirmed = confirm_sas(&sas)?;
     let confirmation = PairingConfirmation::PairConfirm { confirmed }.to_cbor()?;
-    transport.send_frame(&noise.encrypt(&confirmation)?).await?;
-    anyhow::ensure!(confirmed, "phone rejected the pairing SAS");
-    let res_ct = tokio::time::timeout_at(deadline, transport.recv_frame()).await??;
-    let res_cbor = noise.decrypt(&res_ct)?;
-    let _ = transport.close().await;
+    session.send_encrypted(&confirmation).await?;
+    if !confirmed {
+        let _ = session.close().await;
+        return Err(PhoneError::PairingSasRejected);
+    }
+    let res_cbor = tokio::time::timeout_at(deadline, session.recv_encrypted())
+        .await
+        .map_err(|_| PhoneError::PairingRejected("pairing response timed out".into()))??;
+    let _ = session.close().await;
 
     let res = PairingResponse::from_cbor(&res_cbor)?;
     if !res.accepted {
-        return Err(anyhow!(
-            "PC rejected pairing: {}",
-            res.error.unwrap_or_else(|| "unknown reason".into())
+        return Err(PhoneError::PairingRejected(
+            res.error.unwrap_or_else(|| "unknown reason".into()),
         ));
     }
 
@@ -125,6 +156,6 @@ pub async fn pair_with_pc(
         pc_id: validated.pc_id.clone(),
         pc_name: validated.pc_name.clone(),
         sas,
-        endpoint,
+        endpoint: connected_endpoint,
     })
 }

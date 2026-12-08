@@ -1,4 +1,3 @@
-use anyhow::{ensure, Context, Result};
 use localpass_core::ct_eq;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -8,8 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Semaphore};
 use uuid::Uuid;
+
+use crate::error::PhoneError;
+
+pub const MAX_APPROVAL_UI_CONNECTIONS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +40,7 @@ pub struct PendingApprovalInput {
     pub action: String,
     pub idn_warning: bool,
     pub raw_host: String,
+    pub username: Option<String>,
     pub accounts: Vec<AccountChoice>,
 }
 
@@ -49,6 +53,8 @@ pub struct PendingApprovalView {
     pub action: String,
     pub idn_warning: bool,
     pub raw_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     pub accounts: Vec<AccountChoice>,
 }
 
@@ -88,6 +94,7 @@ impl ApprovalQueue {
                 action: input.action,
                 idn_warning: input.idn_warning,
                 raw_host: input.raw_host,
+                username: input.username,
                 accounts: input.accounts,
             },
             tx,
@@ -136,26 +143,33 @@ impl ApprovalQueue {
 pub async fn start_approval_ui_server(
     bind_addr: SocketAddr,
     queue: ApprovalQueue,
-) -> Result<SocketAddr> {
-    ensure!(
-        bind_addr.ip().is_loopback(),
-        "Approval UI must bind to a loopback address"
-    );
+) -> Result<SocketAddr, PhoneError> {
+    if !bind_addr.ip().is_loopback() {
+        return Err(PhoneError::ApprovalUi(
+            "Approval UI must bind to a loopback address".into(),
+        ));
+    }
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let host = Arc::<str>::from(local_addr.to_string());
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     let csrf = Arc::<str>::from(format!("{:032x}", u128::from_be_bytes(nonce)));
+    let permits = Arc::new(Semaphore::new(MAX_APPROVAL_UI_CONNECTIONS));
 
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let q = queue.clone();
                     let host = Arc::clone(&host);
                     let csrf = Arc::clone(&csrf);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
                             handle_http_conn(stream, q, &host, &csrf),
@@ -181,40 +195,48 @@ async fn handle_http_conn(
     queue: ApprovalQueue,
     expected_host: &str,
     csrf: &str,
-) -> Result<()> {
+) -> Result<(), PhoneError> {
     let mut reader = BufReader::new(&mut stream);
     let mut headers = Vec::new();
     {
         let mut limited = (&mut reader).take(MAX_HTTP_SECTION as u64);
         loop {
             let start = headers.len();
-            ensure!(
-                limited.read_until(b'\n', &mut headers).await? != 0,
-                "Incomplete HTTP headers"
-            );
-            ensure!(headers.ends_with(b"\r\n"), "Invalid HTTP header line");
+            if limited.read_until(b'\n', &mut headers).await? == 0 {
+                return Err(PhoneError::ApprovalUi("Incomplete HTTP headers".into()));
+            }
+            if !headers.ends_with(b"\r\n") {
+                return Err(PhoneError::ApprovalUi("Invalid HTTP header line".into()));
+            }
             if headers.len() - start == 2 {
                 break;
             }
         }
     }
-    let mut lines = std::str::from_utf8(&headers)?.split("\r\n");
+    let mut lines = std::str::from_utf8(&headers)
+        .map_err(|e| PhoneError::ApprovalUi(e.to_string()))?
+        .split("\r\n");
     let mut request = lines.next().unwrap_or_default().split_whitespace();
-    let method = request.next().context("Missing HTTP method")?;
-    let path = request.next().context("Missing HTTP path")?;
-    ensure!(
-        request.next() == Some("HTTP/1.1") && request.next().is_none(),
-        "Invalid HTTP request line"
-    );
+    let method = request
+        .next()
+        .ok_or_else(|| PhoneError::ApprovalUi("Missing HTTP method".into()))?;
+    let path = request
+        .next()
+        .ok_or_else(|| PhoneError::ApprovalUi("Missing HTTP path".into()))?;
+    if request.next() != Some("HTTP/1.1") || request.next().is_some() {
+        return Err(PhoneError::ApprovalUi("Invalid HTTP request line".into()));
+    }
     let mut fields = HashMap::new();
     for line in lines.take_while(|line| !line.is_empty()) {
-        let (name, value) = line.split_once(':').context("Invalid HTTP header")?;
-        ensure!(
-            fields
-                .insert(name.to_ascii_lowercase(), value.trim())
-                .is_none(),
-            "Duplicate HTTP header"
-        );
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| PhoneError::ApprovalUi("Invalid HTTP header".into()))?;
+        if fields
+            .insert(name.to_ascii_lowercase(), value.trim())
+            .is_some()
+        {
+            return Err(PhoneError::ApprovalUi("Duplicate HTTP header".into()));
+        }
     }
     let same_site = fields
         .get("sec-fetch-site")
@@ -222,13 +244,15 @@ async fn handle_http_conn(
     if fields.get("host").copied() != Some(expected_host) || (method == "POST" && !same_site) {
         return write_http(&mut stream, "403 Forbidden", "text/plain", b"Forbidden").await;
     }
-    ensure!(
-        !fields.contains_key("transfer-encoding"),
-        "Transfer-Encoding is unsupported"
-    );
-    let body_len = fields
-        .get("content-length")
-        .map_or(Ok(0), |len| len.parse::<usize>())?;
+    if fields.contains_key("transfer-encoding") {
+        return Err(PhoneError::ApprovalUi(
+            "Transfer-Encoding is unsupported".into(),
+        ));
+    }
+    let body_len = fields.get("content-length").map_or(Ok(0), |len| {
+        len.parse::<usize>()
+            .map_err(|e| PhoneError::ApprovalUi(e.to_string()))
+    })?;
     if body_len > MAX_HTTP_SECTION {
         return write_http(
             &mut stream,
@@ -240,7 +264,7 @@ async fn handle_http_conn(
     }
     let mut body = vec![0; body_len];
     reader.read_exact(&mut body).await?;
-    let body = std::str::from_utf8(&body)?;
+    let body = std::str::from_utf8(&body).map_err(|e| PhoneError::ApprovalUi(e.to_string()))?;
     let matches_csrf =
         |value: Option<&str>| value.is_some_and(|value| ct_eq(value.as_bytes(), csrf.as_bytes()));
 
@@ -258,7 +282,8 @@ async fn handle_http_conn(
         }
         ("GET", "/api/pending") => {
             let pending = queue.list().await;
-            let json = serde_json::to_string(&pending)?;
+            let json = serde_json::to_string(&pending)
+                .map_err(|e| PhoneError::ApprovalUi(e.to_string()))?;
             write_http(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
         }
         ("POST", "/decision") => {
@@ -351,7 +376,7 @@ async fn write_http(
     status: &str,
     content_type: &str,
     body: &[u8],
-) -> Result<()> {
+) -> Result<(), PhoneError> {
     let header = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,
@@ -446,12 +471,23 @@ fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
                 }
                 account_controls.push_str("</fieldset>");
             }
+            let username_row = item
+                .username
+                .as_deref()
+                .map(|user| {
+                    format!(
+                        "<div class=\"row\"><span class=\"label\">Account:</span> <code>{}</code></div>",
+                        html_escape(user)
+                    )
+                })
+                .unwrap_or_default();
             cards.push_str(&format!(
                 r#"<div class="card">
   {warning_banner}
   <div class="row"><span class="label">PC:</span> <strong>{pc}</strong></div>
   <div class="row"><span class="label">Origin:</span> <code>{origin}</code></div>
   <div class="row"><span class="label">Top-Level:</span> <code>{top}</code></div>
+  {username_row}
   <div class="row"><span class="label">Action:</span> <span>{action}</span></div>
   <form method="POST" action="/decision" class="actions">
     <input type="hidden" name="csrf" value="{csrf}" />
@@ -465,6 +501,7 @@ fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
                 pc = html_escape(&item.pc_name),
                 origin = html_escape(&item.origin),
                 top = html_escape(&item.top_level_origin),
+                username_row = username_row,
                 action = html_escape(&item.action),
                 id = html_escape(&item.id),
             ));

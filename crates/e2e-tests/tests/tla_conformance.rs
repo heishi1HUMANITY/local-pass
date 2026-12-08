@@ -119,7 +119,11 @@ struct PairedHarness {
     endpoint: String,
 }
 
-async fn setup_paired_harness(entries: Vec<NewVaultEntry>, auto_approve: bool) -> PairedHarness {
+async fn setup_paired_harness(
+    entries: Vec<NewVaultEntry>,
+    auto_approve: bool,
+    auto_deny: bool,
+) -> PairedHarness {
     let pc_dir = TempDir::new().expect("pc tempdir");
     let phone_dir = TempDir::new().expect("phone tempdir");
     let pc_svc = PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess)
@@ -177,7 +181,7 @@ async fn setup_paired_harness(entries: Vec<NewVaultEntry>, auto_approve: bool) -
             enable_mdns: false,
             allow_dev_localhost: false,
             auto_approve,
-            auto_deny: false,
+            auto_deny,
         },
     )
     .await
@@ -228,6 +232,7 @@ async fn pilot_feat02_autofill_approval_and_delivery_traces() {
             totp_secret: None,
         }],
         true,
+        false,
     )
     .await;
 
@@ -362,6 +367,7 @@ async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
             secret: "synth-val-1".to_string(),
             totp_secret: None,
         }],
+        false,
         false,
     )
     .await;
@@ -510,6 +516,7 @@ async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
             totp_secret: None,
         }],
         true,
+        false,
     )
     .await;
 
@@ -720,6 +727,7 @@ async fn pilot_feat03_origin_mismatch_and_replay_rejection() {
             totp_secret: None,
         }],
         false,
+        true,
     )
     .await;
 

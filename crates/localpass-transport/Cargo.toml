@@ -7,9 +7,11 @@ publish = false
 
 [dependencies]
 localpass-core = { path = "../localpass-core" }
-tokio = { version = "1", default-features = false, features = ["net", "io-util", "rt"] }
+tokio = { version = "1", default-features = false, features = ["net", "io-util", "rt", "time"] }
 mdns-sd.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "rt"] }

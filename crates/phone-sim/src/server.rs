@@ -1,22 +1,28 @@
-use anyhow::{anyhow, Result};
+use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
 use localpass_core::{
-    Credential, FillAction, FillRequest, FillResponse, FillStatus, NoiseHandshake, OriginValidator,
-    ProtocolError, ReplayGuard, SessionKind, MAX_CREDENTIAL_TTL_MS,
+    Credential, FillAction, FillRequest, FillResponse, FillStatus, OriginValidator, ReplayGuard,
+    SessionKind, MAX_CREDENTIAL_TTL_MS,
 };
 use localpass_transport::{
-    MdnsAdvertiser, MdnsDiscovery, ReliableFrameTransport, TcpFrameTransport,
+    complete_kk_session, MdnsAdvertiser, MdnsDiscovery, NoiseSession, TcpFrameTransport,
+    DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::approval_ui::{
     start_approval_ui_server, AccountChoice, ApprovalDecision, ApprovalQueue, ApprovalSelection,
     PendingApprovalInput,
+};
+use crate::error::PhoneError;
+use crate::save::{
+    handle_admit_command, handle_control_command, handle_quote_command, SaveCoordinator,
 };
 use crate::state::PhoneState;
 
@@ -40,11 +46,21 @@ pub struct ServeConfig {
 pub struct RunningPhoneServer {
     pub listen_addr: SocketAddr,
     pub ui_addr: Option<SocketAddr>,
+    state: Arc<Mutex<PhoneState>>,
+    save_coordinator: Arc<Mutex<SaveCoordinator>>,
     _mdns: Option<MdnsAdvertiser>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl RunningPhoneServer {
+    pub fn state(&self) -> &Arc<Mutex<PhoneState>> {
+        &self.state
+    }
+
+    pub fn save_coordinator(&self) -> &Arc<Mutex<SaveCoordinator>> {
+        &self.save_coordinator
+    }
+
     pub fn abort(self) {
         self.task.abort();
     }
@@ -53,7 +69,7 @@ impl RunningPhoneServer {
 pub async fn start_phone_server(
     state: PhoneState,
     config: ServeConfig,
-) -> Result<RunningPhoneServer> {
+) -> Result<RunningPhoneServer, PhoneError> {
     let listener = TcpListener::bind(config.bind_addr).await?;
     let listen_addr = listener.local_addr()?;
 
@@ -79,23 +95,44 @@ pub async fn start_phone_server(
 
     let shared_state = Arc::new(Mutex::new(state));
     let replay_guard = Arc::new(Mutex::new(ReplayGuard::default()));
+    let save_coordinator = Arc::new(Mutex::new(SaveCoordinator::new()));
+    let session_counter = Arc::new(AtomicU64::new(1));
     let allow_dev_localhost = config.allow_dev_localhost;
 
-    let permits = Arc::new(Semaphore::new(8));
+    // Separate save semaphore so 4 armed save sessions leave 8 slots for fill.
+    let total_permits = Arc::new(Semaphore::new(12));
+    let save_permits = Arc::new(Semaphore::new(4));
+
+    let state_for_loop = Arc::clone(&shared_state);
+    let coord_for_loop = Arc::clone(&save_coordinator);
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _peer)) => {
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                Ok((stream, peer)) => {
+                    let Ok(permit) = total_permits.clone().try_acquire_owned() else {
+                        drop(stream);
                         continue;
                     };
-                    let st = Arc::clone(&shared_state);
+                    let st = Arc::clone(&state_for_loop);
                     let rg = Arc::clone(&replay_guard);
+                    let sc = Arc::clone(&coord_for_loop);
+                    let sp = Arc::clone(&save_permits);
+                    let sc_ctr = Arc::clone(&session_counter);
                     let mode = approval_mode.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(err) =
-                            handle_fill_connection(stream, st, rg, mode, allow_dev_localhost).await
+                        if let Err(err) = handle_client_connection(
+                            stream,
+                            peer,
+                            st,
+                            rg,
+                            sc,
+                            sp,
+                            sc_ctr,
+                            mode,
+                            allow_dev_localhost,
+                        )
+                        .await
                         {
                             tracing::warn!("phone-sim session error: {}", err);
                         }
@@ -112,85 +149,413 @@ pub async fn start_phone_server(
     Ok(RunningPhoneServer {
         listen_addr,
         ui_addr,
+        state: shared_state,
+        save_coordinator,
         _mdns: mdns,
         task,
     })
 }
 
-async fn handle_fill_connection(
+#[allow(clippy::too_many_arguments)]
+async fn handle_client_connection(
     stream: TcpStream,
+    peer: SocketAddr,
     state: Arc<Mutex<PhoneState>>,
     replay_guard: Arc<Mutex<ReplayGuard>>,
+    save_coordinator: Arc<Mutex<SaveCoordinator>>,
+    save_permits: Arc<Semaphore>,
+    session_counter: Arc<AtomicU64>,
     approval_mode: ApprovalMode,
     allow_dev_localhost: bool,
-) -> Result<()> {
+) -> Result<(), PhoneError> {
+    let _ = stream.set_nodelay(true);
     let mut transport = TcpFrameTransport::from_stream(stream);
-    let (mut noise, req, pc_name) = timeout(Duration::from_secs(10), async {
-        let kind = transport.recv_demux().await?;
-        if kind != SessionKind::Session {
+    let kind = match timeout(Duration::from_secs(5), transport.recv_demux()).await {
+        Ok(Ok(kind)) => kind,
+        Ok(Err(err)) => {
             let _ = transport.close().await;
-            return Err(anyhow!("unexpected session kind: {:?}", kind));
+            return Err(err.into());
         }
+        Err(_) => {
+            let _ = transport.close().await;
+            return Err(PhoneError::Transport(
+                localpass_transport::TransportError::HandshakeTimeout { timeout_ms: 5_000 },
+            ));
+        }
+    };
 
-        let (phone_kp, known_pcs) = {
-            let guard = state.lock().await;
-            let mut pubs = Vec::with_capacity(guard.paired_pcs.len());
-            for pc in &guard.paired_pcs {
-                if let Ok(pk) = pc.pc_pub_bytes() {
-                    pubs.push((pk, pc.pc_name.clone()));
-                }
-            }
-            (guard.keypair(), pubs)
+    if kind != SessionKind::Session && kind != SessionKind::Save {
+        let _ = transport.close().await;
+        return Err(PhoneError::Transport(
+            localpass_transport::TransportError::UnexpectedSessionKind { actual: kind },
+        ));
+    }
+
+    let _save_permit = if kind == SessionKind::Save {
+        let Ok(permit) = save_permits.try_acquire_owned() else {
+            let _ = transport.close().await;
+            return Ok(());
         };
+        Some(permit)
+    } else {
+        None
+    };
 
-        if known_pcs.is_empty() {
-            let _ = transport.close().await;
-            return Err(anyhow!("no paired PCs registered"));
+    let (phone_kp, known_pcs) = {
+        let guard = state.lock().await;
+        let mut pubs = Vec::with_capacity(guard.paired_pcs.len());
+        for pc in &guard.paired_pcs {
+            if let Ok(pk) = pc.pc_pub_bytes() {
+                pubs.push((pk, pc.pc_name.clone()));
+            }
         }
+        (guard.keypair(), pubs)
+    };
+    if known_pcs.is_empty() {
+        let _ = transport.close().await;
+        return Err(PhoneError::Transport(
+            localpass_transport::TransportError::NoKnownPeers,
+        ));
+    }
 
-        let known_pub_list: Vec<[u8; 32]> = known_pcs.iter().map(|(pk, _)| *pk).collect();
-        let msg1 = transport.recv_frame().await?;
-        let (matched_pc_pub, mut hs, _) = NoiseHandshake::accept_session_from_known(
-            &phone_kp,
-            SessionKind::Session,
-            &known_pub_list,
-            &msg1,
-        )?;
-        let pc_name = known_pcs
-            .iter()
-            .find(|(pk, _)| *pk == matched_pc_pub)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| "Paired-PC".to_string());
+    let known_pub_list: Vec<[u8; 32]> = known_pcs.iter().map(|(pk, _)| *pk).collect();
+    let session = complete_kk_session(
+        transport,
+        peer,
+        kind,
+        &phone_kp,
+        &known_pub_list,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await?;
 
-        let msg2 = hs.write_message(b"")?;
-        transport.send_frame(&msg2).await?;
+    let matched_pc_pub = session.remote_static();
+    let pc_name = known_pcs
+        .iter()
+        .find(|(pk, _)| *pk == matched_pc_pub)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| "Paired-PC".to_string());
 
-        let mut noise = hs.into_transport()?;
-        let req_ct = transport.recv_frame().await?;
-        let req_cbor = noise.decrypt(&req_ct)?;
-        let req = FillRequest::from_cbor(&req_cbor)?;
+    match kind {
+        SessionKind::Session => {
+            handle_fill_session(
+                session,
+                &pc_name,
+                &state,
+                &replay_guard,
+                &approval_mode,
+                allow_dev_localhost,
+            )
+            .await
+        }
+        SessionKind::Save => {
+            let session_id = session_counter.fetch_add(1, Ordering::Relaxed);
+            handle_save_session(
+                session,
+                session_id,
+                &pc_name,
+                &state,
+                &save_coordinator,
+                &approval_mode,
+            )
+            .await
+        }
+        SessionKind::Pairing => unreachable!(),
+    }
+}
 
-        Ok::<_, anyhow::Error>((noise, req, pc_name))
+async fn handle_fill_session(
+    mut session: NoiseSession,
+    pc_name: &str,
+    state: &Arc<Mutex<PhoneState>>,
+    replay_guard: &Arc<Mutex<ReplayGuard>>,
+    approval_mode: &ApprovalMode,
+    allow_dev_localhost: bool,
+) -> Result<(), PhoneError> {
+    let req = timeout(Duration::from_secs(10), async {
+        let req_cbor = session.recv_encrypted().await?;
+        Ok::<_, PhoneError>(FillRequest::from_cbor(&req_cbor)?)
     })
-    .await??;
+    .await
+    .map_err(|_| PhoneError::ApprovalExpired)??;
 
     let mut resp = process_fill_request(
         &req,
-        &pc_name,
-        &state,
-        &replay_guard,
-        &approval_mode,
+        pc_name,
+        state,
+        replay_guard,
+        approval_mode,
         allow_dev_localhost,
     )
     .await?;
 
-    let mut res_cbor = resp.to_cbor()?;
-    let res_ct = noise.encrypt(&res_cbor)?;
+    let res_cbor = Zeroizing::new(resp.to_cbor()?);
     resp.zeroize();
-    res_cbor.zeroize();
 
-    timeout(Duration::from_secs(5), transport.send_frame(&res_ct)).await??;
-    let _ = transport.close().await;
+    let send_res = timeout(Duration::from_secs(5), session.send_encrypted(&res_cbor)).await;
+    drop(res_cbor);
+    let _ = session.close().await;
+    match send_res {
+        Ok(res) => Ok(res?),
+        Err(_) => Err(PhoneError::ApprovalExpired),
+    }
+}
+
+async fn handle_save_session(
+    mut session: NoiseSession,
+    session_id: u64,
+    pc_name: &str,
+    state: &Arc<Mutex<PhoneState>>,
+    save_coordinator: &Arc<Mutex<SaveCoordinator>>,
+    approval_mode: &ApprovalMode,
+) -> Result<(), PhoneError> {
+    let owner = session.remote_static();
+
+    // Spec §1.2: check device switch & authenticated PC grant BEFORE reading any save frame.
+    if !state.lock().await.is_save_authorized(&owner) {
+        let _ = session.close().await;
+        return Ok(());
+    }
+
+    let res = handle_save_session_inner(
+        &mut session,
+        session_id,
+        owner,
+        pc_name,
+        state,
+        save_coordinator,
+        approval_mode,
+    )
+    .await;
+    save_coordinator.lock().await.end_session(session_id);
+    let _ = session.close().await;
+    res
+}
+
+async fn handle_save_session_inner(
+    session: &mut NoiseSession,
+    session_id: u64,
+    owner: [u8; 32],
+    pc_name: &str,
+    state: &Arc<Mutex<PhoneState>>,
+    save_coordinator: &Arc<Mutex<SaveCoordinator>>,
+    approval_mode: &ApprovalMode,
+) -> Result<(), PhoneError> {
+    let first_plain = match timeout(Duration::from_secs(10), session.recv_encrypted()).await {
+        Ok(Ok(plain)) => plain,
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => return Ok(()),
+    };
+    let first_cmd = SaveCommand::from_cbor(&first_plain)?;
+    drop(first_plain);
+
+    match first_cmd {
+        SaveCommand::Quote {
+            request_id,
+            timestamp_ms,
+        } => {
+            let quote = handle_quote_command(
+                state,
+                save_coordinator,
+                approval_mode,
+                owner,
+                session_id,
+                request_id,
+                timestamp_ms,
+            )
+            .await;
+            let reply = match quote {
+                Some((operation_id, ttl_ms)) => SaveReply::Quote {
+                    request_id,
+                    status: QuoteStatus::Ready,
+                    operation_id: Some(operation_id),
+                    ttl_ms: Some(ttl_ms),
+                },
+                None => SaveReply::Quote {
+                    request_id,
+                    status: QuoteStatus::NotSaved,
+                    operation_id: None,
+                    ttl_ms: None,
+                },
+            };
+            let reply_cbor = Zeroizing::new(reply.to_cbor()?);
+            session.send_encrypted(&reply_cbor).await?;
+            let Some((quoted_op_id, ttl_ms)) = quote else {
+                return Ok(());
+            };
+
+            let deadline = Instant::now() + Duration::from_millis(u64::from(ttl_ms));
+            let mut candidate_sent = false;
+            while Instant::now() < deadline {
+                if !state.lock().await.is_save_authorized(&owner) {
+                    break;
+                }
+                let next_plain = match timeout_at(deadline, session.recv_encrypted()).await {
+                    Ok(Ok(plain)) => plain,
+                    Ok(Err(_)) | Err(_) => break,
+                };
+                let Ok(mut next_cmd) = SaveCommand::from_cbor(&next_plain) else {
+                    break;
+                };
+                drop(next_plain);
+
+                match next_cmd {
+                    SaveCommand::Password {
+                        request_id,
+                        timestamp_ms,
+                        operation_id,
+                        ref origin,
+                        ref top_level_origin,
+                        mode,
+                        ref username,
+                        ref mut new_password,
+                    } => {
+                        let password = Zeroizing::new(std::mem::take(new_password));
+                        let status = if !candidate_sent && operation_id == quoted_op_id {
+                            candidate_sent = true;
+                            handle_admit_command(
+                                state,
+                                save_coordinator,
+                                approval_mode,
+                                owner,
+                                pc_name,
+                                session_id,
+                                request_id,
+                                timestamp_ms,
+                                operation_id,
+                                origin.clone(),
+                                top_level_origin.clone(),
+                                mode,
+                                username.clone(),
+                                password,
+                            )
+                            .await
+                        } else {
+                            drop(password);
+                            SaveStatus::NotSaved
+                        };
+                        let reply = SaveReply::Password {
+                            request_id,
+                            operation_id,
+                            status,
+                        };
+                        let reply_cbor = Zeroizing::new(reply.to_cbor()?);
+                        session.send_encrypted(&reply_cbor).await?;
+                    }
+                    SaveCommand::Cancel {
+                        request_id,
+                        timestamp_ms,
+                        operation_id,
+                    } => {
+                        let status = handle_control_command(
+                            state,
+                            save_coordinator,
+                            approval_mode,
+                            owner,
+                            request_id,
+                            timestamp_ms,
+                            operation_id,
+                            true,
+                        )
+                        .await;
+                        let reply = SaveReply::Cancel {
+                            request_id,
+                            operation_id,
+                            status,
+                        };
+                        let reply_cbor = Zeroizing::new(reply.to_cbor()?);
+                        session.send_encrypted(&reply_cbor).await?;
+                    }
+                    SaveCommand::Status {
+                        request_id,
+                        timestamp_ms,
+                        operation_id,
+                    } => {
+                        let status = handle_control_command(
+                            state,
+                            save_coordinator,
+                            approval_mode,
+                            owner,
+                            request_id,
+                            timestamp_ms,
+                            operation_id,
+                            false,
+                        )
+                        .await;
+                        let reply = SaveReply::Status {
+                            request_id,
+                            operation_id,
+                            status,
+                        };
+                        let reply_cbor = Zeroizing::new(reply.to_cbor()?);
+                        session.send_encrypted(&reply_cbor).await?;
+                    }
+                    SaveCommand::Quote { .. } => break,
+                }
+            }
+        }
+        SaveCommand::Status {
+            request_id,
+            timestamp_ms,
+            operation_id,
+        } => {
+            let status = handle_control_command(
+                state,
+                save_coordinator,
+                approval_mode,
+                owner,
+                request_id,
+                timestamp_ms,
+                operation_id,
+                false,
+            )
+            .await;
+            let reply = SaveReply::Status {
+                request_id,
+                operation_id,
+                status,
+            };
+            let reply_cbor = Zeroizing::new(reply.to_cbor()?);
+            session.send_encrypted(&reply_cbor).await?;
+        }
+        SaveCommand::Cancel {
+            request_id,
+            timestamp_ms,
+            operation_id,
+        } => {
+            let status = handle_control_command(
+                state,
+                save_coordinator,
+                approval_mode,
+                owner,
+                request_id,
+                timestamp_ms,
+                operation_id,
+                true,
+            )
+            .await;
+            let reply = SaveReply::Cancel {
+                request_id,
+                operation_id,
+                status,
+            };
+            let reply_cbor = Zeroizing::new(reply.to_cbor()?);
+            session.send_encrypted(&reply_cbor).await?;
+        }
+        SaveCommand::Password {
+            request_id,
+            operation_id,
+            ..
+        } => {
+            let reply = SaveReply::Password {
+                request_id,
+                operation_id,
+                status: SaveStatus::NotSaved,
+            };
+            let reply_cbor = Zeroizing::new(reply.to_cbor()?);
+            session.send_encrypted(&reply_cbor).await?;
+        }
+    }
     Ok(())
 }
 
@@ -201,15 +566,16 @@ async fn process_fill_request(
     replay_guard: &Arc<Mutex<ReplayGuard>>,
     approval_mode: &ApprovalMode,
     allow_dev_localhost: bool,
-) -> Result<FillResponse> {
+) -> Result<FillResponse, PhoneError> {
     // 1. Replay & clock skew protection (+-30s, 16-byte request_id cache)
     {
         let mut rg = replay_guard.lock().await;
         if let Err(e) = rg.check_and_record_now(&req.request_id, req.timestamp_ms) {
+            let err = PhoneError::ReplayRejected(e);
             return Ok(FillResponse::rejected(
                 req.request_id,
-                FillStatus::Expired,
-                Some(e.to_string()),
+                err.to_fill_status().unwrap_or(FillStatus::Expired),
+                Some(err.to_string()),
             )?);
         }
     }
@@ -219,16 +585,11 @@ async fn process_fill_request(
     let canon = match validator.validate_frame_origins(&req.origin, &req.top_level_origin) {
         Ok(c) => c,
         Err(e) => {
-            let status = match e {
-                ProtocolError::CrossOriginIframe { .. } | ProtocolError::InvalidOrigin(_) => {
-                    FillStatus::OriginMismatch
-                }
-                _ => FillStatus::OriginMismatch,
-            };
+            let err = PhoneError::Protocol(e);
             return Ok(FillResponse::rejected(
                 req.request_id,
-                status,
-                Some(e.to_string()),
+                err.to_fill_status().unwrap_or(FillStatus::OriginMismatch),
+                Some(err.to_string()),
             )?);
         }
     };
@@ -246,22 +607,27 @@ async fn process_fill_request(
         .into(),
         idn_warning: canon.idn_warning,
         raw_host: canon.ascii_host,
+        username: None,
         accounts: Vec::new(),
     };
 
     // Gate the lookup before account metadata is exposed.
-    let approved = match approval_mode {
-        ApprovalMode::AutoApprove => true,
-        ApprovalMode::AutoDeny => false,
-        ApprovalMode::Interactive(queue) => ask_for_approval(queue, approval.clone(), deadline)
-            .await
-            .is_some_and(|choice| choice.decision == ApprovalDecision::Approve),
+    let approval_result = match approval_mode {
+        ApprovalMode::AutoApprove => Ok(()),
+        ApprovalMode::AutoDeny => Err(PhoneError::ApprovalDenied),
+        ApprovalMode::Interactive(queue) => {
+            match ask_for_approval(queue, approval.clone(), deadline).await {
+                Ok(choice) if choice.decision == ApprovalDecision::Approve => Ok(()),
+                Ok(_) => Err(PhoneError::ApprovalDenied),
+                Err(err) => Err(err),
+            }
+        }
     };
-    if !approved {
+    if let Err(err) = approval_result {
         return Ok(FillResponse::rejected(
             req.request_id,
-            FillStatus::Denied,
-            Some("fill request denied on phone".into()),
+            err.to_fill_status().unwrap_or(FillStatus::Denied),
+            Some(err.to_string()),
         )?);
     }
 
@@ -273,7 +639,7 @@ async fn process_fill_request(
             .into_iter()
             .filter(|entry| req.action == FillAction::Login || entry.totp_secret.is_some())
             .collect();
-        Ok::<_, anyhow::Error>(entries)
+        Ok::<_, PhoneError>(entries)
     };
     let entries = lookup().await?;
     let entry = match approval_mode {
@@ -287,16 +653,22 @@ async fn process_fill_request(
                 })
                 .collect();
             drop(entries);
-            let Some(choice) = ask_for_approval(queue, approval, deadline)
-                .await
-                .filter(|choice| choice.decision == ApprovalDecision::Approve)
-                .and_then(|choice| choice.account_id)
-            else {
-                return Ok(FillResponse::rejected(
-                    req.request_id,
-                    FillStatus::Denied,
-                    Some("account selection denied".into()),
-                )?);
+            let selection = match ask_for_approval(queue, approval, deadline).await {
+                Ok(choice) if choice.decision == ApprovalDecision::Approve => {
+                    choice.account_id.ok_or(PhoneError::AccountSelectionDenied)
+                }
+                Ok(_) => Err(PhoneError::AccountSelectionDenied),
+                Err(err) => Err(err),
+            };
+            let choice = match selection {
+                Ok(id) => id,
+                Err(err) => {
+                    return Ok(FillResponse::rejected(
+                        req.request_id,
+                        err.to_fill_status().unwrap_or(FillStatus::Denied),
+                        Some(err.to_string()),
+                    )?);
+                }
             };
             lookup()
                 .await?
@@ -321,7 +693,8 @@ async fn process_fill_request(
         FillAction::Totp => {
             let seed = Zeroizing::new(entry.totp_secret.take().expect("matched TOTP entry"));
             let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
                 .as_secs();
             let code = match localpass_vault::generate_totp_code(&seed, now) {
                 Ok(code) => code,
@@ -348,13 +721,17 @@ async fn ask_for_approval(
     queue: &ApprovalQueue,
     input: PendingApprovalInput,
     deadline: tokio::time::Instant,
-) -> Option<ApprovalSelection> {
+) -> Result<ApprovalSelection, PhoneError> {
     let (id, receiver) = queue.enqueue(input).await;
     match tokio::time::timeout_at(deadline, receiver).await {
-        Ok(Ok(selection)) => Some(selection),
-        _ => {
+        Ok(Ok(selection)) => Ok(selection),
+        Ok(Err(_)) => {
             queue.cancel(&id).await;
-            None
+            Err(PhoneError::ApprovalDenied)
+        }
+        Err(_) => {
+            queue.cancel(&id).await;
+            Err(PhoneError::ApprovalExpired)
         }
     }
 }

@@ -113,17 +113,16 @@ Chrome の `chrome://extensions` または Edge の `edge://extensions` で開�
 # Initialize phone-sim identity and zero-knowledge vault
 cargo run -p localpass-phone-sim -- init --name "Dev-Phone-Sim"
 
-# Add a credential for the local demo page
-cargo run -p localpass-phone-sim -- vault add `
+# Add a credential for the local demo page (reads password from stdin/prompt)
+"DemoPass!2026" | cargo run -p localpass-phone-sim -- vault add `
   --origin "http://localhost:8080" `
-  --username "alice@example.com" `
-  --secret "DemoPass!2026"
+  --username "alice@example.com"
 ```
 
-拡張機能のポップアップで **Pair New Phone** を選び、QR JSON をコピーして次のコマンドに渡します。CLI テストでは `localpass-pc-helper.exe --pair-test` も使用できます。
+拡張機能のポップアップで **Pair New Phone** を選び、QR JSON をファイルに保存するか標準入力 (`-`) 経由で渡します。CLI テストでは `localpass-pc-helper.exe --pair-test` も使用できます。
 
 ```powershell
-cargo run -p localpass-phone-sim -- pair '<PASTE_QR_JSON_HERE>'
+cargo run -p localpass-phone-sim -- pair -
 ```
 
 シミュレーターとポップアップに表示される 6 桁の SAS が一致することを確認します。次に承認 UI を起動します。
@@ -150,14 +149,13 @@ python -m http.server 8080
 ### 4. オフラインバックアップと復元
 
 ```powershell
-# Export encrypted LPBK backup (prints 56-char Recovery Key with BLAKE2s checksum)
-cargo run -p localpass-phone-sim -- backup export --out .\vault-backup.lpbk --passphrase "optional-passphrase"
+# Export encrypted LPBK backup (prints 56-char Recovery Key with BLAKE2s checksum; use --with-passphrase to prompt/read passphrase on stdin)
+cargo run -p localpass-phone-sim -- backup export --out .\vault-backup.lpbk --with-passphrase
 
-# Restore into a fresh phone-sim data directory
+# Restore into a fresh phone-sim data directory (reads Recovery Key, and passphrase when --with-passphrase is set, from stdin)
 cargo run -p localpass-phone-sim -- --data-dir .\restored-phone backup restore `
   --in .\vault-backup.lpbk `
-  --recovery-key "XXXX-XXXX-..." `
-  --passphrase "optional-passphrase"
+  --with-passphrase
 ```
 
 ## Android のビルド

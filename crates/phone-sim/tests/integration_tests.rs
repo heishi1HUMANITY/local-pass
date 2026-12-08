@@ -273,19 +273,56 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
         .await;
     assert!(!mismatch.ok);
 
-    // 5. An unapproved request never discloses whether an account exists
-    let not_found = pc_svc
+    // 5. An unapproved request never discloses whether an account exists:
+    //    timeout -> EXPIRED, explicit UI deny -> DENIED (neither returns NOT_FOUND).
+    let timed_out = pc_svc
         .handle_request(NativeRequest::Fill {
             origin: "https://missing.example.org".into(),
             top_level_origin: "https://missing.example.org".into(),
             action: localpass_core::FillAction::Login,
             phone_id: None,
-            endpoint: Some(phone_ep),
-            timeout_ms: Some(3000),
+            endpoint: Some(phone_ep.clone()),
+            timeout_ms: Some(1_000),
         })
         .await;
-    assert_eq!(not_found.data["status"], "DENIED");
-    assert!(not_found.data.get("secret").is_none());
+    assert_eq!(timed_out.data["status"], "EXPIRED");
+    assert!(timed_out.data.get("secret").is_none());
+
+    let pc_svc_deny = pc_svc.clone();
+    let ep_deny = phone_ep.clone();
+    let deny_task = tokio::spawn(async move {
+        pc_svc_deny
+            .handle_request(NativeRequest::Fill {
+                origin: "https://missing.example.org".into(),
+                top_level_origin: "https://missing.example.org".into(),
+                action: localpass_core::FillAction::Login,
+                phone_id: None,
+                endpoint: Some(ep_deny),
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+    let deny_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let body = http_request(ui_addr, "GET", "/api/pending", "", "").await;
+            let items: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if let Some(id) = items[0]["id"].as_str() {
+                break id.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let deny_body = serde_json::json!({ "id": deny_id, "decision": "deny" }).to_string();
+    assert!(
+        http_request(ui_addr, "POST", "/api/decide", &deny_body, csrf)
+            .await
+            .contains("true")
+    );
+    let denied = deny_task.await.unwrap();
+    assert_eq!(denied.data["status"], "DENIED");
+    assert!(denied.data.get("secret").is_none());
 
     server.abort();
 }
@@ -349,4 +386,463 @@ async fn pairing_rejection_never_persists_either_trust_record() {
         assert!(pc.store().lock().await.devices().is_empty());
         assert!(!pc_dir.path().join("pending_pair.dat").exists());
     }
+}
+
+#[tokio::test]
+async fn pair_with_pc_iterates_all_qr_endpoints_when_first_is_unreachable() {
+    let pc_dir = tempfile::tempdir().unwrap();
+    let phone_dir = tempfile::tempdir().unwrap();
+    let pc =
+        PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let mut phone = PhoneState::init(phone_dir.path(), Some("MultiEndpointPhone".into())).unwrap();
+    let session = pc.start_pair_cli(Some("127.0.0.1:0".into())).await.unwrap();
+
+    // Inject an unreachable dead endpoint ahead of the real listening endpoint in QR payload.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_ep = dead_listener.local_addr().unwrap().to_string();
+    drop(dead_listener);
+    let mut qr_val: serde_json::Value = serde_json::from_str(&session.qr_payload).unwrap();
+    let real_ep = qr_val["endpoints"][0].as_str().unwrap().to_string();
+    qr_val["endpoints"] = serde_json::json!([dead_ep, real_ep]);
+    let multi_qr = qr_val.to_string();
+
+    let settle_pc = async {
+        let awaiting = pc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5_000),
+            })
+            .await;
+        assert_eq!(awaiting.data["stage"], "awaiting_sas");
+        let confirm = pc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: session.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+        assert!(confirm.ok);
+    };
+
+    let (pair_res, ()) = tokio::join!(
+        pair_with_pc(&mut phone, &multi_qr, None, |_| Ok(true)),
+        settle_pc
+    );
+    let pair_res = pair_res.unwrap();
+    assert_eq!(pair_res.endpoint, real_ep);
+}
+
+#[tokio::test]
+async fn approval_ui_enforces_connection_semaphore_and_recovers() {
+    use localpass_phone_sim::approval_ui::{
+        start_approval_ui_server, ApprovalQueue, MAX_APPROVAL_UI_CONNECTIONS,
+    };
+
+    let queue = ApprovalQueue::new();
+    let addr = start_approval_ui_server("127.0.0.1:0".parse().unwrap(), queue)
+        .await
+        .unwrap();
+
+    // Hold all MAX_APPROVAL_UI_CONNECTIONS slots open simultaneously.
+    let mut held = Vec::new();
+    for _ in 0..MAX_APPROVAL_UI_CONNECTIONS {
+        held.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // An extra connection beyond the cap is closed immediately by the server rather than spawning unbounded tasks.
+    let mut overflow = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET /api/pending HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let _ = overflow.write_all(req.as_bytes()).await;
+    let mut buf = Vec::new();
+    let read_res = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        overflow.read_to_end(&mut buf),
+    )
+    .await
+    .unwrap();
+    match read_res {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("expected immediate close/reset on overflow connection, got {other:?}"),
+    }
+    assert!(
+        buf.is_empty(),
+        "overflow connection must be dropped without serving HTTP"
+    );
+
+    // Releasing held connections allows new HTTP requests to succeed again.
+    drop(held);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let body = http_request(addr, "GET", "/api/pending", "", "").await;
+    assert_eq!(body.trim(), "[]");
+}
+
+#[tokio::test]
+async fn phone_sim_0x03_save_interactive_cancel_and_authorization_gates() {
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
+    use localpass_core::{ReplayGuard, SessionKind, StaticKeypair};
+    use localpass_transport::{
+        open_kk_session, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+    };
+
+    let pc_dir = TempDir::new().unwrap();
+    let phone_dir = TempDir::new().unwrap();
+    let pc_svc =
+        PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let mut phone_state = PhoneState::init(phone_dir.path(), Some("SaveSim".into())).unwrap();
+
+    let start = pc_svc
+        .start_pair_cli(Some("127.0.0.1:0".into()))
+        .await
+        .unwrap();
+    let settle_pc = async {
+        let ready = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5000),
+            })
+            .await;
+        assert_eq!(ready.data["stage"], "awaiting_sas");
+        pc_svc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: start.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+    };
+    let (pair_res, ()) = tokio::join!(
+        pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+        settle_pc
+    );
+    pair_res.unwrap();
+
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: false,
+            auto_deny: false,
+        },
+    )
+    .await
+    .unwrap();
+    let ui_addr = server.ui_addr.unwrap();
+    let (pc_kp, phone_pub) = {
+        let guard = pc_svc.store().lock().await;
+        let phone = guard.resolve_device(None).unwrap();
+        (
+            StaticKeypair::from_bytes(*guard.pc_priv(), *guard.pc_pub()),
+            phone.phone_pub_bytes().unwrap(),
+        )
+    };
+
+    // 1. Quote + Candidate -> PENDING -> Interactive UI approval -> DONE
+    let mut sess = open_kk_session(
+        server.listen_addr,
+        SessionKind::Save,
+        &pc_kp,
+        &phone_pub,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let q_req = SaveCommand::Quote {
+        request_id: [1; 16],
+        timestamp_ms: ReplayGuard::now_ms(),
+    };
+    sess.send_encrypted(&q_req.to_cbor().unwrap())
+        .await
+        .unwrap();
+    let q_reply = SaveReply::from_cbor(&sess.recv_encrypted().await.unwrap()).unwrap();
+    let op_id = match q_reply {
+        SaveReply::Quote {
+            status: QuoteStatus::Ready,
+            operation_id: Some(id),
+            ..
+        } => id,
+        other => panic!("unexpected quote reply: {other:?}"),
+    };
+
+    let p_req = SaveCommand::Password {
+        request_id: [2; 16],
+        timestamp_ms: ReplayGuard::now_ms(),
+        operation_id: op_id,
+        origin: "https://save-ui.example".into(),
+        top_level_origin: "https://save-ui.example".into(),
+        mode: SaveMode::Create,
+        username: "alice".into(),
+        new_password: "SaveUiPassword!1".into(),
+    };
+    sess.send_encrypted(&p_req.to_cbor().unwrap())
+        .await
+        .unwrap();
+    let p_reply = SaveReply::from_cbor(&sess.recv_encrypted().await.unwrap()).unwrap();
+    assert_eq!(
+        p_reply,
+        SaveReply::Password {
+            request_id: [2; 16],
+            operation_id: op_id,
+            status: SaveStatus::Pending,
+        }
+    );
+
+    // Duplicate save_req on same session must return NOT_SAVED non-destructively
+    let dup_req = SaveCommand::Password {
+        request_id: [3; 16],
+        timestamp_ms: ReplayGuard::now_ms(),
+        operation_id: op_id,
+        origin: "https://save-ui.example".into(),
+        top_level_origin: "https://save-ui.example".into(),
+        mode: SaveMode::Replace,
+        username: "mallory".into(),
+        new_password: "Overwrite!2".into(),
+    };
+    sess.send_encrypted(&dup_req.to_cbor().unwrap())
+        .await
+        .unwrap();
+    let dup_reply = SaveReply::from_cbor(&sess.recv_encrypted().await.unwrap()).unwrap();
+    assert_eq!(
+        dup_reply,
+        SaveReply::Password {
+            request_id: [3; 16],
+            operation_id: op_id,
+            status: SaveStatus::NotSaved,
+        }
+    );
+
+    // UI shows save review without leaking password, and approves via CSRF-protected API
+    let pending_json = http_request(ui_addr, "GET", "/api/pending", "", "").await;
+    assert!(!pending_json.contains("SaveUiPassword!1"));
+    assert!(pending_json.contains("save_create"));
+    let items: serde_json::Value = serde_json::from_str(&pending_json).unwrap();
+    let approval_id = items[0]["id"].as_str().unwrap().to_string();
+    let html = http_request(ui_addr, "GET", "/", "", "").await;
+    assert!(!html.contains("SaveUiPassword!1"));
+    let csrf = html
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let decide_body = serde_json::json!({ "id": approval_id, "decision": "approve" }).to_string();
+    assert!(
+        http_request(ui_addr, "POST", "/api/decide", &decide_body, csrf)
+            .await
+            .contains("true")
+    );
+
+    // Poll status -> DONE
+    let st_req = SaveCommand::Status {
+        request_id: [4; 16],
+        timestamp_ms: ReplayGuard::now_ms(),
+        operation_id: op_id,
+    };
+    sess.send_encrypted(&st_req.to_cbor().unwrap())
+        .await
+        .unwrap();
+    let st_reply = SaveReply::from_cbor(&sess.recv_encrypted().await.unwrap()).unwrap();
+    assert_eq!(
+        st_reply,
+        SaveReply::Status {
+            request_id: [4; 16],
+            operation_id: op_id,
+            status: SaveStatus::Done,
+        }
+    );
+    drop(sess);
+
+    // 2. Disabling device-level remote_save_enabled closes 0x03 session before reading any save frame
+    server
+        .state()
+        .lock()
+        .await
+        .set_remote_save_enabled(false)
+        .unwrap();
+    let mut blocked_sess = open_kk_session(
+        server.listen_addr,
+        SessionKind::Save,
+        &pc_kp,
+        &phone_pub,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let _ = blocked_sess
+        .send_encrypted(
+            &SaveCommand::Quote {
+                request_id: [5; 16],
+                timestamp_ms: ReplayGuard::now_ms(),
+            }
+            .to_cbor()
+            .unwrap(),
+        )
+        .await;
+    assert!(blocked_sess.recv_encrypted().await.is_err());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn phone_sim_save_permits_do_not_starve_fill_sessions() {
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply};
+    use localpass_core::{FillAction, ReplayGuard, SessionKind, StaticKeypair};
+    use localpass_transport::{
+        open_kk_session, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+    };
+
+    let pc_dir = TempDir::new().unwrap();
+    let phone_dir = TempDir::new().unwrap();
+    let pc_svc =
+        PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let mut phone_state =
+        PhoneState::init(phone_dir.path(), Some("SavePermitPhone".into())).unwrap();
+    {
+        let mut vault = phone_state.open_unlocked_vault().unwrap();
+        vault
+            .add_entry(NewVaultEntry {
+                origin: "https://fill-ok.example".into(),
+                allow_subdomains: false,
+                username: "alice".into(),
+                secret: "FillWorks!1".into(),
+                totp_secret: None,
+            })
+            .unwrap();
+    }
+
+    let start = pc_svc
+        .start_pair_cli(Some("127.0.0.1:0".into()))
+        .await
+        .unwrap();
+    let settle_pc = async {
+        let ready = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5000),
+            })
+            .await;
+        assert_eq!(ready.data["stage"], "awaiting_sas");
+        pc_svc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: start.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+    };
+    let (pair_res, ()) = tokio::join!(
+        pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+        settle_pc
+    );
+    pair_res.unwrap();
+
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: true,
+            auto_deny: false,
+        },
+    )
+    .await
+    .unwrap();
+    let (pc_kp, phone_pub) = {
+        let guard = pc_svc.store().lock().await;
+        let phone = guard.resolve_device(None).unwrap();
+        (
+            StaticKeypair::from_bytes(*guard.pc_priv(), *guard.pc_pub()),
+            phone.phone_pub_bytes().unwrap(),
+        )
+    };
+
+    // Hold all 4 save_permits simultaneously.
+    let mut held_save = Vec::new();
+    for _ in 0..4 {
+        let sess = open_kk_session(
+            server.listen_addr,
+            SessionKind::Save,
+            &pc_kp,
+            &phone_pub,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        held_save.push(sess);
+    }
+
+    // 5th 0x03 Save session is rejected pre-handshake.
+    let fifth = open_kk_session(
+        server.listen_addr,
+        SessionKind::Save,
+        &pc_kp,
+        &phone_pub,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await;
+    assert!(
+        fifth.is_err(),
+        "5th 0x03 session must be rejected when save_permits is saturated"
+    );
+
+    // 0x02 Fill sessions still succeed while all 4 save_permits are held.
+    let fill = pc_svc
+        .handle_request(NativeRequest::Fill {
+            origin: "https://fill-ok.example".into(),
+            top_level_origin: "https://fill-ok.example".into(),
+            action: FillAction::Login,
+            phone_id: None,
+            endpoint: Some(server.listen_addr.to_string()),
+            timeout_ms: Some(3_000),
+        })
+        .await;
+    assert!(
+        fill.ok,
+        "0x02 Fill failed while save_permits held: {:?}",
+        fill.error
+    );
+    assert_eq!(fill.data["status"], "APPROVED");
+    assert_eq!(fill.data["secret"], "FillWorks!1");
+
+    // Releasing held 0x03 sessions frees permits cleanly.
+    drop(held_save);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let mut fresh_save = open_kk_session(
+        server.listen_addr,
+        SessionKind::Save,
+        &pc_kp,
+        &phone_pub,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let q_req = SaveCommand::Quote {
+        request_id: [9; 16],
+        timestamp_ms: ReplayGuard::now_ms(),
+    };
+    fresh_save
+        .send_encrypted(&q_req.to_cbor().unwrap())
+        .await
+        .unwrap();
+    let q_reply = SaveReply::from_cbor(&fresh_save.recv_encrypted().await.unwrap()).unwrap();
+    assert!(matches!(
+        q_reply,
+        SaveReply::Quote {
+            status: QuoteStatus::Ready,
+            ..
+        }
+    ));
+
+    server.abort();
 }

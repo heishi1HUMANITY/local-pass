@@ -1,52 +1,68 @@
-use anyhow::{anyhow, Context, Result};
 use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
-use localpass_core::{
-    ct_eq, is_local_endpoint, NoiseHandshake, NoiseTransport, ReplayGuard, SessionKind,
-    StaticKeypair,
+use localpass_core::{ct_eq, ReplayGuard, SessionKind, StaticKeypair};
+use localpass_transport::{
+    open_kk_session, EndpointResolver, NoiseSession, PhoneEndpointBrowser, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_HANDSHAKE_TIMEOUT,
 };
-use localpass_transport::{ReliableFrameTransport, TcpFrameTransport};
 use rand::{rngs::OsRng, RngCore};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroizing;
 
+use crate::error::HelperError;
+
 /// A quote and the authenticated LAN session that issued it. It cannot be cloned or reconnected.
 pub struct SaveSession {
-    transport: TcpFrameTransport,
-    noise: NoiseTransport,
+    session: NoiseSession,
     operation_id: [u8; 16],
     expires: Instant,
     claimed: bool,
     healthy: bool,
 }
+
 impl SaveSession {
-    pub async fn quote(addr: SocketAddr, pc: &StaticKeypair, phone_pub: &[u8; 32]) -> Result<Self> {
-        if !is_local_endpoint(addr) {
-            return Err(anyhow!("save endpoint is not local"));
-        }
-        let (mut transport, mut noise) = timeout(Duration::from_secs(5), async {
-            let mut transport = TcpFrameTransport::connect(addr).await?;
-            transport.send_demux(SessionKind::Save).await?;
-            let mut hs = NoiseHandshake::new_save_initiator(pc, phone_pub)?;
-            transport.send_frame(&hs.write_message(b"")?).await?;
-            hs.read_message(&transport.recv_frame().await?)?;
-            Ok::<_, localpass_core::ProtocolError>((transport, hs.into_transport()?))
-        })
-        .await
-        .context("save handshake timed out")??;
+    pub async fn quote(
+        addr: SocketAddr,
+        pc: &StaticKeypair,
+        phone_pub: &[u8; 32],
+    ) -> Result<Self, HelperError> {
+        let session = open_kk_session(
+            addr,
+            SessionKind::Save,
+            pc,
+            phone_pub,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await?;
+        Self::quote_over_session(session).await
+    }
+
+    pub async fn quote_with_resolver<B: PhoneEndpointBrowser>(
+        resolver: &EndpointResolver<B>,
+        phone_id: &str,
+        explicit: Option<&str>,
+        cached: Option<&str>,
+        pc: &StaticKeypair,
+        phone_pub: &[u8; 32],
+    ) -> Result<Self, HelperError> {
+        let session = resolver
+            .connect_kk_session(phone_id, SessionKind::Save, explicit, cached, pc, phone_pub)
+            .await?;
+        Self::quote_over_session(session).await
+    }
+
+    async fn quote_over_session(mut session: NoiseSession) -> Result<Self, HelperError> {
         let request_id = random_id();
         let request = SaveCommand::Quote {
             request_id,
             timestamp_ms: ReplayGuard::now_ms(),
         };
         let quote_started = Instant::now();
-        let reply = timeout(
-            Duration::from_secs(5),
-            exchange(&mut transport, &mut noise, &request),
-        )
-        .await
-        .context("save quote timed out")??;
+        let reply = timeout(Duration::from_secs(5), exchange(&mut session, &request))
+            .await
+            .map_err(|_| HelperError::SaveTimeout)??;
         match reply {
             SaveReply::Quote {
                 request_id: echoed,
@@ -56,34 +72,40 @@ impl SaveSession {
             } if ct_eq(&echoed, &request_id) => {
                 let expires = quote_started + Duration::from_millis(u64::from(ttl_ms));
                 if Instant::now() >= expires {
-                    return Err(anyhow!("save quote expired"));
+                    return Err(HelperError::SaveDeadlineInvalid);
                 }
                 Ok(Self {
-                    transport,
-                    noise,
+                    session,
                     operation_id,
                     expires,
                     claimed: false,
                     healthy: true,
                 })
             }
-            _ => Err(anyhow!("save quote was not granted")),
+            _ => Err(HelperError::SaveQuoteUnavailable),
         }
     }
+
     pub fn operation_id(&self) -> [u8; 16] {
         self.operation_id
     }
+
     pub fn expires(&self) -> Instant {
         self.expires
     }
+
+    pub fn endpoint(&self) -> SocketAddr {
+        self.session.endpoint()
+    }
+
     /// Consumes the only candidate handoff even if the transport or acknowledgement fails.
     pub async fn send_candidate(
         &mut self,
         mut command: SaveCommand,
         original_deadline: Instant,
-    ) -> Result<SaveStatus> {
+    ) -> Result<SaveStatus, HelperError> {
         if self.claimed {
-            return Err(anyhow!("candidate already handed off"));
+            return Err(HelperError::SaveCandidateAlreadyClaimed);
         }
         self.claimed = true;
         let request_id = random_id();
@@ -97,7 +119,7 @@ impl SaveSession {
                 *id = request_id;
                 *timestamp_ms = ReplayGuard::now_ms();
             }
-            _ => return Err(anyhow!("candidate does not match quote")),
+            _ => return Err(HelperError::SaveCandidateMismatch),
         }
         self.healthy = false;
         let deadline = self
@@ -105,21 +127,19 @@ impl SaveSession {
             .min(original_deadline)
             .min(Instant::now() + Duration::from_secs(5));
         if Instant::now() >= deadline {
-            return Err(anyhow!("candidate deadline elapsed"));
+            return Err(HelperError::SaveDeadlineInvalid);
         }
         let reply = timeout_at(deadline, async {
             {
                 let encoded = Zeroizing::new(command.to_cbor()?);
-                let ciphertext = self.noise.encrypt(&encoded)?;
-                self.transport.send_frame(&ciphertext).await?;
+                self.session.send_encrypted(&encoded).await?;
             }
             drop(command);
-            let response = self.transport.recv_frame().await?;
-            let plaintext = Zeroizing::new(self.noise.decrypt(&response)?);
-            Ok::<_, anyhow::Error>(SaveReply::from_cbor(&plaintext)?)
+            let plaintext = self.session.recv_encrypted().await?;
+            Ok::<_, HelperError>(SaveReply::from_cbor(&plaintext)?)
         })
         .await
-        .context("candidate deadline elapsed")??;
+        .map_err(|_| HelperError::SaveDeadlineInvalid)??;
         match reply {
             SaveReply::Password {
                 request_id: echoed,
@@ -129,18 +149,21 @@ impl SaveSession {
                 self.healthy = true;
                 Ok(status)
             }
-            _ => Err(anyhow!("invalid save receipt")),
+            _ => Err(HelperError::InvalidSaveReceipt),
         }
     }
-    pub async fn cancel(&mut self) -> Result<SaveStatus> {
+
+    pub async fn cancel(&mut self) -> Result<SaveStatus, HelperError> {
         self.control(true).await
     }
-    pub async fn status(&mut self) -> Result<SaveStatus> {
+
+    pub async fn status(&mut self) -> Result<SaveStatus, HelperError> {
         self.control(false).await
     }
-    async fn control(&mut self, cancel: bool) -> Result<SaveStatus> {
+
+    async fn control(&mut self, cancel: bool) -> Result<SaveStatus, HelperError> {
         if !self.healthy {
-            return Err(anyhow!("save session is no longer usable"));
+            return Err(HelperError::SaveSessionUnusable);
         }
         self.healthy = false;
         let request_id = random_id();
@@ -160,10 +183,10 @@ impl SaveSession {
         };
         let reply = timeout(
             Duration::from_secs(5),
-            exchange(&mut self.transport, &mut self.noise, &command),
+            exchange(&mut self.session, &command),
         )
         .await
-        .context("save control timed out")??;
+        .map_err(|_| HelperError::SaveTimeout)??;
         match reply {
             SaveReply::Cancel {
                 request_id: echoed,
@@ -187,10 +210,11 @@ impl SaveSession {
                 self.healthy = true;
                 Ok(status)
             }
-            _ => Err(anyhow!("invalid save control receipt")),
+            _ => Err(HelperError::InvalidSaveReceipt),
         }
     }
 }
+
 /// Query or cancel a known operation after loss of the original connection. No candidate is accepted.
 pub async fn control_existing(
     addr: SocketAddr,
@@ -198,17 +222,45 @@ pub async fn control_existing(
     phone_pub: &[u8; 32],
     operation_id: [u8; 16],
     cancel: bool,
-) -> Result<SaveStatus> {
-    if !is_local_endpoint(addr) {
-        return Err(anyhow!("save endpoint is not local"));
-    }
-    timeout(Duration::from_secs(5), async {
-        let mut transport = TcpFrameTransport::connect(addr).await?;
-        transport.send_demux(SessionKind::Save).await?;
-        let mut handshake = NoiseHandshake::new_save_initiator(pc, phone_pub)?;
-        transport.send_frame(&handshake.write_message(b"")?).await?;
-        handshake.read_message(&transport.recv_frame().await?)?;
-        let mut noise = handshake.into_transport()?;
+) -> Result<SaveStatus, HelperError> {
+    let session = open_kk_session(
+        addr,
+        SessionKind::Save,
+        pc,
+        phone_pub,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await?;
+    control_over_session(session, operation_id, cancel).await
+}
+
+/// Resolves the phone endpoint (`explicit -> cached -> mDNS`) and queries or cancels a known operation.
+#[allow(clippy::too_many_arguments)]
+pub async fn control_existing_with_resolver<B: PhoneEndpointBrowser>(
+    resolver: &EndpointResolver<B>,
+    phone_id: &str,
+    explicit: Option<&str>,
+    cached: Option<&str>,
+    pc: &StaticKeypair,
+    phone_pub: &[u8; 32],
+    operation_id: [u8; 16],
+    cancel: bool,
+) -> Result<(SaveStatus, SocketAddr), HelperError> {
+    let session = resolver
+        .connect_kk_session(phone_id, SessionKind::Save, explicit, cached, pc, phone_pub)
+        .await?;
+    let endpoint = session.endpoint();
+    let status = control_over_session(session, operation_id, cancel).await?;
+    Ok((status, endpoint))
+}
+
+async fn control_over_session(
+    mut session: NoiseSession,
+    operation_id: [u8; 16],
+    cancel: bool,
+) -> Result<SaveStatus, HelperError> {
+    let res = timeout(Duration::from_secs(5), async {
         let request_id = random_id();
         let timestamp_ms = ReplayGuard::now_ms();
         let command = if cancel {
@@ -224,7 +276,7 @@ pub async fn control_existing(
                 operation_id,
             }
         };
-        match exchange(&mut transport, &mut noise, &command).await? {
+        match exchange(&mut session, &command).await? {
             SaveReply::Cancel {
                 request_id: echoed,
                 operation_id: op,
@@ -235,11 +287,13 @@ pub async fn control_existing(
                 operation_id: op,
                 status,
             } if !cancel && ct_eq(&echoed, &request_id) && ct_eq(&op, &operation_id) => Ok(status),
-            _ => Err(anyhow!("invalid save control receipt")),
+            _ => Err(HelperError::InvalidSaveReceipt),
         }
     })
     .await
-    .context("save control timed out")?
+    .map_err(|_| HelperError::SaveTimeout)?;
+    let _ = session.close().await;
+    res
 }
 
 fn random_id() -> [u8; 16] {
@@ -247,22 +301,22 @@ fn random_id() -> [u8; 16] {
     OsRng.fill_bytes(&mut id);
     id
 }
+
 async fn exchange(
-    transport: &mut TcpFrameTransport,
-    noise: &mut NoiseTransport,
+    session: &mut NoiseSession,
     command: &SaveCommand,
-) -> Result<SaveReply> {
+) -> Result<SaveReply, HelperError> {
     let encoded = Zeroizing::new(command.to_cbor()?);
-    let ciphertext = noise.encrypt(&encoded)?;
-    transport.send_frame(&ciphertext).await?;
-    let response = transport.recv_frame().await?;
-    let plaintext = Zeroizing::new(noise.decrypt(&response)?);
+    session.send_encrypted(&encoded).await?;
+    let plaintext = session.recv_encrypted().await?;
     Ok(SaveReply::from_cbor(&plaintext)?)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use localpass_core::save::SaveMode;
+    use localpass_transport::{accept_kk_session, DEFAULT_HANDSHAKE_TIMEOUT};
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -275,18 +329,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let mut transport = TcpFrameTransport::from_stream(socket);
-            assert_eq!(transport.recv_demux().await.unwrap(), SessionKind::Save);
-            let mut hs = NoiseHandshake::new_save_responder(&phone, &pc_pub).unwrap();
-            hs.read_message(&transport.recv_frame().await.unwrap())
-                .unwrap();
-            transport
-                .send_frame(&hs.write_message(b"").unwrap())
-                .await
-                .unwrap();
-            let mut noise = hs.into_transport().unwrap();
-            let frame = transport.recv_frame().await.unwrap();
-            let plaintext = Zeroizing::new(noise.decrypt(&frame).unwrap());
+            let mut session = accept_kk_session(
+                socket,
+                &[SessionKind::Save],
+                &phone,
+                &[pc_pub],
+                DEFAULT_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            let plaintext = session.recv_encrypted().await.unwrap();
             let quote = SaveCommand::from_cbor(&plaintext).unwrap();
             let request_id = match &quote {
                 SaveCommand::Quote { request_id, .. } => *request_id,
@@ -298,12 +350,11 @@ mod tests {
                 operation_id: Some([9; 16]),
                 ttl_ms: Some(10_000),
             };
-            transport
-                .send_frame(&noise.encrypt(&reply.to_cbor().unwrap()).unwrap())
+            session
+                .send_encrypted(&reply.to_cbor().unwrap())
                 .await
                 .unwrap();
-            let frame = transport.recv_frame().await.unwrap();
-            let plaintext = Zeroizing::new(noise.decrypt(&frame).unwrap());
+            let plaintext = session.recv_encrypted().await.unwrap();
             let candidate = SaveCommand::from_cbor(&plaintext).unwrap();
             let request_id = match &candidate {
                 SaveCommand::Password {
@@ -318,8 +369,8 @@ mod tests {
                 operation_id: [9; 16],
                 status: SaveStatus::Pending,
             };
-            transport
-                .send_frame(&noise.encrypt(&reply.to_cbor().unwrap()).unwrap())
+            session
+                .send_encrypted(&reply.to_cbor().unwrap())
                 .await
                 .unwrap();
         });
@@ -347,6 +398,7 @@ mod tests {
             .is_err());
         server.await.unwrap();
     }
+
     #[tokio::test]
     async fn lost_ack_is_queried_without_resending_candidate() {
         let pc = StaticKeypair::generate().unwrap();
@@ -358,18 +410,16 @@ mod tests {
         let server = tokio::spawn(async move {
             for connection in 0..2 {
                 let (socket, _) = listener.accept().await.unwrap();
-                let mut transport = TcpFrameTransport::from_stream(socket);
-                assert_eq!(transport.recv_demux().await.unwrap(), SessionKind::Save);
-                let mut hs = NoiseHandshake::new_save_responder(&phone, &pc_pub).unwrap();
-                hs.read_message(&transport.recv_frame().await.unwrap())
-                    .unwrap();
-                transport
-                    .send_frame(&hs.write_message(b"").unwrap())
-                    .await
-                    .unwrap();
-                let mut noise = hs.into_transport().unwrap();
-                let frame = transport.recv_frame().await.unwrap();
-                let plaintext = Zeroizing::new(noise.decrypt(&frame).unwrap());
+                let mut session = accept_kk_session(
+                    socket,
+                    &[SessionKind::Save],
+                    &phone,
+                    &[pc_pub],
+                    DEFAULT_HANDSHAKE_TIMEOUT,
+                )
+                .await
+                .unwrap();
+                let plaintext = session.recv_encrypted().await.unwrap();
                 let command = SaveCommand::from_cbor(&plaintext).unwrap();
                 if connection == 0 {
                     let request_id = match &command {
@@ -382,12 +432,11 @@ mod tests {
                         operation_id: Some([9; 16]),
                         ttl_ms: Some(10_000),
                     };
-                    transport
-                        .send_frame(&noise.encrypt(&reply.to_cbor().unwrap()).unwrap())
+                    session
+                        .send_encrypted(&reply.to_cbor().unwrap())
                         .await
                         .unwrap();
-                    let frame = transport.recv_frame().await.unwrap();
-                    let plaintext = Zeroizing::new(noise.decrypt(&frame).unwrap());
+                    let plaintext = session.recv_encrypted().await.unwrap();
                     assert!(matches!(
                         SaveCommand::from_cbor(&plaintext).unwrap(),
                         SaveCommand::Password { .. }
@@ -407,8 +456,8 @@ mod tests {
                         operation_id: [9; 16],
                         status: SaveStatus::Done,
                     };
-                    transport
-                        .send_frame(&noise.encrypt(&reply.to_cbor().unwrap()).unwrap())
+                    session
+                        .send_encrypted(&reply.to_cbor().unwrap())
                         .await
                         .unwrap();
                 }
