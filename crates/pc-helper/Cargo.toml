@@ -9,6 +9,15 @@ publish = false
 name = "localpass-pc-helper"
 path = "src/main.rs"
 
+[[bin]]
+name = "export-ts-types"
+path = "src/bin/export_ts_types.rs"
+required-features = ["ts-export"]
+
+[features]
+default = []
+ts-export = ["dep:ts-rs", "localpass-core/ts-export"]
+
 [dependencies]
 tempfile.workspace = true
 localpass-core = { path = "../localpass-core" }
@@ -26,6 +35,7 @@ qrcode.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ts-rs = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 aes-gcm.workspace = true

@@ -13,7 +13,8 @@ use zeroize::Zeroizing;
 use crate::fill::{execute_fill, FillOutcome, FillParams};
 use crate::keystore::{protect_local, unprotect_local, write_atomic, PcKeyStore};
 use crate::native_messaging::{
-    read_native_frame, write_native_frame, NativeRequest, NativeResponse,
+    read_native_frame, write_native_frame, ListDevicesData, NativeRequest, NativeResponse,
+    RemoveDeviceData, SetPreferencesData, StartPairData, StatusData, WaitPairData,
 };
 use crate::pairing::{
     acquire_listener, advertised_endpoint, confirm_pair, generate_pairing_params, init_pair_status,
@@ -112,7 +113,10 @@ impl PcHelperService {
                 session_id,
                 confirmed,
             } => match confirm_pair(&self.data_dir, &session_id, confirmed) {
-                Ok(status) => NativeResponse::success("confirm_pair", json!(status)),
+                Ok(status) => NativeResponse::success(
+                    "confirm_pair",
+                    json!(WaitPairData::from_status(&status)),
+                ),
                 Err(error) => {
                     NativeResponse::failure("confirm_pair", error.to_string(), json!(null))
                 }
@@ -177,7 +181,9 @@ impl PcHelperService {
         match result {
             Ok(()) => NativeResponse::success(
                 "set_preferences",
-                json!({ "allow_dev_localhost": self.dev_localhost_enabled() }),
+                json!(SetPreferencesData {
+                    allow_dev_localhost: self.dev_localhost_enabled(),
+                }),
             ),
             Err(error) => {
                 NativeResponse::failure("set_preferences", error.to_string(), json!(null))
@@ -189,23 +195,21 @@ impl PcHelperService {
         let guard = self.store.lock().await;
         let devices: Vec<DeviceInfoView> =
             guard.devices().iter().map(DeviceInfoView::from).collect();
-        NativeResponse::success(
-            "status",
-            json!({
-                "pc_id": guard.pc_id(),
-                "pc_name": guard.pc_name(),
-                "paired_count": devices.len(),
-                "allow_dev_localhost": self.dev_localhost_enabled(),
-                "devices": devices,
-            }),
-        )
+        let data = StatusData {
+            pc_id: guard.pc_id().to_string(),
+            pc_name: guard.pc_name().to_string(),
+            paired_count: devices.len(),
+            allow_dev_localhost: self.dev_localhost_enabled(),
+            devices,
+        };
+        NativeResponse::success("status", json!(data))
     }
 
     async fn handle_list_devices(&self) -> NativeResponse {
         let guard = self.store.lock().await;
         let devices: Vec<DeviceInfoView> =
             guard.devices().iter().map(DeviceInfoView::from).collect();
-        NativeResponse::success("list_devices", json!({ "devices": devices }))
+        NativeResponse::success("list_devices", json!(ListDevicesData { devices }))
     }
 
     async fn handle_remove_device(&self, phone_id: String) -> NativeResponse {
@@ -213,12 +217,15 @@ impl PcHelperService {
         match guard.remove_device(&phone_id) {
             Ok(removed) => NativeResponse::success(
                 "remove_device",
-                json!({ "removed": removed, "phone_id": phone_id }),
+                json!(RemoveDeviceData { removed, phone_id }),
             ),
             Err(e) => NativeResponse::failure(
                 "remove_device",
                 e.to_string(),
-                json!({ "removed": false, "phone_id": phone_id }),
+                json!(RemoveDeviceData {
+                    removed: false,
+                    phone_id,
+                }),
             ),
         }
     }
@@ -231,11 +238,11 @@ impl PcHelperService {
         match self.start_pair(pc_name, bind_addr).await {
             Ok(data) => NativeResponse::success(
                 "start_pair",
-                json!({
-                    "qr_svg": data.qr_svg,
-                    "session_id": data.session_id,
-                    "expires_at": data.expires_at,
-                    "listen_addr": data.listen_addr,
+                json!(StartPairData {
+                    qr_svg: data.qr_svg,
+                    session_id: data.session_id,
+                    expires_at: data.expires_at,
+                    listen_addr: data.listen_addr,
                 }),
             ),
             Err(error) => NativeResponse::failure("start_pair", error.to_string(), json!(null)),
@@ -324,10 +331,10 @@ impl PcHelperService {
 
     fn handle_pair_status(&self, command: &str) -> NativeResponse {
         match read_pair_status(&self.data_dir) {
-            Ok(Some(status)) => NativeResponse::success(command, json!(status)),
-            Ok(None) => {
-                NativeResponse::success(command, json!({ "stage": "none", "paired": false }))
+            Ok(Some(status)) => {
+                NativeResponse::success(command, json!(WaitPairData::from_status(&status)))
             }
+            Ok(None) => NativeResponse::success(command, json!(WaitPairData::none())),
             Err(error) => NativeResponse::failure(command, error.to_string(), json!(null)),
         }
     }
@@ -358,17 +365,21 @@ impl PcHelperService {
         &self,
         origin: String,
         top_level_origin: String,
-        action: String,
+        action: localpass_core::FillAction,
         phone_id: Option<String>,
         endpoint: Option<String>,
         timeout_ms: Option<u32>,
     ) -> NativeResponse<FillOutcome> {
+        let action_str = match action {
+            localpass_core::FillAction::Login => "login",
+            localpass_core::FillAction::Totp => "totp",
+        };
         match execute_fill(
             &self.store,
             FillParams {
                 origin: &origin,
                 top_level_origin: &top_level_origin,
-                action: &action,
+                action: action_str,
                 phone_id: phone_id.as_deref(),
                 explicit_endpoint: endpoint.as_deref(),
                 timeout_ms,

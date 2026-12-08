@@ -1,6 +1,7 @@
 import { SaveBroker } from "./background-save.js";
 import type { SaveMessage } from "./shared/save-protocol.js";
 import { BackgroundController } from "./background-core.js";
+import { ensureWasmReady } from "./shared/wasm-runtime.js";
 import type {
   BackgroundRequest,
   InjectCredentialsAck,
@@ -100,6 +101,7 @@ chrome.permissions.onAdded.addListener((permissions) => {
   if (permissions.permissions?.includes("webNavigation")) installNavigationListener();
 });
 installNavigationListener();
+void ensureWasmReady().catch(() => undefined);
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object" || typeof (message as { type?: unknown }).type !== "string") {
     return false;
@@ -110,7 +112,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       type === "LOCALPASS_SAVE_CANDIDATE" ||
       type === "LOCALPASS_SAVE_CANCEL" || type === "LOCALPASS_SAVE_STATUS" || type === "LOCALPASS_SAVE_DISMISS" ||
       type === "LOCALPASS_SAVE_VIEW" || type === "LOCALPASS_SAVE_ABORT") {
-    void saveBroker.handle(message as SaveMessage, sender).then(sendResponse)
+    void ensureWasmReady()
+      .then(() => saveBroker.handle(message as SaveMessage, sender))
+      .then(sendResponse)
       .catch(() => sendResponse({ ok: false, error: "Save unavailable." }));
     return true;
   }
@@ -119,18 +123,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  void controller
-    .handleMessage(req, {
-      id: sender.id,
-      isPopupContext:
-        sender.id === chrome.runtime.id &&
-        sender.tab === undefined &&
-        sender.url === chrome.runtime.getURL("popup.html"),
-      tab: sender.tab ? { id: sender.tab.id, url: sender.tab.url } : undefined,
-      frameId: sender.frameId,
-      origin: sender.origin,
-      url: sender.url,
-    })
+  void ensureWasmReady()
+    .then(() =>
+      controller.handleMessage(req, {
+        id: sender.id,
+        isPopupContext:
+          sender.id === chrome.runtime.id &&
+          sender.tab === undefined &&
+          sender.url === chrome.runtime.getURL("popup.html"),
+        tab: sender.tab ? { id: sender.tab.id, url: sender.tab.url } : undefined,
+        frameId: sender.frameId,
+        origin: sender.origin,
+        url: sender.url,
+      })
+    )
     .then((res) => sendResponse(res))
     .catch((err) => {
       sendResponse({

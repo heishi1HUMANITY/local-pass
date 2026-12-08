@@ -178,7 +178,7 @@ async fn fill_client_checks_ttl_and_request_id_echo() {
         .handle_request(NativeRequest::Fill {
             origin: "https://example.com".into(),
             top_level_origin: "https://example.com".into(),
-            action: "login".into(),
+            action: localpass_core::FillAction::Login,
             phone_id: Some("phone-fill-1".into()),
             endpoint: Some(addr),
             timeout_ms: Some(5000),

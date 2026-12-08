@@ -33,9 +33,16 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: extension/package-lock.json
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: node scripts/build-extension-wasm.mjs
       - run: npm ci && npm run build
         working-directory: extension
       - run: |
+          test -f extension/dist/wasm/localpass_wasm_bg.wasm
+          ! grep -q "localpass_wasm" extension/dist/content.js
           cp LICENSE docs/DISTRIBUTION.md spec/public_suffix_list.dat extension/dist/
           cd extension/dist
           zip -qr ../../localpass-chromium-unpacked.zip .

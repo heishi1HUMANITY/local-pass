@@ -1,9 +1,42 @@
+use serde::Serialize;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use url::{Host, Url};
 
 use crate::error::ProtocolError;
+
+/// Structured origin validation error codes shared with WASM / Browser Extension callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OriginErrorCode {
+    EmptyOrOpaque,
+    InvalidUrl,
+    UserinfoForbidden,
+    PathOrQueryForbidden,
+    InsecureScheme,
+    UnsupportedScheme,
+    OriginMismatch,
+}
+
+/// Detailed origin validation error with both machine-readable code and message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginValidationError {
+    pub code: OriginErrorCode,
+    pub message: String,
+}
+
+impl From<OriginValidationError> for ProtocolError {
+    fn from(err: OriginValidationError) -> Self {
+        match err.code {
+            OriginErrorCode::OriginMismatch => ProtocolError::CrossOriginIframe {
+                origin: String::new(),
+                top_level_origin: String::new(),
+            },
+            _ => ProtocolError::InvalidOrigin(err.message),
+        }
+    }
+}
 
 /// Canonicalized and policy-checked origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +46,37 @@ pub struct CanonicalOrigin {
     pub ascii_host: String,
     pub port: Option<u16>,
     pub idn_warning: bool,
+}
+
+impl CanonicalOrigin {
+    /// Returns `true` when this origin is an allowed `http://localhost` or `http://127.0.0.1` dev origin.
+    pub fn is_dev_localhost(&self) -> bool {
+        self.scheme == "http" && (self.ascii_host == "localhost" || self.ascii_host == "127.0.0.1")
+    }
+}
+
+fn has_authority_userinfo(raw_input: &str) -> bool {
+    if let Some((_, after_scheme)) = raw_input.split_once("://") {
+        let authority = after_scheme
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or(after_scheme);
+        return authority.contains('@');
+    }
+    false
+}
+
+fn has_origin_extra_components(raw_input: &str) -> bool {
+    let Some((_, after_scheme)) = raw_input.split_once("://") else {
+        return true;
+    };
+    if after_scheme.contains('?') || after_scheme.contains('#') {
+        return true;
+    }
+    match after_scheme.find(['/', '\\']) {
+        None => false,
+        Some(idx) => &after_scheme[idx..] != "/",
+    }
 }
 
 /// Policy-enforcing origin validator and domain matcher (`spec/protocol.md` §5).
@@ -29,85 +93,153 @@ impl OriginValidator {
         }
     }
 
-    /// Canonicalizes an origin string and enforces the scheme policy.
-    pub fn canonicalize(&self, raw: &str) -> Result<CanonicalOrigin, ProtocolError> {
+    /// Canonicalizes an origin-only string and returns structured error codes.
+    pub fn canonicalize_detailed(
+        &self,
+        raw: &str,
+    ) -> Result<CanonicalOrigin, OriginValidationError> {
+        self.parse_detailed(raw, true)
+    }
+
+    /// Extracts a canonical origin from a full tab or frame URL (allowing and stripping path/query/fragment).
+    pub fn extract_from_url_detailed(
+        &self,
+        raw_url: &str,
+    ) -> Result<CanonicalOrigin, OriginValidationError> {
+        self.parse_detailed(raw_url, false)
+    }
+
+    /// Validates both frame and top-level URLs/origins, returning structured error codes.
+    pub fn validate_frame_urls_detailed(
+        &self,
+        frame_url_or_origin: &str,
+        top_level_url_or_origin: &str,
+    ) -> Result<CanonicalOrigin, OriginValidationError> {
+        let top = self.extract_from_url_detailed(top_level_url_or_origin)?;
+        let frame_trimmed = frame_url_or_origin.trim();
+        if frame_trimmed.eq_ignore_ascii_case("null") {
+            return Err(OriginValidationError {
+                code: OriginErrorCode::OriginMismatch,
+                message: "Blocked opaque/sandboxed cross-origin iframe.".to_string(),
+            });
+        }
+        let frame = self.extract_from_url_detailed(frame_url_or_origin)?;
+        if frame.canonical != top.canonical {
+            return Err(OriginValidationError {
+                code: OriginErrorCode::OriginMismatch,
+                message: format!(
+                    "Cross-origin iframe rejected ({} !== {}).",
+                    frame.canonical, top.canonical
+                ),
+            });
+        }
+        Ok(frame)
+    }
+
+    fn parse_detailed(
+        &self,
+        raw: &str,
+        require_origin_only: bool,
+    ) -> Result<CanonicalOrigin, OriginValidationError> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(ProtocolError::InvalidOrigin("empty origin".to_string()));
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+            return Err(OriginValidationError {
+                code: OriginErrorCode::EmptyOrOpaque,
+                message: "Opaque or empty origin is not allowed.".to_string(),
+            });
         }
 
-        let url = Url::parse(trimmed).map_err(|e| {
-            ProtocolError::InvalidOrigin(format!("parse error for '{trimmed}': {e}"))
+        if has_authority_userinfo(trimmed) {
+            return Err(OriginValidationError {
+                code: OriginErrorCode::UserinfoForbidden,
+                message: "URL userinfo (user:pass@) is forbidden.".to_string(),
+            });
+        }
+
+        if require_origin_only && trimmed.contains("://") && has_origin_extra_components(trimmed) {
+            return Err(OriginValidationError {
+                code: OriginErrorCode::PathOrQueryForbidden,
+                message: "Origin string must not include a path, query, or fragment.".to_string(),
+            });
+        }
+
+        let url = Url::parse(trimmed).map_err(|e| OriginValidationError {
+            code: OriginErrorCode::InvalidUrl,
+            message: format!("parse error for '{trimmed}': {e}"),
         })?;
 
+        let scheme = url.scheme().to_ascii_lowercase();
+        if scheme != "https" && scheme != "http" {
+            return Err(OriginValidationError {
+                code: OriginErrorCode::UnsupportedScheme,
+                message: format!("Unsupported scheme '{scheme}:'; only HTTPS is allowed."),
+            });
+        }
+
         if url.cannot_be_a_base() {
-            return Err(ProtocolError::InvalidOrigin(format!(
-                "opaque origin not allowed: {trimmed}"
-            )));
+            return Err(OriginValidationError {
+                code: OriginErrorCode::EmptyOrOpaque,
+                message: format!("opaque origin not allowed: {trimmed}"),
+            });
         }
 
         if !url.username().is_empty() || url.password().is_some() {
-            return Err(ProtocolError::InvalidOrigin(
-                "userinfo is forbidden in origin".to_string(),
-            ));
+            return Err(OriginValidationError {
+                code: OriginErrorCode::UserinfoForbidden,
+                message: "URL userinfo (user:pass@) is forbidden.".to_string(),
+            });
         }
 
-        // Also reject empty `@host` userinfo marker such as `https://@example.com`.
-        if let Some((_, after_scheme)) = trimmed.split_once("://") {
-            let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-            if authority.contains('@') {
-                return Err(ProtocolError::InvalidOrigin(
-                    "userinfo marker '@' is forbidden in origin".to_string(),
-                ));
-            }
-        }
-
-        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-            return Err(ProtocolError::InvalidOrigin(format!(
-                "origin must not contain path, query, or fragment: {trimmed}"
-            )));
+        if require_origin_only
+            && (url.path() != "/" || url.query().is_some() || url.fragment().is_some())
+        {
+            return Err(OriginValidationError {
+                code: OriginErrorCode::PathOrQueryForbidden,
+                message: format!("origin must not contain path, query, or fragment: {trimmed}"),
+            });
         }
 
         let port = url.port();
         if port == Some(0) {
-            return Err(ProtocolError::InvalidOrigin(format!(
-                "port 0 is forbidden in origin: {trimmed}"
-            )));
+            return Err(OriginValidationError {
+                code: OriginErrorCode::InvalidUrl,
+                message: format!("port 0 is forbidden in origin: {trimmed}"),
+            });
         }
 
-        let scheme = url.scheme().to_ascii_lowercase();
         let ascii_host = match url.host() {
             Some(Host::Domain(dom)) => dom.to_ascii_lowercase(),
             Some(Host::Ipv4(v4)) => v4.to_string(),
             Some(Host::Ipv6(v6)) => format!("[{v6}]"),
             None => {
-                return Err(ProtocolError::InvalidOrigin(
-                    "origin missing host".to_string(),
-                ));
+                return Err(OriginValidationError {
+                    code: OriginErrorCode::InvalidUrl,
+                    message: "origin missing host".to_string(),
+                });
             }
         };
 
         if ascii_host.is_empty() || ascii_host.ends_with('.') {
-            return Err(ProtocolError::InvalidOrigin(format!(
-                "invalid host in origin: {trimmed}"
-            )));
+            return Err(OriginValidationError {
+                code: OriginErrorCode::InvalidUrl,
+                message: format!("invalid host in origin: {trimmed}"),
+            });
         }
 
-        match scheme.as_str() {
-            "https" => {}
-            "http" => {
-                let is_allowed_dev_host = self.allow_dev_localhost
-                    && (ascii_host == "localhost" || ascii_host == "127.0.0.1");
-                if !is_allowed_dev_host {
-                    return Err(ProtocolError::InvalidOrigin(format!(
-                        "insecure http origin rejected: {trimmed}"
-                    )));
-                }
-            }
-            other => {
-                return Err(ProtocolError::InvalidOrigin(format!(
-                    "unsupported scheme '{other}' in origin: {trimmed}"
-                )));
+        if scheme == "http" {
+            let is_allowed_dev_host = self.allow_dev_localhost
+                && (ascii_host == "localhost" || ascii_host == "127.0.0.1");
+            if !is_allowed_dev_host {
+                return Err(OriginValidationError {
+                    code: OriginErrorCode::InsecureScheme,
+                    message: if self.allow_dev_localhost {
+                        "HTTP is only allowed for localhost or 127.0.0.1 in Dev Localhost mode."
+                            .to_string()
+                    } else {
+                        "HTTPS is required (enable Dev Localhost mode only for localhost/127.0.0.1)."
+                            .to_string()
+                    },
+                });
             }
         }
 
@@ -125,6 +257,11 @@ impl OriginValidator {
             port,
             idn_warning,
         })
+    }
+
+    /// Canonicalizes an origin string and enforces the scheme policy.
+    pub fn canonicalize(&self, raw: &str) -> Result<CanonicalOrigin, ProtocolError> {
+        self.canonicalize_detailed(raw).map_err(ProtocolError::from)
     }
 
     /// Validates both `origin` and `top_level_origin`, rejecting cross-origin iframes.

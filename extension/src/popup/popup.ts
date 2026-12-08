@@ -3,6 +3,7 @@ import {
   validatePasswordPolicy,
   type PasswordPolicy,
 } from "../shared/password-generator.js";
+import { ensureWasmReady, isWasmReady } from "../shared/wasm-runtime.js";
 import type { GenFillAck, SaveMessage, SaveMode, SaveViewData } from "../shared/save-protocol.js";
 import type {
   ActiveTabOriginInfo,
@@ -826,6 +827,12 @@ function syncClassTogglePairs(): void {
 
 function updateGenPolicyUi(): boolean {
   syncClassTogglePairs();
+  if (!isWasmReady()) {
+    genPolicySummary.textContent = "Loading core...";
+    genAlphabetEl.textContent = "";
+    genPolicyError.classList.add("hidden");
+    return false;
+  }
   const policy = readUiPolicy();
   const res = validatePasswordPolicy(policy);
   const reqText = res.requiredClasses.length > 0 ? res.requiredClasses.join(", ") : "none";
@@ -1045,7 +1052,7 @@ for (const el of [
 }
 
 genFillBtn.addEventListener("click", (event) => {
-  if (!event.isTrusted || genBusy) return;
+  if (!event.isTrusted || genBusy || !isWasmReady()) return;
   void (async () => {
     genBusy = true;
     updateGenButtonState();
@@ -1110,6 +1117,8 @@ async function init(): Promise<void> {
   applyI18n();
   setSaveMode("create");
   setGenMode("create");
+  genFillBtn.disabled = true;
+  await ensureWasmReady();
   await updateSavePermission();
   await updateSaveView();
   saveViewTimer = startUiInterval(() => void updateSaveView(), 500);

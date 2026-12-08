@@ -5,6 +5,7 @@ members = [
     "crates/localpass-transport",
     "crates/vault",
     "crates/mobile-ffi",
+    "crates/extension-wasm",
     "crates/pc-helper",
     "crates/phone-sim",
     "crates/e2e-tests",
@@ -44,6 +45,9 @@ proptest = "1"
 subtle = "2"
 tempfile = "3"
 uniffi = "0.29"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-cli-support = "=0.2.130"
+ts-rs = "10"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -241,6 +241,7 @@ impl PairingQrPayload {
 
 /// Requested credential action inside `FillRequest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum FillAction {
     Login,
@@ -249,6 +250,7 @@ pub enum FillAction {
 
 /// Outcome status inside `FillResponse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FillStatus {
     Approved,

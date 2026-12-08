@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { resolveGenerationSubmission, resolveSaveSubmission } from "../src/content-save-policy.js";
-import { createDefaultPasswordPolicy } from "../src/shared/password-generator.js";
 
 // Lightweight DOM prototype harness set up before importing ../src/content-save.js
 class MockNode {
@@ -278,7 +277,7 @@ test("resolveGenerationSubmission requires explicit POST and canonical HTTPS ori
   }), null);
 });
 
-test("LOCALPASS_GEN_FILL fills without document.hasFocus(), enforces readonly account match, checks disabled external submitters, and captures on trusted submit", () => {
+test("LOCALPASS_GEN_PREFLIGHT and LOCALPASS_GEN_PLACE fill without document.hasFocus(), enforce readonly account match, check disabled external submitters, and capture on trusted submit", () => {
   resetDom();
   const form = new MockFormElement({ method: "post", action: "/register" });
   form.id = "reg-form";
@@ -290,14 +289,14 @@ test("LOCALPASS_GEN_FILL fills without document.hasFocus(), enforces readonly ac
   form.append(account, pw1, pw2);
   mockDocumentElement.append(form, submitBtn);
 
-  // Mismatched readonly account rejected
+  // Mismatched readonly account rejected during preflight
   const mismatch = handleSaveContentMessage({
-    type: "LOCALPASS_GEN_FILL",
+    type: "LOCALPASS_GEN_PREFLIGHT",
     operationId: "op-mismatch-1",
     origin: "https://example.com",
     mode: "create",
     account: "bob@example.com",
-    policy: createDefaultPasswordPolicy(),
+    policyLength: 24,
     expiresAt: Date.now() + 30000,
     fillDeadlineMs: Date.now() + 5000,
   }) as { ok: boolean };
@@ -306,30 +305,46 @@ test("LOCALPASS_GEN_FILL fills without document.hasFocus(), enforces readonly ac
 
   // Matching readonly account succeeds even when document.hasFocus() is false
   mockHasFocus = false;
-  const filled = handleSaveContentMessage({
-    type: "LOCALPASS_GEN_FILL",
+  const preflight = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_PREFLIGHT",
     operationId: "op-gen-1",
     origin: "https://example.com",
     mode: "create",
     account: "alice@example.com",
-    policy: createDefaultPasswordPolicy(),
+    policyLength: 24,
     expiresAt: Date.now() + 30000,
     fillDeadlineMs: Date.now() + 5000,
   }) as { ok: boolean };
+  assert.equal(preflight.ok, true);
+
+  const placeMsg = {
+    type: "LOCALPASS_GEN_PLACE",
+    operationId: "op-gen-1",
+    origin: "https://example.com",
+    mode: "create",
+    account: "alice@example.com",
+    policyLength: 24,
+    password: "GeneratedPassword123456!",
+    expiresAt: Date.now() + 30000,
+    fillDeadlineMs: Date.now() + 5000,
+  };
+  const filled = handleSaveContentMessage(placeMsg) as { ok: boolean };
   assert.equal(filled.ok, true);
-  assert.equal(pw1.value.length, 24);
+  assert.equal(placeMsg.password, "");
+  assert.equal(pw1.value, "GeneratedPassword123456!");
   assert.equal(pw2.value, pw1.value);
   assert.deepEqual(pw1.dispatchedEvents, ["input", "change"]);
   assert.deepEqual(pw2.dispatchedEvents, ["input", "change"]);
 
   // Replay with same operationId rejected
   const replay = handleSaveContentMessage({
-    type: "LOCALPASS_GEN_FILL",
+    type: "LOCALPASS_GEN_PLACE",
     operationId: "op-gen-1",
     origin: "https://example.com",
     mode: "create",
     account: "alice@example.com",
-    policy: createDefaultPasswordPolicy(),
+    policyLength: 24,
+    password: "GeneratedPassword123456!",
     expiresAt: Date.now() + 30000,
     fillDeadlineMs: Date.now() + 5000,
   }) as { ok: boolean };
@@ -347,7 +362,7 @@ test("LOCALPASS_GEN_FILL fills without document.hasFocus(), enforces readonly ac
   assert.equal(cand.destination, "https://example.com/register");
 });
 
-test("LOCALPASS_GEN_FILL declines before either write on maxLength < policy.length and handles partial fill on target 2 failure", () => {
+test("LOCALPASS_GEN_PREFLIGHT and LOCALPASS_GEN_PLACE enforce maxLength, handle partial fill, and block late place after LOCALPASS_GEN_DISARM", () => {
   resetDom();
   const form = new MockFormElement({ method: "post", action: "/change" });
   const curPw = new MockInputElement({ type: "password", autocomplete: "current-password", value: "old-secret" });
@@ -358,12 +373,12 @@ test("LOCALPASS_GEN_FILL declines before either write on maxLength < policy.leng
   mockDocumentElement.append(form);
 
   const maxLenDecline = handleSaveContentMessage({
-    type: "LOCALPASS_GEN_FILL",
+    type: "LOCALPASS_GEN_PREFLIGHT",
     operationId: "op-maxlen-1",
     origin: "https://example.com",
     mode: "replace",
     account: "alice",
-    policy: createDefaultPasswordPolicy(), // length 24
+    policyLength: 24,
     expiresAt: Date.now() + 30000,
     fillDeadlineMs: Date.now() + 5000,
   }) as { ok: boolean; errorCode?: string; maxLength?: number };
@@ -373,29 +388,33 @@ test("LOCALPASS_GEN_FILL declines before either write on maxLength < policy.leng
   assert.equal(pw1.value, "");
   assert.equal(pw2.value, "");
 
-  // Immediate consumption: replaying the declined operationId is rejected even after fixing maxLength
+  // Disarm consumes the operationId so any late LOCALPASS_GEN_PLACE is rejected
   pw2._maxLength = -1;
-  const replayDeclined = handleSaveContentMessage({
-    type: "LOCALPASS_GEN_FILL",
-    operationId: "op-maxlen-1",
+  handleSaveContentMessage({ type: "LOCALPASS_GEN_DISARM", operationId: "op-disarm-1" });
+  const latePlace = handleSaveContentMessage({
+    type: "LOCALPASS_GEN_PLACE",
+    operationId: "op-disarm-1",
     origin: "https://example.com",
     mode: "replace",
     account: "alice",
-    policy: createDefaultPasswordPolicy(),
+    policyLength: 24,
+    password: "GeneratedPassword123456!",
     expiresAt: Date.now() + 30000,
     fillDeadlineMs: Date.now() + 5000,
   }) as { ok: boolean };
-  assert.equal(replayDeclined.ok, false);
+  assert.equal(latePlace.ok, false);
+  assert.equal(pw1.value, "");
 
   // Partial fill: pw2 throws on setter after pw1 is written
   pw2._throwOnSet = true;
   const partial = handleSaveContentMessage({
-    type: "LOCALPASS_GEN_FILL",
+    type: "LOCALPASS_GEN_PLACE",
     operationId: "op-partial-1",
     origin: "https://example.com",
     mode: "replace",
     account: "alice",
-    policy: createDefaultPasswordPolicy(),
+    policyLength: 24,
+    password: "GeneratedPassword123456!",
     expiresAt: Date.now() + 30000,
     fillDeadlineMs: Date.now() + 5000,
   }) as { ok: boolean; partiallyFilled?: boolean; errorCode?: string };
@@ -418,12 +437,13 @@ test("account A->B change after fill is rejected at submit capture, and user-edi
   mockDocumentElement.append(form);
 
   const filled = handleSaveContentMessage({
-    type: "LOCALPASS_GEN_FILL",
+    type: "LOCALPASS_GEN_PLACE",
     operationId: "op-ab-1",
     origin: "https://example.com",
     mode: "create",
     account: "alice@example.com",
-    policy: createDefaultPasswordPolicy(),
+    policyLength: 24,
+    password: "GeneratedPassword123456!",
     expiresAt: Date.now() + 30000,
     fillDeadlineMs: Date.now() + 5000,
   }) as { ok: boolean };
@@ -447,12 +467,13 @@ test("account A->B change after fill is rejected at submit capture, and user-edi
   mockDocumentElement.append(form2);
 
   const filled2 = handleSaveContentMessage({
-    type: "LOCALPASS_GEN_FILL",
+    type: "LOCALPASS_GEN_PLACE",
     operationId: "op-edit-1",
     origin: "https://example.com",
     mode: "create",
     account: "alice@example.com",
-    policy: createDefaultPasswordPolicy(),
+    policyLength: 24,
+    password: "GeneratedPassword123456!",
     expiresAt: Date.now() + 30000,
     fillDeadlineMs: Date.now() + 5000,
   }) as { ok: boolean };

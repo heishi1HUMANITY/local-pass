@@ -1,11 +1,51 @@
 use crate::cbor::{decode_cbor, encode_cbor};
 use crate::error::ProtocolError;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 pub const MAX_SAVE_QUOTE_TTL_MS: u32 = 120_000;
 pub const MAX_SAVE_USERNAME_BYTES: usize = 512;
 pub const MAX_SAVE_PASSWORD_BYTES: usize = 1024;
+
+/// Validates a save account/username string (`1..=512` UTF-8 bytes, no C0/C1/Bidi_Control).
+pub fn is_valid_save_account(account: &str) -> bool {
+    if account.is_empty() || account.len() > MAX_SAVE_USERNAME_BYTES {
+        return false;
+    }
+    !account.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+/// Validates a save password string (`1..=1024` UTF-8 bytes).
+pub fn is_valid_save_password(password: &str) -> bool {
+    !password.is_empty() && password.len() <= MAX_SAVE_PASSWORD_BYTES
+}
+
+/// Validates a canonical 22-character unpadded base64url 16-byte `operation_id`.
+pub fn is_valid_save_operation_id_b64(op_id: &str) -> bool {
+    if op_id.len() != 22 {
+        return false;
+    }
+    URL_SAFE_NO_PAD
+        .decode(op_id)
+        .map(|bytes| bytes.len() == 16)
+        .unwrap_or(false)
+}
+
+/// Validates a save quote TTL in milliseconds (`1..=120_000`).
+pub fn is_valid_save_quote_ttl_ms(ttl_ms: u32) -> bool {
+    (1..=MAX_SAVE_QUOTE_TTL_MS).contains(&ttl_ms)
+}
 
 mod id {
     use serde::de::{Error, Visitor};
@@ -33,12 +73,14 @@ mod id {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum SaveMode {
     Create,
     Replace,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SaveStatus {
     Pending,
@@ -117,23 +159,7 @@ impl SaveCommand {
                     "save origins must be canonical".into(),
                 ));
             }
-            let invalid_account = username.chars().any(|c| {
-                c.is_control()
-                    || matches!(
-                        c,
-                        '\u{061c}'
-                            | '\u{200e}'
-                            | '\u{200f}'
-                            | '\u{202a}'..='\u{202e}'
-                            | '\u{2066}'..='\u{2069}'
-                    )
-            });
-            if username.is_empty()
-                || username.len() > MAX_SAVE_USERNAME_BYTES
-                || invalid_account
-                || new_password.is_empty()
-                || new_password.len() > MAX_SAVE_PASSWORD_BYTES
-            {
+            if !is_valid_save_account(username) || !is_valid_save_password(new_password) {
                 return Err(ProtocolError::CborDecode("invalid save candidate".into()));
             }
         }

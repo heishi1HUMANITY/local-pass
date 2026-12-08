@@ -141,7 +141,7 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
             .handle_request(NativeRequest::Fill {
                 origin: "https://xn--pple-43d.com".into(),
                 top_level_origin: "https://xn--pple-43d.com".into(),
-                action: "login".into(),
+                action: localpass_core::FillAction::Login,
                 phone_id: None,
                 endpoint: Some(ep_clone),
                 timeout_ms: Some(5000),
@@ -227,7 +227,7 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
         sim.handle_request(NativeRequest::Fill {
             origin: "https://xn--pple-43d.com".into(),
             top_level_origin: "https://xn--pple-43d.com".into(),
-            action: "totp".into(),
+            action: localpass_core::FillAction::Totp,
             phone_id: None,
             endpoint: Some(endpoint),
             timeout_ms: Some(5000),
@@ -265,7 +265,7 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
         .handle_request(NativeRequest::Fill {
             origin: "https://evil.com".into(),
             top_level_origin: "https://example.com".into(),
-            action: "login".into(),
+            action: localpass_core::FillAction::Login,
             phone_id: None,
             endpoint: Some(phone_ep.clone()),
             timeout_ms: Some(3000),
@@ -278,7 +278,7 @@ async fn pc_helper_and_phone_sim_pair_and_fill_auto_and_interactive_ui() {
         .handle_request(NativeRequest::Fill {
             origin: "https://missing.example.org".into(),
             top_level_origin: "https://missing.example.org".into(),
-            action: "login".into(),
+            action: localpass_core::FillAction::Login,
             phone_id: None,
             endpoint: Some(phone_ep),
             timeout_ms: Some(3000),

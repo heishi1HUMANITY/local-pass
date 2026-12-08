@@ -89,7 +89,11 @@ try {
 
     & cargo clippy --locked --workspace --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
-    & cargo check --locked --target wasm32-unknown-unknown -p localpass-core
+    & cargo clippy --locked -p localpass-pc-helper --features ts-export --all-targets -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw "cargo clippy (pc-helper ts-export) failed" }
+    & cargo clippy --locked -p localpass-wasm --features bindgen-cli --all-targets -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw "cargo clippy (localpass-wasm bindgen-cli) failed" }
+    & cargo check --locked --target wasm32-unknown-unknown -p localpass-core -p localpass-wasm
     if ($LASTEXITCODE -ne 0) { throw "wasm32 check failed" }
     $clippyStatus = "PASS"
 
@@ -100,6 +104,8 @@ try {
     $ErrorActionPreference = "Stop"
     $rustLines | ForEach-Object { Write-Host "$_" }
     if ($rustExit -ne 0) { throw "cargo test --workspace failed" }
+    & cargo test --locked -p localpass-pc-helper --features ts-export
+    if ($LASTEXITCODE -ne 0) { throw "ts-export drift check failed" }
     $passedSum = 0
     foreach ($line in $rustLines) {
         if ("$line" -match "test result: ok\. (\d+) passed") {
@@ -109,7 +115,9 @@ try {
     $rustTestsStatus = "PASS"
     $rustSummary = "$passedSum passed, 0 failed across unit, property, state-machine, and binary E2E suites"
 
-    Write-Host "=== [4/7] Running Browser Extension Typecheck, Build & Tests ===" -ForegroundColor Cyan
+    Write-Host "=== [4/7] Running Browser Extension WASM Build, Typecheck, Build & Tests ===" -ForegroundColor Cyan
+    & node scripts/build-extension-wasm.mjs
+    if ($LASTEXITCODE -ne 0) { throw "build-extension-wasm.mjs failed" }
     $ExtDir = Join-Path $RepoRoot "extension"
     Push-Location $ExtDir
     try {

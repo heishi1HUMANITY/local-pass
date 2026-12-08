@@ -1,8 +1,13 @@
-import { permitsGesture, resolveGenerationSubmission, resolveSaveSubmission } from "./content-save-policy.js";
-import { extractCanonicalOrigin } from "./shared/origin.js";
-import { generatePassword, validatePasswordPolicy } from "./shared/password-generator.js";
+import { domHttpsOrigin, permitsGesture, resolveGenerationSubmission, resolveSaveSubmission } from "./content-save-policy.js";
 import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
-import { utf8Length, type GenFillAck, type GenFillMessage, type SaveArm, type SaveCandidate } from "./shared/save-protocol.js";
+import {
+  utf8Length,
+  type GenFillAck,
+  type GenPlaceMessage,
+  type GenPreflightMessage,
+  type SaveArm,
+  type SaveCandidate,
+} from "./shared/save-protocol.js";
 
 type FormFields = { form: HTMLFormElement; passwords: HTMLInputElement[]; account: HTMLInputElement | null };
 type Armed = { request: SaveArm; fields: FormFields; expired: boolean; used: boolean; generatedMode: boolean; timer: TimerHandle };
@@ -185,8 +190,7 @@ function abort(snapshot: Armed): void {
 }
 function currentCanonicalHttpsOrigin(): string | null {
   const rawUrl = String(documentUrl?.call(document) ?? window.location.href);
-  const res = extractCanonicalOrigin(rawUrl, { allowDevLocalhost: false });
-  return res.ok && res.scheme === "https" ? res.origin : null;
+  return domHttpsOrigin(rawUrl);
 }
 
 function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | null): void {
@@ -255,26 +259,31 @@ document.addEventListener("submit", (event) => {
   capture(event, snapshot, submitter);
 }, false);
 
-function handleGenFill(request: GenFillMessage): GenFillAck {
-  if (typeof request.operationId !== "string" || !request.operationId || consumedGenOperations.has(request.operationId)) {
-    return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
-  }
-  consumedGenOperations.add(request.operationId);
-
+function validateGenContextAndForm(request: {
+  origin: string;
+  mode: string;
+  account: string;
+  policyLength: number;
+  expiresAt: number;
+  fillDeadlineMs: number;
+}): { ok: true; fields: FormFields } | { ok: false; ack: GenFillAck } {
   const docOrigin = currentCanonicalHttpsOrigin();
   if (window.top !== window || visibility?.call(document) !== "visible" ||
       docOrigin !== request.origin ||
       !["create", "replace"].includes(request.mode) ||
+      !Number.isInteger(request.policyLength) || request.policyLength < 16 || request.policyLength > 128 ||
       typeof request.expiresAt !== "number" || Date.now() >= request.expiresAt ||
       typeof request.fillDeadlineMs !== "number" || Date.now() >= request.fillDeadlineMs) {
-    return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page context is not eligible for generation." };
-  }
-  const policyCheck = validatePasswordPolicy(request.policy);
-  if (!policyCheck.ok) {
-    return { ok: false, errorCode: "GENERATION_FAILED", error: policyCheck.error };
+    return {
+      ok: false,
+      ack: { ok: false, errorCode: "INVALID_CONTEXT", error: "Page context is not eligible for generation." },
+    };
   }
   if (!inputValueSetter) {
-    return { ok: false, errorCode: "GENERATION_FAILED", error: "Input value setter unavailable." };
+    return {
+      ok: false,
+      ack: { ok: false, errorCode: "GENERATION_FAILED", error: "Input value setter unavailable." },
+    };
   }
 
   const forms = Array.from(Document.prototype.querySelectorAll.call(document, "form")) as HTMLFormElement[];
@@ -292,131 +301,177 @@ function handleGenFill(request: GenFillMessage): GenFillAck {
   });
 
   if (eligible.length !== 1) {
-    return { ok: false, errorCode: "NO_ELIGIBLE_FORM", error: "No single eligible HTTPS POST form with matching account was found." };
+    return {
+      ok: false,
+      ack: { ok: false, errorCode: "NO_ELIGIBLE_FORM", error: "No single eligible HTTPS POST form with matching account was found." },
+    };
   }
   const fields = eligible[0]!;
   if (!fields.passwords.every(isRequiredAndEmpty)) {
-    return { ok: false, errorCode: "NOT_REQUIRED_OR_NON_EMPTY", error: "Password fields must be required and empty before generation." };
+    return {
+      ok: false,
+      ack: { ok: false, errorCode: "NOT_REQUIRED_OR_NON_EMPTY", error: "Password fields must be required and empty before generation." },
+    };
   }
   for (const pw of fields.passwords) {
     const ml = maxLengthOf(pw);
-    if (ml >= 0 && ml < policyCheck.policy.length) {
+    if (ml >= 0 && ml < request.policyLength) {
       return {
         ok: false,
-        errorCode: "MAX_LENGTH_EXCEEDED",
-        maxLength: ml,
-        error: `Target password field maxLength (${ml}) is smaller than policy length (${policyCheck.policy.length}).`,
+        ack: {
+          ok: false,
+          errorCode: "MAX_LENGTH_EXCEEDED",
+          maxLength: ml,
+          error: `Target password field maxLength (${ml}) is smaller than policy length (${request.policyLength}).`,
+        },
       };
     }
   }
+  return { ok: true, fields };
+}
 
-  let generated = "";
-  try {
-    generated = generatePassword(policyCheck.policy, { deadlineMs: request.fillDeadlineMs });
-  } catch (err) {
-    generated = "";
-    return { ok: false, errorCode: "GENERATION_FAILED", error: err instanceof Error ? err.message : "Password generation failed." };
+function isVisibleAsciiPassword(pw: string, expectedLength: number): boolean {
+  if (pw.length !== expectedLength || pw.length < 16 || pw.length > 128) {
+    return false;
   }
-
-  const target1 = fields.passwords[0]!;
-  try {
-    inputValueSetter.call(target1, generated);
-  } catch {
-    generated = "";
-    return { ok: false, errorCode: "GENERATION_FAILED", error: "Failed to write password field." };
+  for (let i = 0; i < pw.length; i++) {
+    const code = pw.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) return false;
   }
+  return true;
+}
 
-  if (fields.passwords.length === 2) {
-    const target2 = fields.passwords[1]!;
-    const recheckOrigin = currentCanonicalHttpsOrigin();
-    const recheckFields = fieldsFor(fields.form);
-    const accountOk = recheckFields !== null && sameFields(fields, recheckFields) &&
-      (request.mode === "create"
-        ? (recheckFields.account !== null && typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)
-        : (recheckFields.account === null || (typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)));
-    const ml2 = maxLengthOf(target2);
-    const contextOk = Date.now() < request.fillDeadlineMs && Date.now() < request.expiresAt &&
-      window.top === window && visibility?.call(document) === "visible" &&
-      recheckOrigin === request.origin &&
-      connected?.call(fields.form) === true && connected?.call(target2) === true &&
-      visible(target2) && isRequiredAndEmpty(target2) &&
-      (ml2 < 0 || ml2 >= policyCheck.policy.length) && accountOk &&
-      formSupportsGenerationSubmission(fields.form);
+function handleGenPreflight(request: GenPreflightMessage): GenFillAck {
+  if (typeof request.operationId !== "string" || !request.operationId || consumedGenOperations.has(request.operationId)) {
+    return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
+  }
+  const check = validateGenContextAndForm(request);
+  return check.ok ? { ok: true } : check.ack;
+}
 
-    if (!contextOk) {
-      generated = "";
-      armed?.timer.cancel();
-      armed = null;
-      showIndicator(target1, "LocalPass partially filled. Clear password fields before retrying.");
-      return {
-        ok: false,
-        partiallyFilled: true,
-        errorCode: "PARTIALLY_FILLED",
-        error: "Confirmation field validation failed after first write. Clear password fields before retrying.",
-      };
+function handleGenPlace(request: GenPlaceMessage): GenFillAck {
+  let pw = typeof request.password === "string" ? request.password : "";
+  request.password = "";
+  try {
+    if (typeof request.operationId !== "string" || !request.operationId || consumedGenOperations.has(request.operationId)) {
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
     }
+    consumedGenOperations.add(request.operationId);
+
+    const check = validateGenContextAndForm(request);
+    if (!check.ok) {
+      return check.ack;
+    }
+    if (!isVisibleAsciiPassword(pw, request.policyLength)) {
+      return { ok: false, errorCode: "GENERATION_FAILED", error: "Invalid generated password payload." };
+    }
+
+    const fields = check.fields;
+    const target1 = fields.passwords[0]!;
     try {
-      inputValueSetter.call(target2, generated);
+      inputValueSetter!.call(target1, pw);
     } catch {
-      generated = "";
-      armed?.timer.cancel();
-      armed = null;
-      showIndicator(target1, "LocalPass partially filled. Clear password fields before retrying.");
-      return {
-        ok: false,
-        partiallyFilled: true,
-        errorCode: "PARTIALLY_FILLED",
-        error: "Failed to write confirmation password field. Clear password fields before retrying.",
-      };
+      return { ok: false, errorCode: "GENERATION_FAILED", error: "Failed to write password field." };
     }
-  }
 
-  generated = "";
-  for (const pw of fields.passwords) {
-    pw.dispatchEvent(new Event("input", { bubbles: true }));
-    pw.dispatchEvent(new Event("change", { bubbles: true }));
-  }
+    if (fields.passwords.length === 2) {
+      const target2 = fields.passwords[1]!;
+      const recheckOrigin = currentCanonicalHttpsOrigin();
+      const recheckFields = fieldsFor(fields.form);
+      const accountOk = recheckFields !== null && sameFields(fields, recheckFields) &&
+        (request.mode === "create"
+          ? (recheckFields.account !== null && typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)
+          : (recheckFields.account === null || (typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)));
+      const ml2 = maxLengthOf(target2);
+      const contextOk = Date.now() < request.fillDeadlineMs && Date.now() < request.expiresAt &&
+        window.top === window && visibility?.call(document) === "visible" &&
+        recheckOrigin === request.origin &&
+        connected?.call(fields.form) === true && connected?.call(target2) === true &&
+        visible(target2) && isRequiredAndEmpty(target2) &&
+        (ml2 < 0 || ml2 >= request.policyLength) && accountOk &&
+        formSupportsGenerationSubmission(fields.form);
 
-  armed?.timer.cancel();
-  const armRequest: SaveArm = {
-    type: "LOCALPASS_SAVE_ARM",
-    operationId: request.operationId,
-    origin: request.origin,
-    mode: request.mode,
-    account: request.account,
-    expiresAt: request.expiresAt,
-  };
-  const snapshot: Armed = {
-    request: armRequest,
-    fields,
-    expired: false,
-    used: false,
-    generatedMode: true,
-    timer: scheduleDeadline(() => {
-      if (armed === snapshot) {
-        snapshot.expired = true;
-        showIndicator(snapshot.fields.passwords[0]!, "LocalPass save unavailable");
+      if (!contextOk) {
+        armed?.timer.cancel();
+        armed = null;
+        showIndicator(target1, "LocalPass partially filled. Clear password fields before retrying.");
+        return {
+          ok: false,
+          partiallyFilled: true,
+          errorCode: "PARTIALLY_FILLED",
+          error: "Confirmation field validation failed after first write. Clear password fields before retrying.",
+        };
       }
-    }, request.expiresAt),
-  };
-  armed = snapshot;
-  showIndicator(snapshot.fields.passwords[0]!, "LocalPass filled generated password. Submit to save.");
-  return { ok: true };
+      try {
+        inputValueSetter!.call(target2, pw);
+      } catch {
+        armed?.timer.cancel();
+        armed = null;
+        showIndicator(target1, "LocalPass partially filled. Clear password fields before retrying.");
+        return {
+          ok: false,
+          partiallyFilled: true,
+          errorCode: "PARTIALLY_FILLED",
+          error: "Failed to write confirmation password field. Clear password fields before retrying.",
+        };
+      }
+    }
+
+    for (const field of fields.passwords) {
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    armed?.timer.cancel();
+    const armRequest: SaveArm = {
+      type: "LOCALPASS_SAVE_ARM",
+      operationId: request.operationId,
+      origin: request.origin,
+      mode: request.mode,
+      account: request.account,
+      expiresAt: request.expiresAt,
+    };
+    const snapshot: Armed = {
+      request: armRequest,
+      fields,
+      expired: false,
+      used: false,
+      generatedMode: true,
+      timer: scheduleDeadline(() => {
+        if (armed === snapshot) {
+          snapshot.expired = true;
+          showIndicator(snapshot.fields.passwords[0]!, "LocalPass save unavailable");
+        }
+      }, request.expiresAt),
+    };
+    armed = snapshot;
+    showIndicator(snapshot.fields.passwords[0]!, "LocalPass filled generated password. Submit to save.");
+    return { ok: true };
+  } finally {
+    pw = "";
+  }
 }
 
 export function handleSaveContentMessage(message: unknown): { ok: boolean } | GenFillAck | null {
   if (!message || typeof message !== "object") return null;
   const type = (message as { type?: unknown }).type;
   if (type === "LOCALPASS_SAVE_DISARM" || type === "LOCALPASS_GEN_DISARM") {
-    if (armed && (message as { operationId?: unknown }).operationId === armed.request.operationId) {
+    const opId = (message as { operationId?: unknown }).operationId;
+    if (type === "LOCALPASS_GEN_DISARM" && typeof opId === "string" && opId) {
+      consumedGenOperations.add(opId);
+    }
+    if (armed && opId === armed.request.operationId) {
       armed.expired = true;
       armed.timer.cancel();
       showIndicator(armed.fields.passwords[0]!, "LocalPass save unavailable");
     }
     return { ok: true };
   }
-  if (type === "LOCALPASS_GEN_FILL") {
-    return handleGenFill(message as GenFillMessage);
+  if (type === "LOCALPASS_GEN_PREFLIGHT") {
+    return handleGenPreflight(message as GenPreflightMessage);
+  }
+  if (type === "LOCALPASS_GEN_PLACE") {
+    return handleGenPlace(message as GenPlaceMessage);
   }
   if (type !== "LOCALPASS_SAVE_ARM") return null;
   const request = message as SaveArm;

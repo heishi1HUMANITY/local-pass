@@ -1,12 +1,23 @@
+use crate::pairing::{DeviceInfoView, PairStage, PairStatus};
 use anyhow::{anyhow, Context, Result};
+use localpass_core::{
+    save::{SaveMode, SaveStatus},
+    FillAction,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read, Write};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Canonical Chrome/Edge Native Messaging host name.
+pub const NATIVE_HOST_NAME: &str = "com.localpass.helper";
 
 /// Chrome/Edge Native Messaging maximum message size (1 MiB).
 pub const MAX_NATIVE_MSG_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(rename = "NativeCommand"))]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum NativeRequest {
     Status,
@@ -14,10 +25,13 @@ pub enum NativeRequest {
         allow_dev_localhost: bool,
     },
     StartPair {
+        #[cfg_attr(feature = "ts-export", ts(optional))]
         pc_name: Option<String>,
+        #[cfg_attr(feature = "ts-export", ts(optional))]
         bind_addr: Option<String>,
     },
     WaitPair {
+        #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
         timeout_ms: Option<u64>,
     },
     GetPairStatus,
@@ -32,11 +46,188 @@ pub enum NativeRequest {
     Fill {
         origin: String,
         top_level_origin: String,
-        action: String,
+        action: FillAction,
+        #[cfg_attr(feature = "ts-export", ts(optional))]
         phone_id: Option<String>,
+        #[cfg_attr(feature = "ts-export", ts(optional))]
         endpoint: Option<String>,
+        #[cfg_attr(feature = "ts-export", ts(optional))]
         timeout_ms: Option<u32>,
     },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(rename = "SaveStartCommand"))]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum SaveStartRequest {
+    SaveQuote {
+        phone_id: String,
+    },
+    SaveStatus {
+        phone_id: String,
+        operation_id: String,
+    },
+    SaveCancel {
+        phone_id: String,
+        operation_id: String,
+    },
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(rename = "SaveSessionCommand"))]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum SaveSessionRequest {
+    SaveCancel,
+    SavePassword {
+        #[zeroize(skip)]
+        origin: String,
+        #[zeroize(skip)]
+        top_level_origin: String,
+        #[zeroize(skip)]
+        mode: SaveMode,
+        username: String,
+        new_password: String,
+        #[zeroize(skip)]
+        #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+        deadline_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct StatusData {
+    pub pc_id: String,
+    pub pc_name: String,
+    pub paired_count: usize,
+    pub allow_dev_localhost: bool,
+    pub devices: Vec<DeviceInfoView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct SetPreferencesData {
+    pub allow_dev_localhost: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct StartPairData {
+    pub qr_svg: String,
+    pub session_id: String,
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub expires_at: u64,
+    pub listen_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct WaitPairData {
+    pub paired: bool,
+    pub stage: PairStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
+    pub pc_confirmed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub listen_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub phone_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub phone_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
+    pub sas: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub device: Option<DeviceInfoView>,
+}
+
+impl WaitPairData {
+    pub fn none() -> Self {
+        Self {
+            paired: false,
+            stage: PairStage::None,
+            session_id: None,
+            expires_at: None,
+            pc_confirmed: None,
+            listen_addr: None,
+            phone_id: None,
+            phone_name: None,
+            sas: None,
+            device: None,
+        }
+    }
+
+    pub(crate) fn from_status(s: &PairStatus) -> Self {
+        Self {
+            paired: s.paired,
+            stage: s.stage,
+            session_id: Some(s.session_id.clone()),
+            expires_at: Some(s.expires_at),
+            pc_confirmed: s.pc_confirmed,
+            listen_addr: Some(s.listen_addr.clone()),
+            phone_id: s.phone_id.clone(),
+            phone_name: s.phone_name.clone(),
+            sas: s.sas.clone(),
+            device: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct ListDevicesData {
+    pub devices: Vec<DeviceInfoView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct RemoveDeviceData {
+    pub removed: bool,
+    pub phone_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct SaveQuoteData {
+    pub status: String,
+    pub operation_id: String,
+    pub ttl_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct SaveReceiptData {
+    pub status: SaveStatus,
+    pub operation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct SaveControlData {
+    pub status: SaveStatus,
+}
+
+#[cfg(feature = "ts-export")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "NativeResponse")]
+pub struct NativeResponseTs<T = ts_rs::Dummy> {
+    pub ok: bool,
+    pub cmd: String,
+    pub data: Option<T>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,5 +389,46 @@ mod tests {
             let parsed: NativeRequest = serde_json::from_str(raw).unwrap();
             let _ = format!("{:?}", parsed);
         }
+    }
+
+    #[cfg(feature = "ts-export")]
+    #[test]
+    fn generated_native_protocol_ts_is_up_to_date() {
+        use std::path::PathBuf;
+        let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("extension")
+            .join("src")
+            .join("shared")
+            .join("generated")
+            .join("native-protocol.ts");
+        let existing = std::fs::read_to_string(&ts_path)
+            .expect("missing extension/src/shared/generated/native-protocol.ts")
+            .replace("\r\n", "\n");
+        assert!(
+            !existing.contains("bigint"),
+            "generated TS must not use bigint"
+        );
+        assert!(
+            existing.starts_with("// @generated by localpass-pc-helper --bin export-ts-types."),
+            "missing @generated banner"
+        );
+        let status = std::process::Command::new(env!("CARGO"))
+            .args([
+                "run",
+                "--locked",
+                "-p",
+                "localpass-pc-helper",
+                "--features",
+                "ts-export",
+                "--bin",
+                "export-ts-types",
+                "--",
+                "--check",
+            ])
+            .status()
+            .expect("failed to invoke export-ts-types --check");
+        assert!(status.success(), "native-protocol.ts is out of date");
     }
 }

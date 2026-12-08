@@ -1,12 +1,14 @@
 import { extractCanonicalOrigin, validateOriginString } from "./shared/origin.js";
-import { validatePasswordPolicy } from "./shared/password-generator.js";
+import { generatePassword, validatePasswordPolicy } from "./shared/password-generator.js";
 import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
 import { NATIVE_HOST_NAME } from "./shared/protocol.js";
+import { getWasmBindings, isWasmReady } from "./shared/wasm-runtime.js";
 import {
   utf8Length,
   type GenDisarmMessage,
   type GenFillAck,
-  type GenFillMessage,
+  type GenPlaceMessage,
+  type GenPreflightMessage,
   type GenPrepareAndFillMessage,
   type SaveArm,
   type SaveCandidate,
@@ -52,12 +54,13 @@ function exchange(port: chrome.runtime.Port, request: object): Promise<Reply> {
   });
 }
 
-function utf8Bounded(value: string, max: number): boolean {
-  const length = utf8Length(value);
-  return length !== null && length > 0 && length <= max;
-}
 function validAccount(account: string): boolean {
-  return typeof account === "string" && utf8Bounded(account, 512) && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(account);
+  return typeof account === "string" && utf8Length(account) !== null &&
+    getWasmBindings().validate_save_account(account);
+}
+function validPassword(password: string): boolean {
+  return typeof password === "string" && utf8Length(password) !== null &&
+    getWasmBindings().validate_save_password(password);
 }
 function canonicalHttpsOrigin(url: string | undefined): string | null {
   const res = extractCanonicalOrigin(url, { allowDevLocalhost: false });
@@ -174,8 +177,10 @@ export class SaveBroker {
       const reply = await exchange(port, { cmd: "save_quote", phone_id: phoneId });
       const data = reply.data;
       if (this.opening !== port || !reply.ok || data?.status !== "READY" ||
-          typeof data.operation_id !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(data.operation_id) ||
-          typeof data.ttl_ms !== "number" || !Number.isFinite(data.ttl_ms) || data.ttl_ms <= 0 || data.ttl_ms > 120000) {
+          typeof data.operation_id !== "string" ||
+          !getWasmBindings().validate_save_operation_id(data.operation_id) ||
+          typeof data.ttl_ms !== "number" ||
+          !getWasmBindings().validate_save_quote_ttl_ms(data.ttl_ms)) {
         port.disconnect(); return { ok: false, error: "Save quote unavailable." };
       }
       const currentTab = await chrome.tabs.get(tab.id);
@@ -280,8 +285,10 @@ export class SaveBroker {
       const reply = await exchange(port, { cmd: "save_quote", phone_id: message.phoneId });
       const data = reply.data;
       if (this.opening !== port || !reply.ok || data?.status !== "READY" ||
-          typeof data.operation_id !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(data.operation_id) ||
-          typeof data.ttl_ms !== "number" || !Number.isFinite(data.ttl_ms) || data.ttl_ms <= 0 || data.ttl_ms > 120000) {
+          typeof data.operation_id !== "string" ||
+          !getWasmBindings().validate_save_operation_id(data.operation_id) ||
+          typeof data.ttl_ms !== "number" ||
+          !getWasmBindings().validate_save_quote_ttl_ms(data.ttl_ms)) {
         port.disconnect();
         return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save quote unavailable." };
       }
@@ -329,18 +336,97 @@ export class SaveBroker {
       arm.timer = scheduleDeadline(() => { if (this.arm === arm) this.invalidate(true); }, arm.expiresAt);
 
       const fillDeadlineMs = Math.min(arm.expiresAt, Date.now() + 5000);
-      const fillRequest: GenFillMessage = {
-        type: "LOCALPASS_GEN_FILL",
+      const preflightRequest: GenPreflightMessage = {
+        type: "LOCALPASS_GEN_PREFLIGHT",
         operationId: arm.operationId,
         origin: arm.origin,
         mode: arm.mode,
         account: arm.account,
-        policy: policyCheck.policy,
+        policyLength: policyCheck.policy.length,
         expiresAt: arm.expiresAt,
         fillDeadlineMs,
       };
 
-      const ack = await chrome.tabs.sendMessage(arm.tabId, fillRequest, { documentId: arm.documentId }) as GenFillAck | undefined;
+      const preflightAck = await chrome.tabs.sendMessage(
+        arm.tabId,
+        preflightRequest,
+        { documentId: arm.documentId }
+      ) as GenFillAck | undefined;
+
+      if (this.arm !== arm || this.genBinding !== binding ||
+          this.getNavigationGeneration(arm.tabId) !== navGen || Date.now() >= arm.expiresAt ||
+          Date.now() >= fillDeadlineMs) {
+        if (this.arm === arm) this.invalidate(true);
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
+      }
+
+      if (!preflightAck?.ok) {
+        try { void exchange(arm.port, { cmd: "save_cancel" }).catch(() => undefined); } catch { /* ignore */ }
+        this.closeArm(arm);
+        return {
+          ok: false,
+          errorCode: preflightAck?.errorCode ?? "NO_ELIGIBLE_FORM",
+          ...(preflightAck?.maxLength !== undefined ? { maxLength: preflightAck.maxLength } : {}),
+          error: preflightAck?.error ?? "No supported form was found.",
+        };
+      }
+
+      // Re-verify tab, frame, window focus, and generation authority right before drawing from WASM.
+      const [recheckTab, recheckFrame] = await Promise.all([
+        chrome.tabs.get(arm.tabId).catch(() => null),
+        chrome.webNavigation.getFrame({ tabId: arm.tabId, frameId: 0 }).catch(() => null),
+      ]);
+      const recheckWindow = recheckTab
+        ? await chrome.windows.get(recheckTab.windowId).catch(() => null)
+        : null;
+      if (this.arm !== arm || this.genBinding !== binding ||
+          this.getNavigationGeneration(arm.tabId) !== navGen ||
+          !recheckTab?.active || recheckTab.windowId !== arm.windowId || !recheckWindow?.focused ||
+          canonicalHttpsOrigin(recheckTab.url) !== arm.origin ||
+          recheckFrame?.documentId !== arm.documentId ||
+          canonicalHttpsOrigin(recheckFrame.url) !== arm.origin ||
+          Date.now() >= arm.expiresAt || Date.now() >= fillDeadlineMs) {
+        if (this.arm === arm) this.invalidate(true);
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
+      }
+
+      let generated = "";
+      try {
+        generated = generatePassword(policyCheck.policy, { deadlineMs: fillDeadlineMs });
+      } catch (err) {
+        generated = "";
+        try { void exchange(arm.port, { cmd: "save_cancel" }).catch(() => undefined); } catch { /* ignore */ }
+        this.closeArm(arm);
+        return {
+          ok: false,
+          errorCode: "GENERATION_FAILED",
+          error: err instanceof Error ? err.message : "Password generation failed.",
+        };
+      }
+
+      const placeRequest: GenPlaceMessage = {
+        type: "LOCALPASS_GEN_PLACE",
+        operationId: arm.operationId,
+        origin: arm.origin,
+        mode: arm.mode,
+        account: arm.account,
+        policyLength: policyCheck.policy.length,
+        password: generated,
+        expiresAt: arm.expiresAt,
+        fillDeadlineMs,
+      };
+      let ackPromise: Promise<GenFillAck | undefined>;
+      try {
+        ackPromise = chrome.tabs.sendMessage(
+          arm.tabId,
+          placeRequest,
+          { documentId: arm.documentId }
+        ) as Promise<GenFillAck | undefined>;
+      } finally {
+        placeRequest.password = "";
+        generated = "";
+      }
+      const ack = await ackPromise;
 
       if (this.arm !== arm || this.genBinding !== binding ||
           this.getNavigationGeneration(arm.tabId) !== navGen || Date.now() >= arm.expiresAt) {
@@ -407,7 +493,7 @@ export class SaveBroker {
     }
     if (Date.now() >= arm.expiresAt || typeof message.username !== "string" || !validAccount(message.username) ||
         (arm.mode === "replace" && message.username !== arm.account) || typeof secret !== "string" ||
-        !utf8Bounded(secret, 1024) || typeof message.destination !== "string" ||
+        !validPassword(secret) || typeof message.destination !== "string" ||
         canonicalHttpsOrigin(message.destination) !== arm.origin ||
         !Number.isSafeInteger(message.deadlineMs) || message.deadlineMs <= Date.now() || message.deadlineMs > Date.now() + 5000) {
       if (arm) this.invalidate(true);
@@ -464,6 +550,7 @@ export class SaveBroker {
 
   beforeNavigate(tabId: number, url: string): void {
     this.bumpNavigationGeneration(tabId);
+    if (!isWasmReady()) { this.invalidate(true); return; }
     if (this.openingTab === tabId) { this.invalidate(true); return; }
     if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { this.invalidate(true); return; }
     const arm = this.arm;
@@ -493,6 +580,7 @@ export class SaveBroker {
   }
   committed(tabId: number, documentId: string | undefined, url: string): void {
     this.bumpNavigationGeneration(tabId);
+    if (!isWasmReady()) { this.invalidate(true); return; }
     if (this.openingTab === tabId) { this.invalidate(true); return; }
     if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { this.invalidate(true); return; }
     const arm = this.arm;

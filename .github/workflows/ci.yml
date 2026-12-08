@@ -84,8 +84,11 @@ jobs:
           fi
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo check --locked --target wasm32-unknown-unknown -p localpass-core
+      - run: cargo clippy --locked -p localpass-pc-helper --features ts-export --all-targets -- -D warnings
+      - run: cargo clippy --locked -p localpass-wasm --features bindgen-cli --all-targets -- -D warnings
+      - run: cargo check --locked --target wasm32-unknown-unknown -p localpass-core -p localpass-wasm
       - run: cargo test --locked --workspace
+      - run: cargo test --locked -p localpass-pc-helper --features ts-export
 
   extension-qa:
     name: MV3 Extension QA (Strict TS / Build / Tests)
@@ -105,6 +108,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build Extension WASM bindings (localpass-wasm)
+        working-directory: .
+        run: node scripts/build-extension-wasm.mjs
       - name: Download pinned TLA+ Tools (TLC v1.7.4)
         working-directory: .
         run: |
@@ -202,6 +212,8 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
         with:
@@ -222,6 +234,7 @@ jobs:
       - name: Extension conformance tests
         working-directory: extension
         run: |
+          node ../scripts/build-extension-wasm.mjs
           npm ci
           npm run build
           node build.mjs --test
