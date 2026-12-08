@@ -11,12 +11,19 @@ pub const DEFAULT_REPLAY_TTL_MS: u64 = 60_000;
 /// Default maximum number of unexpired `request_id` entries retained in memory.
 pub const DEFAULT_MAX_REPLAY_CAPACITY: usize = 4096;
 
+/// Default maximum unexpired nonces per peer owner for `ScopedReplayGuard`.
+pub const DEFAULT_SCOPED_MAX_PER_OWNER: usize = 32;
+
+/// Default maximum total unexpired nonces across all owners for `ScopedReplayGuard`.
+pub const DEFAULT_SCOPED_MAX_TOTAL: usize = 256;
+
 /// Replay and clock-skew guard for incoming `FillRequest` / `SaveCommand` messages.
 ///
 /// Uses a monotonic clock (`mono_now_ms`) for cache eviction so wall-clock rollbacks
 /// cannot prematurely expire recorded nonces, and fails closed when capacity is reached.
 #[derive(Debug, Clone)]
 pub struct ReplayGuard {
+    max_clock_skew_ms: u64,
     ttl_ms: u64,
     max_capacity: usize,
     seen: HashMap<[u8; 16], u64>,
@@ -39,7 +46,14 @@ impl ReplayGuard {
 
     /// Creates a `ReplayGuard` with configurable TTL (`>= 60_000 ms`) and fail-closed capacity (`>= 1`).
     pub fn with_capacity(ttl_ms: u64, max_capacity: usize) -> Self {
+        Self::with_config(MAX_CLOCK_SKEW_MS, ttl_ms, max_capacity)
+    }
+
+    /// Creates a `ReplayGuard` with configurable clock skew (`1..=30_000 ms`),
+    /// TTL (`>= 60_000 ms`), and fail-closed capacity (`>= 1`).
+    pub fn with_config(max_clock_skew_ms: u64, ttl_ms: u64, max_capacity: usize) -> Self {
         Self {
+            max_clock_skew_ms: max_clock_skew_ms.clamp(1, MAX_CLOCK_SKEW_MS),
             ttl_ms: ttl_ms.max(DEFAULT_REPLAY_TTL_MS),
             max_capacity: max_capacity.max(1),
             seen: HashMap::new(),
@@ -71,7 +85,7 @@ impl ReplayGuard {
         self.prune(mono_now_ms);
 
         let skew = wall_now_ms.abs_diff(timestamp_ms);
-        if skew > MAX_CLOCK_SKEW_MS {
+        if skew > self.max_clock_skew_ms {
             return Err(ProtocolError::ClockSkewOrExpired);
         }
 
@@ -113,6 +127,86 @@ impl ReplayGuard {
     /// Returns `true` if the cache is empty.
     pub fn is_empty(&self) -> bool {
         self.seen.is_empty()
+    }
+
+    /// Clears all tracked request IDs.
+    pub fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// Per-owner bounded replay guard for FEAT-08 save sessions (`SaveReplayWindow`).
+///
+/// WASM-compatible: requires explicit `wall_now_ms` and `mono_now_ms` clocks.
+/// Retains entries for the full `ttl_ms` window (`mono_now_ms.saturating_sub(seen_mono) <= ttl_ms`).
+#[derive(Debug, Clone)]
+pub struct ScopedReplayGuard {
+    max_clock_skew_ms: u64,
+    ttl_ms: u64,
+    max_per_owner: usize,
+    max_total: usize,
+    seen: HashMap<(String, [u8; 16]), u64>,
+}
+
+impl Default for ScopedReplayGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScopedReplayGuard {
+    /// Creates a `ScopedReplayGuard` with spec defaults (`±30s` skew, `60s` TTL, `32` per-owner, `256` total).
+    pub fn new() -> Self {
+        Self {
+            max_clock_skew_ms: MAX_CLOCK_SKEW_MS,
+            ttl_ms: DEFAULT_REPLAY_TTL_MS,
+            max_per_owner: DEFAULT_SCOPED_MAX_PER_OWNER,
+            max_total: DEFAULT_SCOPED_MAX_TOTAL,
+            seen: HashMap::new(),
+        }
+    }
+
+    /// Validates `timestamp_ms` against `wall_now_ms` and enforces per-owner and global
+    /// replay bounds on `mono_now_ms`.
+    pub fn check_and_record(
+        &mut self,
+        owner: &str,
+        request_id: &[u8; 16],
+        timestamp_ms: u64,
+        wall_now_ms: u64,
+        mono_now_ms: u64,
+    ) -> Result<(), ProtocolError> {
+        if wall_now_ms.abs_diff(timestamp_ms) > self.max_clock_skew_ms {
+            return Err(ProtocolError::ClockSkewOrExpired);
+        }
+        let ttl = self.ttl_ms;
+        self.seen
+            .retain(|_, seen_mono| mono_now_ms.saturating_sub(*seen_mono) <= ttl);
+
+        if self
+            .seen
+            .keys()
+            .any(|(seen_owner, seen_id)| seen_owner == owner && seen_id == request_id)
+        {
+            return Err(ProtocolError::ReplayDetected);
+        }
+
+        if self.seen.len() >= self.max_total {
+            return Err(ProtocolError::ReplayCacheFull);
+        }
+
+        let owner_count = self
+            .seen
+            .keys()
+            .filter(|(seen_owner, _)| seen_owner == owner)
+            .count();
+        if owner_count >= self.max_per_owner {
+            return Err(ProtocolError::ReplayCacheFull);
+        }
+
+        self.seen
+            .insert((owner.to_string(), *request_id), mono_now_ms);
+        Ok(())
     }
 }
 
@@ -177,5 +271,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(guard.len(), 1);
+
+        // Configurable tighter skew + clear()
+        let mut tight = ReplayGuard::with_config(1_000, DEFAULT_REPLAY_TTL_MS, 16);
+        assert!(matches!(
+            tight.check_and_record(&req_id, wall_now + 1_001, wall_now, mono_now),
+            Err(ProtocolError::ClockSkewOrExpired)
+        ));
+        tight
+            .check_and_record(&req_id, wall_now + 1_000, wall_now, mono_now)
+            .unwrap();
+        tight.clear();
+        tight
+            .check_and_record(&req_id, wall_now + 1_000, wall_now, mono_now + 1)
+            .unwrap();
+    }
+
+    #[test]
+    fn scoped_replay_guard_enforces_exact_60s_boundary_and_per_owner_caps() {
+        let mut scoped = ScopedReplayGuard::new();
+        let mut clock = 100_000u64;
+        let first = [0u8; 16];
+
+        scoped
+            .check_and_record("a", &first, clock, clock, clock)
+            .unwrap();
+        // Exact +60_000 ms is still within the 60s retention window -> rejected
+        clock += 60_000;
+        assert!(matches!(
+            scoped.check_and_record("a", &first, clock, clock, clock),
+            Err(ProtocolError::ReplayDetected)
+        ));
+        // +60_001 ms total elapsed -> evicted and accepted
+        clock += 1;
+        scoped
+            .check_and_record("a", &first, clock, clock, clock)
+            .unwrap();
+
+        // Fill remaining 31 slots for owner "a" (total 32)
+        for i in 1u8..=31 {
+            let id = [i; 16];
+            scoped
+                .check_and_record("a", &id, clock, clock, clock)
+                .unwrap();
+        }
+        // 33rd for owner "a" fails closed
+        assert!(matches!(
+            scoped.check_and_record("a", &[32u8; 16], clock, clock, clock),
+            Err(ProtocolError::ReplayCacheFull)
+        ));
+        // Owner "b" is unaffected
+        scoped
+            .check_and_record("b", &first, clock, clock, clock)
+            .unwrap();
+
+        // Fill global cap (256) across other owners
+        let mut owner_idx = 0u32;
+        while scoped.seen.len() < DEFAULT_SCOPED_MAX_TOTAL {
+            owner_idx += 1;
+            let owner = format!("peer-{owner_idx}");
+            for i in 0u8..32 {
+                if scoped.seen.len() >= DEFAULT_SCOPED_MAX_TOTAL {
+                    break;
+                }
+                scoped
+                    .check_and_record(&owner, &[i; 16], clock, clock, clock)
+                    .unwrap();
+            }
+        }
+        assert!(matches!(
+            scoped.check_and_record("fresh-owner", &[99u8; 16], clock, clock, clock),
+            Err(ProtocolError::ReplayCacheFull)
+        ));
     }
 }

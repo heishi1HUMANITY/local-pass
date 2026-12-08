@@ -1,23 +1,22 @@
 package com.localpass.app.vault
 
-import co.nstant.`in`.cbor.CborDecoder
-import co.nstant.`in`.cbor.CborEncoder
-import co.nstant.`in`.cbor.model.Array as CborArray
-import co.nstant.`in`.cbor.model.DataItem
-import co.nstant.`in`.cbor.model.ByteString
-import co.nstant.`in`.cbor.model.Map as CborMap
-import co.nstant.`in`.cbor.model.SimpleValue
-import co.nstant.`in`.cbor.model.SimpleValueType
-import co.nstant.`in`.cbor.model.UnicodeString
-import co.nstant.`in`.cbor.model.UnsignedInteger
 import com.localpass.app.crypto.BackupVaultEntry
 import com.localpass.app.crypto.BackupVaultSnapshot
+import com.localpass.app.crypto.KeystoreManager
 import com.localpass.app.crypto.VaultCrypto
 import com.localpass.app.crypto.zeroize
 import com.localpass.app.protocol.CanonicalOrigin
 import com.localpass.app.protocol.OriginMatcher
 import com.localpass.app.protocol.OriginValidationResult
-import java.io.ByteArrayOutputStream
+import uniffi.localpass_core_ffi.FfiStoredVaultEntry
+import uniffi.localpass_core_ffi.MobileFfiException
+import uniffi.localpass_core_ffi.decodeAndroidVaultIndex as ffiDecodeAndroidVaultIndex
+import uniffi.localpass_core_ffi.decodeEntrySecretCbor as ffiDecodeEntrySecretCbor
+import uniffi.localpass_core_ffi.encodeAndroidVaultIndex as ffiEncodeAndroidVaultIndex
+import uniffi.localpass_core_ffi.encodeEntrySecretCbor as ffiEncodeEntrySecretCbor
+import uniffi.localpass_core_ffi.generateTotpCode as ffiGenerateTotpCode
+import uniffi.localpass_core_ffi.isValidTotpSecret as ffiIsValidTotpSecret
+import uniffi.localpass_core_ffi.vaultUnwrapDekWithWrapper as ffiVaultUnwrapDekWithWrapper
 import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -27,11 +26,8 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.channels.FileChannel
 import java.util.IdentityHashMap
-import java.util.Locale
 import java.util.UUID
 import javax.crypto.Cipher
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 
 data class NativeAppBinding(val packageName: String, val signerSha256: Set<String>) {
     init {
@@ -191,7 +187,10 @@ class VaultRepository internal constructor(
             if (wrap.keyId != snapshot.wrapper.keyId || !wrap.bytes.contentEquals(snapshot.wrapper.bytes)) {
                 return AutomaticWriteResult.NOT_SAVED
             }
-            dek = authenticatedCipher.doFinal(wrap.bytes, 12, wrap.bytes.size - 12)
+            dek = ffiVaultUnwrapDekWithWrapper(
+                KeystoreManager.authenticatedKeyWrapper(authenticatedCipher),
+                wrap.bytes
+            )
             require(dek.size == VaultCrypto.KEY_SIZE_BYTES)
             val canonical = snapshot.origin
             val password = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
@@ -317,7 +316,9 @@ class VaultRepository internal constructor(
                 }
             }
             if (totpAction is GeneratedTotpAction.Set) {
-                decodeBase32(totpAction.secret).zeroize()
+                require(isValidTotpSecret(totpAction.secret)) {
+                    "TOTP secret must be valid Base32 and decode to at least 10 bytes"
+                }
             }
             check(generatedChallenges.size < 4) { "Too many vault challenges" }
             val current = checkNotNull(readDeviceWrap())
@@ -373,7 +374,10 @@ class VaultRepository internal constructor(
             if (wrap.keyId != snapshot.wrapper.keyId || !wrap.bytes.contentEquals(snapshot.wrapper.bytes)) {
                 return GeneratedWriteResult.NOT_SAVED
             }
-            dek = authenticatedCipher.doFinal(wrap.bytes, 12, wrap.bytes.size - 12)
+            dek = ffiVaultUnwrapDekWithWrapper(
+                KeystoreManager.authenticatedKeyWrapper(authenticatedCipher),
+                wrap.bytes
+            )
             require(dek.size == VaultCrypto.KEY_SIZE_BYTES)
             val password = Charsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
@@ -509,7 +513,10 @@ class VaultRepository internal constructor(
             if (wrap.keyId != snapshot.wrapper.keyId || !wrap.bytes.contentEquals(snapshot.wrapper.bytes)) {
                 return RecoveryResult.NotSaved
             }
-            dek = authenticatedCipher.doFinal(wrap.bytes, 12, wrap.bytes.size - 12)
+            dek = ffiVaultUnwrapDekWithWrapper(
+                KeystoreManager.authenticatedKeyWrapper(authenticatedCipher),
+                wrap.bytes
+            )
             require(dek.size == VaultCrypto.KEY_SIZE_BYTES)
             val entries = loadEntries(dek)
             val entry = entries.singleOrNull { it.metadata.entryId == snapshot.entryId } ?: return RecoveryResult.NotSaved
@@ -723,7 +730,11 @@ class VaultRepository internal constructor(
     }
 
     private fun encryptEntry(dek: ByteArray, meta: VaultEntryMetadata, secret: VaultEntrySecret, history: PasswordHistory = PasswordHistory()): StoredEntry {
-        secret.totpSecret?.let { decodeBase32(it).zeroize() }
+        secret.totpSecret?.let {
+            require(isValidTotpSecret(it)) {
+                "TOTP secret must be valid Base32 and decode to at least 10 bytes"
+            }
+        }
         val plain = encodeEntrySecretCbor(secret, history)
         return try {
             StoredEntry(meta, VaultCrypto.encryptEntry(dek, meta.entryId, meta.canonicalOrigin, plain))
@@ -934,110 +945,89 @@ class VaultRepository internal constructor(
     }
 
     private fun encodeIndexCbor(items: List<StoredEntry>): ByteArray {
-        val arr = CborArray()
-        for (entry in items) {
+        val ffiEntries = items.map { entry ->
             val m = entry.metadata
-            val map = CborMap().apply {
-                put(UnicodeString("entry_id"), UnicodeString(m.entryId))
-                put(UnicodeString("origin"), UnicodeString(m.canonicalOrigin))
-                put(
-                    UnicodeString("allow_subdomains"),
-                    if (m.allowSubdomains) SimpleValue.TRUE else SimpleValue.FALSE
-                )
-                put(UnicodeString("username"), UnicodeString(m.username))
-                put(
-                    UnicodeString("has_totp"),
-                    if (m.hasTotp) SimpleValue.TRUE else SimpleValue.FALSE
-                )
-                put(UnicodeString("created_at"), UnsignedInteger(m.createdAt))
-                put(UnicodeString("updated_at"), UnsignedInteger(m.updatedAt))
-                m.nativeAppBinding?.let { binding ->
-                    put(UnicodeString("native_package"), UnicodeString(binding.packageName))
-                    val signers = CborArray()
-                    binding.signerSha256.sorted().forEach { signers.add(UnicodeString(it)) }
-                    put(UnicodeString("native_signers"), signers)
-                }
-                put(UnicodeString("encrypted_secret"), ByteString(entry.ciphertext))
-            }
-            arr.add(map)
+            require(m.createdAt >= 0L && m.updatedAt >= 0L) { "Invalid entry timestamp" }
+            FfiStoredVaultEntry(
+                entryId = m.entryId,
+                canonicalOrigin = m.canonicalOrigin,
+                allowSubdomains = m.allowSubdomains,
+                username = m.username,
+                hasTotp = m.hasTotp,
+                createdAt = m.createdAt.toULong(),
+                updatedAt = m.updatedAt.toULong(),
+                nativePackage = m.nativeAppBinding?.packageName,
+                nativeSigners = m.nativeAppBinding?.signerSha256?.sorted(),
+                encryptedSecret = entry.ciphertext
+            )
         }
-        val baos = ByteArrayOutputStream()
-        CborEncoder(baos).encode(listOf<DataItem>(arr))
-        return baos.toByteArray()
+        return try {
+            ffiEncodeAndroidVaultIndex(ffiEntries)
+        } catch (error: MobileFfiException) {
+            throw IllegalArgumentException(error.message ?: "Failed to encode vault index", error)
+        }
     }
 
     private fun decodeIndexCbor(bytes: ByteArray, dekForLegacyMigration: ByteArray?): List<StoredEntry> {
-        val items = CborDecoder.decode(bytes)
-        require(items.size == 1 && items[0] is CborArray) { "Invalid index CBOR" }
-        val arr = items[0] as CborArray
-        return arr.dataItems.map { item ->
-            val m = item as CborMap
+        val decoded = try {
+            ffiDecodeAndroidVaultIndex(bytes, dekForLegacyMigration != null)
+        } catch (error: MobileFfiException) {
+            throw IllegalArgumentException(error.message ?: "Invalid index CBOR", error)
+        }
+        return decoded.map { raw ->
+            val binding = if (raw.nativePackage != null && raw.nativeSigners != null) {
+                NativeAppBinding(raw.nativePackage!!, raw.nativeSigners!!.toSet())
+            } else {
+                null
+            }
             val metadata = VaultEntryMetadata(
-                entryId = (m.get(UnicodeString("entry_id")) as UnicodeString).string,
-                canonicalOrigin = (m.get(UnicodeString("origin")) as UnicodeString).string,
-                allowSubdomains = (m.get(UnicodeString("allow_subdomains")) as SimpleValue)
-                    .simpleValueType == SimpleValueType.TRUE,
-                username = (m.get(UnicodeString("username")) as UnicodeString).string,
-                hasTotp = (m.get(UnicodeString("has_totp")) as? SimpleValue)
-                    ?.simpleValueType == SimpleValueType.TRUE,
-                createdAt = (m.get(UnicodeString("created_at")) as UnsignedInteger).value.toLong(),
-                updatedAt = (m.get(UnicodeString("updated_at")) as UnsignedInteger).value.toLong(),
-                nativeAppBinding = (m.get(UnicodeString("native_package")) as? UnicodeString)?.let { pkg ->
-                    val signers = m.get(UnicodeString("native_signers")) as CborArray
-                    NativeAppBinding(pkg.string, signers.dataItems.map { (it as UnicodeString).string }.toSet())
-                }
+                entryId = raw.entryId,
+                canonicalOrigin = raw.canonicalOrigin,
+                allowSubdomains = raw.allowSubdomains,
+                username = raw.username,
+                hasTotp = raw.hasTotp,
+                createdAt = raw.createdAt.toLong(),
+                updatedAt = raw.updatedAt.toLong(),
+                nativeAppBinding = binding
             )
             validateEntryId(metadata.entryId)
             val ciphertext = if (dekForLegacyMigration != null) {
                 val legacyId = metadata.entryId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
                 File(legacyEntriesDir, "$legacyId.enc").readBytes().also {
                     // Authenticate before dropping the legacy files.
-                    VaultCrypto.decryptEntry(dekForLegacyMigration,
-                        metadata.entryId, metadata.canonicalOrigin, it).zeroize()
+                    VaultCrypto.decryptEntry(
+                        dekForLegacyMigration,
+                        metadata.entryId,
+                        metadata.canonicalOrigin,
+                        it
+                    ).zeroize()
                 }
             } else {
-                (m.get(UnicodeString("encrypted_secret")) as ByteString).bytes
+                raw.encryptedSecret ?: throw IllegalArgumentException("Missing encrypted_secret")
             }
             StoredEntry(metadata, ciphertext)
-        }.also { entries -> require(entries.map { it.metadata.entryId }.toSet().size == entries.size) { "Duplicate vault entry ID" } }
+        }
     }
 
-    private fun encodeEntrySecretCbor(sec: VaultEntrySecret, history: PasswordHistory): ByteArray {
-        val historyBytes = if (history.pinned != null || history.recent.isNotEmpty()) history.encode() else null
-        try {
-        val map = CborMap().apply {
-            put(UnicodeString("username"), UnicodeString(sec.username))
-            put(UnicodeString("secret"), UnicodeString(sec.secret))
-            historyBytes?.let { put(UnicodeString("password_history"), ByteString(it)) }
-            if (sec.totpSecret != null) {
-                put(UnicodeString("totp_secret"), UnicodeString(sec.totpSecret))
-            }
-        }
-        val baos = ZeroizingByteArrayOutputStream()
-        return try {
-            CborEncoder(baos).encode(listOf<DataItem>(map))
-            baos.toByteArray()
-        } finally {
-            baos.clear()
-        }
-        } finally {
-            historyBytes?.zeroize()
-        }
+    private fun encodeEntrySecretCbor(sec: VaultEntrySecret, history: PasswordHistory): ByteArray = try {
+        ffiEncodeEntrySecretCbor(sec.username, sec.secret, sec.totpSecret, history.toFfi())
+    } catch (error: MobileFfiException) {
+        throw IllegalArgumentException(error.message ?: "Failed to encode entry secret", error)
     }
 
     private fun decodeEntrySecretCbor(bytes: ByteArray, includeHistory: Boolean): StoredSecret {
-        val items = CborDecoder.decode(bytes)
-        require(items.size == 1 && items[0] is CborMap) { "Invalid entry secret CBOR" }
-        val map = items[0] as CborMap
-        val totpItem = map.get(UnicodeString("totp_secret")) as? UnicodeString
+        val decoded = try {
+            ffiDecodeEntrySecretCbor(bytes, includeHistory)
+        } catch (error: MobileFfiException) {
+            throw IllegalArgumentException(error.message ?: "Invalid entry secret CBOR", error)
+        }
         return StoredSecret(
             VaultEntrySecret(
-                username = (map.get(UnicodeString("username")) as UnicodeString).string,
-                secret = (map.get(UnicodeString("secret")) as UnicodeString).string,
-                totpSecret = totpItem?.string
+                username = decoded.username,
+                secret = decoded.secret,
+                totpSecret = decoded.totpSecret
             ),
-            if (includeHistory) (map.get(UnicodeString("password_history")) as? ByteString)?.bytes
-                ?.let(PasswordHistory::decode) ?: PasswordHistory() else PasswordHistory()
+            if (includeHistory) PasswordHistory.fromFfi(decoded.history) else PasswordHistory()
         )
     }
 
@@ -1046,63 +1036,23 @@ class VaultRepository internal constructor(
         private val RECOVERED_VAULT_MAGIC = byteArrayOf(0x4c, 0x50, 0x56, 0x41, 2, 0)
         private const val WRAPPED_KEY_BYTES = 60
 
-        fun isValidTotpSecret(secret: String): Boolean =
-            runCatching { decodeBase32(secret).zeroize(); true }.getOrDefault(false)
+        fun isValidTotpSecret(secret: String): Boolean = ffiIsValidTotpSecret(secret)
+
         /**
-         * Generates an RFC 6238 6-digit TOTP code from a Base32-encoded TOTP secret.
+         * Generates an RFC 6238 6-digit TOTP code from a Base32-encoded TOTP secret via Rust.
          */
         fun generateTotpCode(
             base32Secret: String,
             nowEpochSec: Long = System.currentTimeMillis() / 1000L,
             periodSec: Long = 30L
         ): String {
-            val keyBytes = decodeBase32(base32Secret)
-            try {
-                val counter = nowEpochSec / periodSec
-                val counterBytes = ByteBuffer.allocate(8).putLong(counter).array()
-                val mac = Mac.getInstance("HmacSHA1")
-                mac.init(SecretKeySpec(keyBytes, "HmacSHA1"))
-                val hash = mac.doFinal(counterBytes)
-                val offset = hash[hash.size - 1].toInt() and 0x0F
-                val binary = ((hash[offset].toInt() and 0x7F) shl 24) or
-                    ((hash[offset + 1].toInt() and 0xFF) shl 16) or
-                    ((hash[offset + 2].toInt() and 0xFF) shl 8) or
-                    (hash[offset + 3].toInt() and 0xFF)
-                hash.zeroize()
-                val otp = binary % 1_000_000
-                return String.format(Locale.US, "%06d", otp)
-            } finally {
-                keyBytes.zeroize()
+            require(nowEpochSec >= 0L) { "nowEpochSec must be non-negative" }
+            require(periodSec > 0L) { "periodSec must be positive" }
+            return try {
+                ffiGenerateTotpCode(base32Secret, nowEpochSec.toULong(), periodSec.toULong())
+            } catch (error: MobileFfiException) {
+                throw IllegalArgumentException(error.message ?: "Invalid TOTP secret", error)
             }
-        }
-
-        private fun decodeBase32(secret: String): ByteArray {
-            val normalized = secret.filterNot { it == '-' || it in " \t\n\u000b\u000c\r" }
-                .map { if (it in 'a'..'z') it.uppercaseChar() else it }.joinToString("")
-            val data = normalized.trimEnd('=')
-            val padding = normalized.length - data.length
-            val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-            val error = "TOTP secret must be valid Base32 and decode to at least 10 bytes"
-            require(data.length >= 16 && data.length % 8 in setOf(0, 2, 4, 5, 7) &&
-                (padding == 0 || (padding == (8 - data.length % 8) && padding < 8)) &&
-                data.all { it in alphabet }) { error }
-            val out = ByteArray(data.length / 8 * 5 + (data.length % 8) * 5 / 8)
-            var buffer = 0
-            var bitsLeft = 0
-            var index = 0
-            for (character in data) {
-                buffer = (buffer shl 5) or alphabet.indexOf(character)
-                bitsLeft += 5
-                if (bitsLeft >= 8) {
-                    bitsLeft -= 8
-                    out[index++] = (buffer ushr bitsLeft).toByte()
-                }
-            }
-            if ((buffer and ((1 shl bitsLeft) - 1)) != 0) {
-                out.zeroize()
-                throw IllegalArgumentException(error)
-            }
-            return out
         }
     }
 }

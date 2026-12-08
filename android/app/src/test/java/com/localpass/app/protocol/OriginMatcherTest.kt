@@ -92,4 +92,12 @@ class OriginMatcherTest {
         assertFalse(OriginMatcher.matchesEntry(subReq, "https://example.co.uk:8443", allowSubdomains = true))
         assertFalse(OriginMatcher.matchesEntry(subReq, "https://badexample.co.uk", allowSubdomains = true))
     }
+
+    @Test
+    fun normalizesIpv6PerRfc5952AndRejectsPortZero() {
+        val ipv6 = OriginMatcher.canonicalize("https://[2001:0DB8:0000:0000::1]:443")
+        assertTrue(ipv6 is OriginValidationResult.Valid)
+        assertEquals("https://[2001:db8::1]", (ipv6 as OriginValidationResult.Valid).origin.canonicalString)
+        assertTrue(OriginMatcher.canonicalize("https://example.com:0") is OriginValidationResult.Rejected)
+    }
 }

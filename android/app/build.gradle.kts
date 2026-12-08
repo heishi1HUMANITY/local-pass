@@ -1,3 +1,5 @@
+import org.gradle.api.tasks.Exec
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,13 +7,47 @@ plugins {
     id("app.cash.licensee")
 }
 
-val publicSuffixResources = tasks.register<Sync>("publicSuffixResources") {
-    from(rootProject.file("../spec/public_suffix_list.dat"))
-    into(layout.buildDirectory.dir("generated/publicSuffixResources"))
+val repoRoot = rootProject.file("..")
+val ffiLibDir = (findProperty("localpass.ffi.libDir") as String?)
+    ?: File(repoRoot, "target/debug").absolutePath
+val osName = System.getProperty("os.name").lowercase()
+val hostFfiLibName = when {
+    osName.contains("win") -> "localpass_core_ffi.dll"
+    osName.contains("mac") -> "liblocalpass_core_ffi.dylib"
+    else -> "liblocalpass_core_ffi.so"
+}
+val hostFfiLibFile = File(ffiLibDir, hostFfiLibName)
+val uniffiOutDir = layout.buildDirectory.dir("generated/source/uniffi")
+
+val generateUniffiBindings = tasks.register<Exec>("generateUniffiBindings") {
+    workingDir(repoRoot)
+    inputs.file(hostFfiLibFile)
+    inputs.dir(File(repoRoot, "crates/mobile-ffi/src"))
+    outputs.dir(uniffiOutDir)
+    commandLine(
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "localpass-core-ffi",
+        "--features",
+        "bindgen-cli",
+        "--bin",
+        "uniffi-bindgen",
+        "--",
+        "generate",
+        "--library",
+        hostFfiLibFile.absolutePath,
+        "--language",
+        "kotlin",
+        "--no-format",
+        "--out-dir",
+        uniffiOutDir.get().asFile.absolutePath
+    )
 }
 
 android {
-    sourceSets.getByName("main").resources.srcDir(layout.buildDirectory.dir("generated/publicSuffixResources"))
+    sourceSets.getByName("main").java.srcDir(uniffiOutDir)
 
     namespace = "com.localpass.app"
     compileSdk = 35
@@ -58,10 +94,16 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all {
+            it.systemProperty("jna.library.path", ffiLibDir)
+        }
     }
 }
 
-tasks.named("preBuild") { dependsOn(publicSuffixResources) }
+tasks.named("preBuild") { dependsOn(generateUniffiBindings) }
+tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach {
+    dependsOn(generateUniffiBindings)
+}
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
@@ -91,13 +133,11 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraXVersion")
     implementation("com.google.zxing:core:3.5.3")
 
-    // Cryptography: X25519, ChaCha20Poly1305, BLAKE2s, Argon2id, HKDF
-    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+    // UniFFI JNA runtime (16 KB page-size compatible)
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
 
+    // Display-only Unicode/IDNA formatting in UI
     implementation("com.ibm.icu:icu4j:76.1")
-
-    // CBOR serialization with exact text-string map keys
-    implementation("co.nstant.in:cbor:0.9")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
@@ -106,6 +146,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("net.java.dev.jna:jna:5.17.0")
 
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
@@ -122,9 +163,6 @@ licensee {
 
     allowDependency("com.ibm.icu", "icu4j", "76.1") {
         because("Unicode-3.0 license (POM declares non-SPDX URL https://raw.githubusercontent.com/unicode-org/icu/maint/maint-76/LICENSE)")
-    }
-    allowUrl("https://www.bouncycastle.org/licence.html") {
-        because("MIT-equivalent Bouncy Castle Licence (dependency tracked for removal in Issue #56)")
     }
     allowUrl("https://chromium.googlesource.com/libyuv/libyuv/+/refs/heads/main/README.chromium") {
         because("BSD-3-Clause license for libyuv bundled in androidx.camera:camera-core")

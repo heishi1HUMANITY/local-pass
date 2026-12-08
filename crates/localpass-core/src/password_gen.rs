@@ -128,6 +128,22 @@ pub fn is_visible_ascii(ch: char) -> bool {
     ch.is_ascii() && (0x21..=0x7E).contains(&(ch as u8))
 }
 
+/// Deduplicates and retains visible non-space ASCII (`0x21..=0x7E`) in insertion order.
+pub fn sanitize_exclusions(raw: &str) -> String {
+    let mut seen = [false; 128];
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if is_visible_ascii(ch) {
+            let idx = ch as usize;
+            if !seen[idx] {
+                seen[idx] = true;
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
 /// Classifies a single byte into one of the four password character classes.
 pub fn classify_ascii_byte(byte: u8) -> Option<PasswordClassId> {
     match byte {
@@ -510,6 +526,17 @@ pub fn validate_password_policy(
 /// Generates a password using unbiased rejection sampling over `OsRng`.
 /// Builds the full word before checking required classes; never patches characters.
 pub fn generate_password(policy: &PasswordPolicy) -> Result<Zeroizing<String>, ProtocolError> {
+    let bytes = generate_password_bytes(policy)?;
+    let s = String::from_utf8(bytes.to_vec()).map_err(|_| {
+        ProtocolError::PasswordGeneration("non-UTF-8 generated password".to_string())
+    })?;
+    Ok(Zeroizing::new(s))
+}
+
+/// Generates a password as raw ASCII bytes using unbiased rejection sampling over `OsRng`.
+pub fn generate_password_bytes(
+    policy: &PasswordPolicy,
+) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
     let validated =
         validate_password_policy(policy).map_err(|e| ProtocolError::PasswordPolicy(e.message))?;
     generate_with_source(&validated, |buf| OsRng.fill_bytes(buf))
@@ -518,7 +545,7 @@ pub fn generate_password(policy: &PasswordPolicy) -> Result<Zeroizing<String>, P
 fn generate_with_source(
     validated: &ValidatedPasswordPolicy,
     mut fill_random: impl FnMut(&mut [u8]),
-) -> Result<Zeroizing<String>, ProtocolError> {
+) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
     let alphabet = &validated.alphabet;
     let alphabet_size = alphabet.len();
     let length = validated.policy.length;
@@ -566,11 +593,7 @@ fn generate_with_source(
         }
 
         if (seen_mask & required_mask) == required_mask {
-            let s = String::from_utf8(word_bytes.to_vec()).map_err(|_| {
-                ProtocolError::PasswordGeneration("non-UTF-8 generated password".to_string())
-            })?;
-            word_bytes.fill(0);
-            return Ok(Zeroizing::new(s));
+            return Ok(word_bytes);
         }
         word_bytes.fill(0);
     }
@@ -716,5 +739,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(det.len(), DEFAULT_PASSWORD_LENGTH);
+        assert_eq!(sanitize_exclusions("l 1\tO0l\n\u{007F}\u{0020}1"), "l1O0");
     }
 }

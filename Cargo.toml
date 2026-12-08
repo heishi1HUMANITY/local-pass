@@ -4,6 +4,7 @@ members = [
     "crates/localpass-core",
     "crates/localpass-transport",
     "crates/vault",
+    "crates/mobile-ffi",
     "crates/pc-helper",
     "crates/phone-sim",
     "crates/e2e-tests",
@@ -42,6 +43,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 proptest = "1"
 subtle = "2"
 tempfile = "3"
+uniffi = "0.29"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

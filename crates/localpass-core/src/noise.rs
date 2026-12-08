@@ -277,6 +277,12 @@ pub struct NoiseTransport {
     remote_static: Option<[u8; 32]>,
 }
 
+impl Drop for NoiseTransport {
+    fn drop(&mut self) {
+        self.handshake_hash.zeroize();
+    }
+}
+
 impl NoiseTransport {
     /// Encrypts a plaintext payload (with 16-byte Poly1305 AEAD tag) for framing.
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, ProtocolError> {

@@ -270,22 +270,36 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
   checkForbiddenDeps(
     path.join(root, "crates", "localpass-core", "Cargo.toml"),
     "localpass-core",
-    ["localpass-transport", "localpass-vault", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
+    ["localpass-transport", "localpass-vault", "localpass-core-ffi", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
     "Keep crates/localpass-core pure sync and WASM-compatible without async runtime or downstream dependencies."
   );
 
   checkForbiddenDeps(
     path.join(root, "crates", "localpass-transport", "Cargo.toml"),
     "localpass-transport",
-    ["localpass-vault", "localpass-pc-helper", "localpass-phone-sim"],
+    ["localpass-vault", "localpass-core-ffi", "localpass-pc-helper", "localpass-phone-sim"],
     "Move shared types into crates/localpass-core and remove downstream dependencies from crates/localpass-transport/Cargo.toml."
   );
 
   checkForbiddenDeps(
     path.join(root, "crates", "vault", "Cargo.toml"),
     "localpass-vault",
-    ["localpass-transport", "tokio", "mdns-sd"],
+    ["localpass-transport", "localpass-core-ffi", "tokio", "mdns-sd"],
     "Keep crates/vault pure sync and dependent only on localpass-core."
+  );
+
+  checkForbiddenDeps(
+    path.join(root, "crates", "mobile-ffi", "Cargo.toml"),
+    "localpass-core-ffi",
+    ["localpass-transport", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
+    "Keep crates/mobile-ffi dependent only on localpass-core and localpass-vault without async transport dependencies."
+  );
+
+  checkForbiddenDeps(
+    path.join(root, "crates", "pc-helper", "Cargo.toml"),
+    "localpass-pc-helper",
+    ["localpass-core-ffi"],
+    "pc-helper must not depend on localpass-core-ffi."
   );
 
   return violations;
@@ -571,6 +585,69 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
         "Pass 0 as the timeout parameter to setUserAuthenticationParameters(0, ...)."
       );
     }
+    const keystoreCode = stripKotlinComments(kt);
+    if (!/SECURITY_LEVEL_STRONGBOX/.test(keystoreCode) || !/isInsideSecureHardware/.test(keystoreCode)) {
+      addViolation(
+        "LP-SEC-002",
+        keystorePath,
+        1,
+        "KeystoreManager.kt must verify hardware backing via SECURITY_LEVEL_STRONGBOX (API 31+) and isInsideSecureHardware (API 29-30).",
+        "Enforce hardware-backed KeyInfo checks in KeystoreManager.kt."
+      );
+    }
+    const strongBoxStart = /fun\s+isStrongBoxBacked\s*\([^)]*\)\s*:\s*Boolean\s*\{/.exec(keystoreCode);
+    if (strongBoxStart) {
+      let depth = 1;
+      let idx = strongBoxStart.index + strongBoxStart[0].length;
+      while (idx < keystoreCode.length && depth > 0) {
+        if (keystoreCode[idx] === "{") depth++;
+        else if (keystoreCode[idx] === "}") depth--;
+        idx++;
+      }
+      const strongBoxBody = keystoreCode.slice(strongBoxStart.index, idx);
+      if (/isInsideSecureHardware/.test(strongBoxBody)) {
+        addViolation(
+          "LP-SEC-002",
+          keystorePath,
+          1,
+          "KeystoreManager.isStrongBoxBacked() must not fall back to isInsideSecureHardware on API 29-30.",
+          "Return false on API < 31 in isStrongBoxBacked()."
+        );
+      }
+    }
+  }
+
+  const androidAppDirRoot = path.join(root, "android", "app");
+  const gradlePath = path.join(androidAppDirRoot, "build.gradle.kts");
+  const proguardPath = path.join(androidAppDirRoot, "proguard-rules.pro");
+  const legacyDepPatterns = [
+    { regex: /org\.bouncycastle|bcprov-jdk18on/, message: "BouncyCastle is prohibited on Android; use localpass-core-ffi." },
+    { regex: /co\.nstant\.in(?::cbor|\.`?in`?\.cbor)/, message: "co.nstant.in:cbor is prohibited on Android; use localpass-core-ffi." },
+  ];
+  for (const cfgFile of [gradlePath, proguardPath]) {
+    if (fs.existsSync(cfgFile)) {
+      scanLines(
+        addViolation,
+        cfgFile,
+        fs.readFileSync(cfgFile, "utf8"),
+        legacyDepPatterns,
+        "LP-SEC-002",
+        "Remove BouncyCastle and co.nstant.in:cbor from Android build/proguard configuration."
+      );
+    }
+  }
+  for (const ktFile of [
+    ...walkFiles(path.join(androidAppDirRoot, "src", "main"), [".kt"]),
+    ...walkFiles(path.join(androidAppDirRoot, "src", "test"), [".kt"]),
+  ]) {
+    scanLines(
+      addViolation,
+      ktFile,
+      stripKotlinComments(fs.readFileSync(ktFile, "utf8")),
+      legacyDepPatterns,
+      "LP-SEC-002",
+      "Remove BouncyCastle and co.nstant.in:cbor from Android Kotlin sources and tests."
+    );
   }
 
   const sensitiveWindowPath = path.join(androidAppDir, "security", "SensitiveWindow.kt");
@@ -787,8 +864,8 @@ export function checkAntiSlopRules(root = DEFAULT_ROOT, violations = []) {
       "Replace blocking sleeps/debug macros with async channels, proper error returns, or tracing::debug!."
     );
 
-    const isCliEntrypoint = rel.endsWith("/main.rs");
-    if (!isCliEntrypoint && (rel.startsWith("crates/pc-helper/") || rel.startsWith("crates/localpass-core/") || rel.startsWith("crates/localpass-transport/") || rel.startsWith("crates/vault/"))) {
+    const isCliEntrypoint = rel.endsWith("/main.rs") || rel.endsWith("/bin/uniffi_bindgen.rs");
+    if (!isCliEntrypoint && (rel.startsWith("crates/pc-helper/") || rel.startsWith("crates/localpass-core/") || rel.startsWith("crates/localpass-transport/") || rel.startsWith("crates/vault/") || rel.startsWith("crates/mobile-ffi/"))) {
       scanLines(
         addViolation,
         file,
@@ -799,6 +876,20 @@ export function checkAntiSlopRules(root = DEFAULT_ROOT, violations = []) {
         ],
         "LP-SLOP-001",
         "Use tracing::* (stderr) or explicit Write targets instead of stdout println!/print!."
+      );
+    }
+
+    if (rel.startsWith("crates/mobile-ffi/src/")) {
+      scanLines(
+        addViolation,
+        file,
+        prod,
+        [
+          { regex: /\bunsafe\s*\{/, message: "Hand-written unsafe blocks are prohibited in crates/mobile-ffi/src/." },
+          { regex: /\bunsafe\s+(?:fn|impl|trait)\b/, message: "Hand-written unsafe fn/impl/trait declarations are prohibited in crates/mobile-ffi/src/." },
+        ],
+        "LP-SLOP-001",
+        "Keep crates/mobile-ffi free of hand-written unsafe; rely solely on audited UniFFI proc-macro scaffolding."
       );
     }
   }
@@ -870,8 +961,9 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
   const rustCoreText = readDirAll(rustCoreDir, [".rs"], stripRustTestSection);
   const rustVaultText = readDirAll(path.join(root, "crates", "vault", "src"), [".rs"], stripRustTestSection);
   const rustAllText = [rustCoreText, rustVaultText].join("\n");
-  const androidMainDir = path.join(root, "android", "app", "src", "main");
-  const androidText = readDirAll(androidMainDir, [".kt"], stripKotlinComments);
+  const mobileFfiTomlPath = path.join(root, "crates", "mobile-ffi", "Cargo.toml");
+  const androidAppJavaDir = path.join(root, "android", "app", "src", "main", "java", "com", "localpass", "app");
+  const androidText = readDirAll(androidAppJavaDir, [".kt"], stripKotlinComments);
 
   for (const token of requiredConstants) {
     if (!specText.includes(token)) {
@@ -880,21 +972,28 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
     if (!rustAllText.includes(token)) {
       addViolation("LP-SPEC-001", path.join(root, "crates", "localpass-core"), 1, `Missing protocol constant '${token}' in Rust core crates.`, "Verify Rust localpass-core/vault crates match spec/protocol.md.");
     }
-    if (!androidText.includes(token)) {
-      addViolation("LP-SPEC-001", androidMainDir, 1, `Missing protocol constant '${token}' in Android app sources.`, "Verify Android Kotlin sources match spec/protocol.md.");
-    }
   }
 
   for (const constant of saveConstants) {
     if (!constant.spec.test(specText)) {
-      addViolation("LP-SPEC-001", specPath, 1, `Missing save protocol constant '${constant.name}' in spec/protocol.md.`, "Keep save constants synchronized across spec/protocol.md, Rust, and Android.");
+      addViolation("LP-SPEC-001", specPath, 1, `Missing save protocol constant '${constant.name}' in spec/protocol.md.`, "Keep save constants synchronized across spec/protocol.md and Rust.");
     }
     if (!constant.code.test(rustCoreText)) {
       addViolation("LP-SPEC-001", rustCoreDir, 1, `Missing save protocol constant '${constant.name}' in crates/localpass-core/src.`, "Keep save constants synchronized in crates/localpass-core/src.");
     }
-    if (!constant.code.test(androidText)) {
-      addViolation("LP-SPEC-001", androidMainDir, 1, `Missing save protocol constant '${constant.name}' in Android main sources.`, "Keep save constants synchronized in android/app/src/main.");
+  }
+
+  if (!fs.existsSync(mobileFfiTomlPath)) {
+    addViolation("LP-SPEC-001", mobileFfiTomlPath, 1, "Missing crates/mobile-ffi/Cargo.toml for Android UniFFI single-source-of-truth.", "Provide crates/mobile-ffi bridging localpass-core and localpass-vault.");
+  } else {
+    const ffiToml = fs.readFileSync(mobileFfiTomlPath, "utf8");
+    if (!/\blocalpass-core\b/.test(ffiToml) || !/\blocalpass-vault\b/.test(ffiToml)) {
+      addViolation("LP-SPEC-001", mobileFfiTomlPath, 1, "crates/mobile-ffi/Cargo.toml must depend on localpass-core and localpass-vault.", "Bind mobile-ffi to localpass-core and localpass-vault.");
     }
+  }
+
+  if (!/\buniffi\.localpass_core_ffi\b/.test(androidText)) {
+    addViolation("LP-SPEC-001", androidAppJavaDir, 1, "Android sources must bind to Rust via uniffi.localpass_core_ffi.", "Import and delegate protocol/crypto operations to uniffi.localpass_core_ffi.");
   }
 
   return violations;
@@ -1766,14 +1865,10 @@ export function checkCsprngAndTestRngGuardrails(root = DEFAULT_ROOT, violations 
 
   for (const file of ktFiles) {
     const cleaned = stripKotlinComments(fs.readFileSync(file, "utf8"));
-    const rel = path.relative(root, file).replace(/\\/g, "/");
-    const patterns = [...ktBasePatterns];
-    if (!rel.endsWith("/PasswordGenerator.kt")) {
-      patterns.push({
-        regex: /\b(?:generateForTest|generateWithByteSourceForTest|[A-Za-z0-9_]*ForTest)\s*\(/,
-        message: "Calling *ForTest(...) helpers is prohibited in production Android code outside PasswordGenerator.kt.",
-      });
-    }
+    const patterns = [...ktBasePatterns, {
+      regex: /\b(?:generateForTest|generateWithByteSourceForTest|[A-Za-z0-9_]*ForTest)\s*\(/,
+      message: "Calling *ForTest(...) helpers is prohibited in production Android code.",
+    }];
     if (/^[ \t]*import[ \t]+java\.util\.\*/m.test(cleaned)) {
       patterns.push({
         regex: /\bRandom\s*(?:\(|::|\.)|:\s*Random\b/,

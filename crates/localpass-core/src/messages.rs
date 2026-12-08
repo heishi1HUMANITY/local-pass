@@ -567,7 +567,7 @@ impl FillResponse {
                         "APPROVED status requires credential".to_string(),
                     )
                 })?;
-                if cred.max_use_ttl_ms > MAX_CREDENTIAL_TTL_MS {
+                if !(1..=MAX_CREDENTIAL_TTL_MS).contains(&cred.max_use_ttl_ms) {
                     return Err(ProtocolError::InvalidCredentialTtl(cred.max_use_ttl_ms));
                 }
             }
@@ -688,6 +688,22 @@ mod tests {
         assert!(matches!(
             bad_ttl.to_cbor(),
             Err(ProtocolError::InvalidCredentialTtl(5001))
+        ));
+
+        let zero_ttl = FillResponse {
+            msg_type: "fill_res".to_string(),
+            request_id: [1u8; 16],
+            status: FillStatus::Approved,
+            credential: Some(Credential {
+                username: "alice".to_string(),
+                secret: "s3cr3t".to_string(),
+                max_use_ttl_ms: 0,
+            }),
+            error: None,
+        };
+        assert!(matches!(
+            zero_ttl.to_cbor(),
+            Err(ProtocolError::InvalidCredentialTtl(0))
         ));
 
         let dbg_str = format!("{bad_ttl:?}");

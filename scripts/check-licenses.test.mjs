@@ -52,6 +52,23 @@ test("checkAndroidLicenseReport parses Cash App Licensee 1.14.0 JSON format and 
         ],
       },
       {
+        groupId: "net.java.dev.jna",
+        artifactId: "jna",
+        version: "5.17.0",
+        spdxLicenses: [
+          {
+            identifier: "Apache-2.0",
+            name: "Apache License 2.0",
+            url: "https://www.apache.org/licenses/LICENSE-2.0",
+          },
+          {
+            identifier: "LGPL-2.1-or-later",
+            name: "GNU Lesser General Public License v2.1 or later",
+            url: "https://www.gnu.org/licenses/old-licenses/lgpl-2.1-standalone.html",
+          },
+        ],
+      },
+      {
         groupId: "org.bouncycastle",
         artifactId: "bcprov-jdk18on",
         version: "1.78.1",
@@ -122,17 +139,18 @@ test("checkAndroidLicenseReport parses Cash App Licensee 1.14.0 JSON format and 
     fs.writeFileSync(reportPath, JSON.stringify(sample, null, 2), "utf8");
 
     const res = checkAndroidLicenseReport(reportPath);
-    assert.equal(res.checked, 7);
-    assert.equal(res.violations.length, 4);
-    assert.equal(res.violations[0].package, "com.example:copyleft-lib");
-    assert.equal(res.violations[0].version, "2.3.4");
-    assert.equal(res.violations[0].license, "GPL-3.0-only");
-    assert.equal(res.violations[1].package, "com.example:unknown-lib");
-    assert.equal(res.violations[1].license, "Proprietary");
-    assert.equal(res.violations[2].package, "com.example:spoofed-mit-unknown");
-    assert.equal(res.violations[2].license, "MIT");
-    assert.equal(res.violations[3].package, "com.ibm.icu:icu4j");
-    assert.equal(res.violations[3].version, "77.0");
+    assert.equal(res.checked, 8);
+    assert.equal(res.violations.length, 5);
+    assert.equal(res.violations[0].package, "org.bouncycastle:bcprov-jdk18on");
+    assert.equal(res.violations[1].package, "com.example:copyleft-lib");
+    assert.equal(res.violations[1].version, "2.3.4");
+    assert.equal(res.violations[1].license, "GPL-3.0-only");
+    assert.equal(res.violations[2].package, "com.example:unknown-lib");
+    assert.equal(res.violations[2].license, "Proprietary");
+    assert.equal(res.violations[3].package, "com.example:spoofed-mit-unknown");
+    assert.equal(res.violations[3].license, "MIT");
+    assert.equal(res.violations[4].package, "com.ibm.icu:icu4j");
+    assert.equal(res.violations[4].version, "77.0");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

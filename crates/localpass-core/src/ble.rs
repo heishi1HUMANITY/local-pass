@@ -47,6 +47,15 @@ impl BleChunkCodec {
         self.mtu
     }
 
+    /// Updates the configured MTU (`>= 20`).
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), ProtocolError> {
+        if mtu < BLE_MIN_MTU {
+            return Err(ProtocolError::InvalidBleMtu(mtu));
+        }
+        self.mtu = mtu;
+        Ok(())
+    }
+
     /// Returns the maximum payload bytes per BLE packet (`mtu - 3`).
     pub fn max_chunk_payload(&self) -> usize {
         self.mtu - BLE_CHUNK_HEADER_LEN
