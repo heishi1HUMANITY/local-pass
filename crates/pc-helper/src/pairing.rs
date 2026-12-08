@@ -30,10 +30,13 @@ const PENDING_AAD: &[u8] = b"localpass-pending-pair-v1";
 const RESULT_AAD: &[u8] = b"localpass-pair-result-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(rename = "DeviceInfo"))]
 pub struct DeviceInfoView {
     pub phone_id: String,
     pub phone_name: String,
     pub last_endpoint: Option<String>,
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub paired_at: u64,
 }
 
@@ -65,13 +68,15 @@ pub(crate) struct PairStatus {
     pub(crate) sas: Option<String>,
     pub(crate) phone_id: Option<String>,
     pub(crate) phone_name: Option<String>,
-    paired: bool,
-    pc_confirmed: Option<bool>,
+    pub(crate) paired: bool,
+    pub(crate) pc_confirmed: Option<bool>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PairStage {
+pub enum PairStage {
+    None,
     Listening,
     AwaitingSas,
     Paired,

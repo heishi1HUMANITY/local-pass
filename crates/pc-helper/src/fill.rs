@@ -24,20 +24,26 @@ const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2000);
 const DEFAULT_FILL_TIMEOUT_MS: u32 = 30_000;
 
 #[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(rename = "FillData"))]
 pub struct FillOutcome {
     #[zeroize(skip)]
     pub status: FillStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
     pub secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[zeroize(skip)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
     pub max_use_ttl_ms: Option<u32>,
     #[zeroize(skip)]
     pub origin: String,
     #[serde(skip)]
     #[zeroize(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub diagnostic: Option<String>,
 }
 

@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+ts-export = ["dep:ts-rs"]
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
@@ -19,6 +23,7 @@ base64.workspace = true
 url.workspace = true
 subtle.workspace = true
 uuid = { version = "1", default-features = false, features = ["std"] }
+ts-rs = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

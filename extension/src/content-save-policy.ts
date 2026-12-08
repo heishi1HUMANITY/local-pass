@@ -1,4 +1,24 @@
-import { extractCanonicalOrigin } from "./shared/origin.js";
+/** Minimal DOM-only HTTPS origin extractor; Background WASM performs authoritative validation. */
+export function domHttpsOrigin(rawUrl: string): string | null {
+  try {
+    const trimmed = rawUrl.trim();
+    const schemeSep = trimmed.indexOf("://");
+    if (schemeSep === -1) return null;
+    const afterScheme = trimmed.slice(schemeSep + 3);
+    const authorityEnd = afterScheme.search(/[/?#\\]/);
+    const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+    if (authority.includes("@")) return null;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port === "0") {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host.endsWith(".")) return null;
+    return parsed.port ? `https://${host}:${parsed.port}` : `https://${host}`;
+  } catch {
+    return null;
+  }
+}
 
 /** Attribute values collected from the armed form and submitter using DOM prototypes. */
 export interface SubmissionAttributes {
@@ -22,8 +42,8 @@ function resolveDestinationWithPolicy(
   nativeDefaultPrevented: boolean
 ): string | null {
   try {
-    const docOrigin = extractCanonicalOrigin(input.documentUrl, { allowDevLocalhost: false });
-    if (!docOrigin.ok || docOrigin.scheme !== "https") return null;
+    const docOrigin = domHttpsOrigin(input.documentUrl);
+    if (!docOrigin) return null;
     const documentUrl = new URL(input.documentUrl);
     const method = (input.submitterMethod ?? input.formMethod)?.toLowerCase();
     if (allowOmittedMethod) {
@@ -35,8 +55,8 @@ function resolveDestinationWithPolicy(
     if (target !== "" && target !== "_self") return null;
     const action = input.submitterAction ?? input.formAction;
     const destination = action === null || action === "" ? new URL(documentUrl.href) : new URL(action, input.baseUrl);
-    const destOrigin = extractCanonicalOrigin(destination.href, { allowDevLocalhost: false });
-    if (!destOrigin.ok || destOrigin.scheme !== "https" || destOrigin.origin !== docOrigin.origin) {
+    const destOrigin = domHttpsOrigin(destination.href);
+    if (!destOrigin || destOrigin !== docOrigin) {
       return null;
     }
     return destination.href;

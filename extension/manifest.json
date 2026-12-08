@@ -3,6 +3,9 @@
   "name": "LocalPass",
   "version": "0.1.0",
   "description": "Zero-cloud, phone-backed credential autofill via encrypted local Noise channels.",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
   "permissions": [
     "nativeMessaging",
     "activeTab",

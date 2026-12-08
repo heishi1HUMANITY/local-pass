@@ -1,0 +1,31 @@
+[package]
+name = "localpass-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "localpass_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "localpass-wasm-bindgen"
+path = "src/bin/wasm_bindgen_cli.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["dep:wasm-bindgen-cli-support", "dep:anyhow"]
+
+[dependencies]
+localpass-core = { path = "../localpass-core" }
+wasm-bindgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+wasm-bindgen-cli-support = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+
+[lints]
+workspace = true

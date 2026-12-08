@@ -91,12 +91,18 @@ test("manifest.json permissions are strictly nativeMessaging, activeTab, tabs", 
     optional_permissions?: string[];
     host_permissions?: string[];
     optional_host_permissions?: string[];
+    web_accessible_resources?: unknown;
+    content_security_policy?: { extension_pages?: string };
   };
   assert.equal(manifest.manifest_version, 3);
   assert.deepEqual(manifest.permissions, ["nativeMessaging", "activeTab", "tabs"]);
   assert.deepEqual(manifest.optional_permissions, ["webNavigation"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.optional_host_permissions, undefined);
+  assert.equal(manifest.web_accessible_resources, undefined);
+  assert.deepEqual(manifest.content_security_policy, {
+    extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+  });
 });
 
 test("extension source code never references navigator.clipboard or chrome.storage", () => {
@@ -108,6 +114,10 @@ test("extension source code never references navigator.clipboard or chrome.stora
     "src/popup/popup.ts",
     "src/shared/origin.ts",
     "src/shared/protocol.ts",
+    "src/shared/wasm-runtime.ts",
+    "src/shared/wasm-loader.browser.ts",
+    "src/shared/wasm-loader.node.ts",
+    "src/shared/generated/native-protocol.ts",
   ]) {
     const src = readFileSync(path.resolve(process.cwd(), rel), "utf8");
     assert.equal(src.includes("clipboard"), false, `${rel} must not touch clipboard`);

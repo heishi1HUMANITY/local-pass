@@ -21,7 +21,7 @@ function createReporter(root, violations) {
   };
 }
 
-function walkFiles(dir, exts, excludeDirs = new Set(["target", "node_modules", "dist", ".test-dist", ".gradle", "build"])) {
+function walkFiles(dir, exts, excludeDirs = new Set(["target", "node_modules", "dist", ".test-dist", ".wasm-pkg", ".gradle", "build"])) {
   const results = [];
   if (!fs.existsSync(dir)) return results;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -270,36 +270,43 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
   checkForbiddenDeps(
     path.join(root, "crates", "localpass-core", "Cargo.toml"),
     "localpass-core",
-    ["localpass-transport", "localpass-vault", "localpass-core-ffi", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
+    ["localpass-transport", "localpass-vault", "localpass-core-ffi", "localpass-wasm", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
     "Keep crates/localpass-core pure sync and WASM-compatible without async runtime or downstream dependencies."
   );
 
   checkForbiddenDeps(
     path.join(root, "crates", "localpass-transport", "Cargo.toml"),
     "localpass-transport",
-    ["localpass-vault", "localpass-core-ffi", "localpass-pc-helper", "localpass-phone-sim"],
+    ["localpass-vault", "localpass-core-ffi", "localpass-wasm", "localpass-pc-helper", "localpass-phone-sim"],
     "Move shared types into crates/localpass-core and remove downstream dependencies from crates/localpass-transport/Cargo.toml."
   );
 
   checkForbiddenDeps(
     path.join(root, "crates", "vault", "Cargo.toml"),
     "localpass-vault",
-    ["localpass-transport", "localpass-core-ffi", "tokio", "mdns-sd"],
+    ["localpass-transport", "localpass-core-ffi", "localpass-wasm", "tokio", "mdns-sd"],
     "Keep crates/vault pure sync and dependent only on localpass-core."
   );
 
   checkForbiddenDeps(
     path.join(root, "crates", "mobile-ffi", "Cargo.toml"),
     "localpass-core-ffi",
-    ["localpass-transport", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
+    ["localpass-transport", "localpass-wasm", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
     "Keep crates/mobile-ffi dependent only on localpass-core and localpass-vault without async transport dependencies."
   );
 
   checkForbiddenDeps(
     path.join(root, "crates", "pc-helper", "Cargo.toml"),
     "localpass-pc-helper",
-    ["localpass-core-ffi"],
-    "pc-helper must not depend on localpass-core-ffi."
+    ["localpass-core-ffi", "localpass-wasm"],
+    "pc-helper must not depend on localpass-core-ffi or localpass-wasm."
+  );
+
+  checkForbiddenDeps(
+    path.join(root, "crates", "extension-wasm", "Cargo.toml"),
+    "localpass-wasm",
+    ["localpass-transport", "localpass-vault", "localpass-core-ffi", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
+    "Keep crates/extension-wasm dependent only on localpass-core without async or downstream dependencies."
   );
 
   return violations;
@@ -347,6 +354,35 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
         );
       }
     }
+    const cspPages = manifest.content_security_policy?.extension_pages ?? "";
+    if (!cspPages.includes("script-src 'self' 'wasm-unsafe-eval'") || !cspPages.includes("object-src 'self'")) {
+      addViolation(
+        "LP-SEC-001",
+        manifestPath,
+        1,
+        "manifest.json must declare content_security_policy.extension_pages with script-src 'self' 'wasm-unsafe-eval' and object-src 'self'.",
+        "Set content_security_policy.extension_pages to \"script-src 'self' 'wasm-unsafe-eval'; object-src 'self'\"."
+      );
+    }
+    if (/'unsafe-eval'|'unsafe-inline'|https?:|\*/i.test(cspPages)) {
+      addViolation(
+        "LP-SEC-001",
+        manifestPath,
+        1,
+        "Unsafe directive or remote origin in manifest.json content_security_policy.extension_pages.",
+        "Remove 'unsafe-eval', 'unsafe-inline', http:/https:, and wildcards from extension_pages CSP."
+      );
+    }
+    const warJson = JSON.stringify(manifest.web_accessible_resources ?? []);
+    if (/\.wasm\b/i.test(warJson)) {
+      addViolation(
+        "LP-SEC-001",
+        manifestPath,
+        1,
+        "manifest.json must not expose .wasm files via web_accessible_resources.",
+        "Keep WASM binaries internal to extension pages and service worker only."
+      );
+    }
   }
 
   const extFiles = walkFiles(path.join(root, "extension", "src"), [".ts"]);
@@ -387,6 +423,7 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
         text,
         [
           { regex: /from\s+["'][^"']*(background|popup)/, message: "Content scripts must not import background or popup modules." },
+          { regex: /from\s+["'][^"']*(localpass[-_]wasm|wasm-runtime|wasm-loader|shared\/origin|shared\/password-generator)/, message: "Content scripts must not import WASM or core origin/password-generator modules; delegate core decisions to Background." },
           nativeMessagingPattern,
           { regex: /\bchrome\.tabs\b/, message: "Content scripts must not access chrome.tabs; derive tab origin in background." },
         ],
@@ -864,8 +901,12 @@ export function checkAntiSlopRules(root = DEFAULT_ROOT, violations = []) {
       "Replace blocking sleeps/debug macros with async channels, proper error returns, or tracing::debug!."
     );
 
-    const isCliEntrypoint = rel.endsWith("/main.rs") || rel.endsWith("/bin/uniffi_bindgen.rs");
-    if (!isCliEntrypoint && (rel.startsWith("crates/pc-helper/") || rel.startsWith("crates/localpass-core/") || rel.startsWith("crates/localpass-transport/") || rel.startsWith("crates/vault/") || rel.startsWith("crates/mobile-ffi/"))) {
+    const isCliEntrypoint =
+      rel.endsWith("/main.rs") ||
+      rel.endsWith("/bin/uniffi_bindgen.rs") ||
+      rel.endsWith("/bin/export_ts_types.rs") ||
+      rel.endsWith("/bin/wasm_bindgen_cli.rs");
+    if (!isCliEntrypoint && (rel.startsWith("crates/pc-helper/") || rel.startsWith("crates/localpass-core/") || rel.startsWith("crates/localpass-transport/") || rel.startsWith("crates/vault/") || rel.startsWith("crates/mobile-ffi/") || rel.startsWith("crates/extension-wasm/"))) {
       scanLines(
         addViolation,
         file,
@@ -879,17 +920,17 @@ export function checkAntiSlopRules(root = DEFAULT_ROOT, violations = []) {
       );
     }
 
-    if (rel.startsWith("crates/mobile-ffi/src/")) {
+    if (rel.startsWith("crates/mobile-ffi/src/") || rel.startsWith("crates/extension-wasm/src/")) {
       scanLines(
         addViolation,
         file,
         prod,
         [
-          { regex: /\bunsafe\s*\{/, message: "Hand-written unsafe blocks are prohibited in crates/mobile-ffi/src/." },
-          { regex: /\bunsafe\s+(?:fn|impl|trait)\b/, message: "Hand-written unsafe fn/impl/trait declarations are prohibited in crates/mobile-ffi/src/." },
+          { regex: /\bunsafe\s*\{/, message: "Hand-written unsafe blocks are prohibited in FFI/WASM bridge crates." },
+          { regex: /\bunsafe\s+(?:fn|impl|trait)\b/, message: "Hand-written unsafe fn/impl/trait declarations are prohibited in FFI/WASM bridge crates." },
         ],
         "LP-SLOP-001",
-        "Keep crates/mobile-ffi free of hand-written unsafe; rely solely on audited UniFFI proc-macro scaffolding."
+        "Keep FFI/WASM crates free of hand-written unsafe; rely solely on audited UniFFI/wasm-bindgen proc-macro scaffolding."
       );
     }
   }
@@ -994,6 +1035,68 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
 
   if (!/\buniffi\.localpass_core_ffi\b/.test(androidText)) {
     addViolation("LP-SPEC-001", androidAppJavaDir, 1, "Android sources must bind to Rust via uniffi.localpass_core_ffi.", "Import and delegate protocol/crypto operations to uniffi.localpass_core_ffi.");
+  }
+
+  const extWasmTomlPath = path.join(root, "crates", "extension-wasm", "Cargo.toml");
+  if (!fs.existsSync(extWasmTomlPath)) {
+    addViolation("LP-SPEC-001", extWasmTomlPath, 1, "Missing crates/extension-wasm/Cargo.toml for Extension WASM single-source-of-truth.", "Provide crates/extension-wasm depending on localpass-core.");
+  } else {
+    const wasmToml = fs.readFileSync(extWasmTomlPath, "utf8");
+    if (!/\blocalpass-core\b/.test(wasmToml)) {
+      addViolation("LP-SPEC-001", extWasmTomlPath, 1, "crates/extension-wasm/Cargo.toml must depend on localpass-core.", "Bind localpass-wasm to localpass-core.");
+    }
+  }
+
+  const extOriginPath = path.join(root, "extension", "src", "shared", "origin.ts");
+  if (fs.existsSync(extOriginPath)) {
+    const extOrigin = fs.readFileSync(extOriginPath, "utf8");
+    if (!/wasm-runtime/.test(extOrigin) || /\bDEV_LOCALHOST_HOSTS\b/.test(extOrigin)) {
+      addViolation("LP-SPEC-001", extOriginPath, 1, "extension/src/shared/origin.ts must delegate to localpass-wasm without manual origin/PSL logic.", "Delegate origin validation to getWasmBindings() in wasm-runtime.ts.");
+    }
+  }
+
+  const extPwGenPath = path.join(root, "extension", "src", "shared", "password-generator.ts");
+  if (fs.existsSync(extPwGenPath)) {
+    const extPwGen = fs.readFileSync(extPwGenPath, "utf8");
+    if (!/wasm-runtime/.test(extPwGen) || /\bcountFromCounts\b/.test(extPwGen)) {
+      addViolation("LP-SPEC-001", extPwGenPath, 1, "extension/src/shared/password-generator.ts must delegate to localpass-wasm without manual BigInt/CSPRNG logic.", "Delegate password policy and generation to getWasmBindings() in wasm-runtime.ts.");
+    }
+  }
+
+  const generatedProtoPath = path.join(root, "extension", "src", "shared", "generated", "native-protocol.ts");
+  if (!fs.existsSync(generatedProtoPath)) {
+    addViolation("LP-SPEC-001", generatedProtoPath, 1, "Missing auto-generated extension/src/shared/generated/native-protocol.ts.", "Run `cargo run --locked -p localpass-pc-helper --features ts-export --bin export-ts-types`.");
+  } else {
+    const genText = fs.readFileSync(generatedProtoPath, "utf8");
+    if (!genText.startsWith("// @generated")) {
+      addViolation("LP-SPEC-001", generatedProtoPath, 1, "native-protocol.ts must start with // @generated header.", "Regenerate via export-ts-types.");
+    }
+    const requiredProtoTokens = [
+      "status", "set_preferences", "start_pair", "bind_addr", "wait_pair", "timeout_ms",
+      "get_pair_status", "confirm_pair", "list_devices", "remove_device", "fill", "endpoint",
+      "save_quote", "save_status", "save_cancel", "save_password",
+    ];
+    for (const tok of requiredProtoTokens) {
+      if (!new RegExp(`"${tok}"|\\b${tok}\\b`).test(genText)) {
+        addViolation("LP-SPEC-001", generatedProtoPath, 1, `Generated native-protocol.ts is missing '${tok}'.`, "Regenerate via export-ts-types.");
+      }
+    }
+  }
+
+  const extProtoPath = path.join(root, "extension", "src", "shared", "protocol.ts");
+  if (fs.existsSync(extProtoPath)) {
+    const protoText = fs.readFileSync(extProtoPath, "utf8");
+    if (!/\.\/generated\/native-protocol\.js/.test(protoText) || /\bexport\s+(?:type|interface)\s+(?:NativeCommand|NativeResponse|FillAction|FillStatus)\b/.test(protoText)) {
+      addViolation("LP-SPEC-001", extProtoPath, 1, "extension/src/shared/protocol.ts must re-export Native Messaging types from ./generated/native-protocol.js without manual duplicates.", "Re-export from ./generated/native-protocol.js.");
+    }
+  }
+
+  const extSaveProtoPath = path.join(root, "extension", "src", "shared", "save-protocol.ts");
+  if (fs.existsSync(extSaveProtoPath)) {
+    const saveProtoText = fs.readFileSync(extSaveProtoPath, "utf8");
+    if (!/\.\/generated\/native-protocol\.js/.test(saveProtoText) || /\bexport\s+type\s+(?:SaveMode|SaveStatus)\b/.test(saveProtoText)) {
+      addViolation("LP-SPEC-001", extSaveProtoPath, 1, "extension/src/shared/save-protocol.ts must re-export SaveMode/SaveStatus from ./generated/native-protocol.js without manual duplicates.", "Re-export from ./generated/native-protocol.js.");
+    }
   }
 
   return violations;
@@ -1124,6 +1227,7 @@ const DOC_WALK_EXCLUDE_DIRS = new Set([
   "node_modules",
   "dist",
   ".test-dist",
+  ".wasm-pkg",
   ".gradle",
   "build",
   "states",
@@ -1884,6 +1988,27 @@ export function checkCsprngAndTestRngGuardrails(root = DEFAULT_ROOT, violations 
     scanLines(addViolation, file, cleaned, patterns, "LP-SEC-005", ktRemediation);
   }
 
+  const rustRngFiles = [
+    ...walkFiles(path.join(root, "crates", "extension-wasm", "src"), [".rs"]),
+    path.join(root, "crates", "localpass-core", "src", "password_gen.rs"),
+  ];
+  const rustRngPatterns = [
+    { regex: /\b(?:SmallRng|StdRng|StepRng|SeedableRng|TestRng|DeterministicRng)\b/, message: "Non-CSPRNG or seedable RNG is prohibited in production Rust password generation / WASM code." },
+    { regex: /\bfor_test\b/, message: "Test-RNG helper ('for_test') is prohibited in production Rust password generation / WASM code." },
+  ];
+  for (const file of rustRngFiles) {
+    if (!fs.existsSync(file)) continue;
+    const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
+    scanLines(
+      addViolation,
+      file,
+      prod,
+      rustRngPatterns,
+      "LP-SEC-005",
+      "Use OsRng.try_fill_bytes() in production Rust/WASM password generation with zero test-RNG hooks."
+    );
+  }
+
   return violations;
 }
 
@@ -2035,20 +2160,38 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
     }
   }
 
-  // 11d. Rust conformance scenario runner must pass --locked to cargo build
+  // 11d. Rust conformance scenario runner & extension WASM build script must pass --locked to cargo
   const rustRunnerPath = path.join(root, "formal", "conformance", "runners", "rust", "run-scenarios.mjs");
   if (fs.existsSync(rustRunnerPath)) {
     const content = fs.readFileSync(rustRunnerPath, "utf8");
-    const spawnMatch = /spawnSync\s*\(\s*cargoBin\s*,\s*\[([\s\S]*?)\]/.exec(content);
-    if (spawnMatch && !/--locked/.test(spawnMatch[1])) {
-      const lineNum = content.slice(0, spawnMatch.index).split(/\r?\n/).length;
-      addViolation(
-        "LP-CI-001",
-        rustRunnerPath,
-        lineNum,
-        "Rust conformance runner invokes cargo build without '--locked'.",
-        "Pass '--locked' to cargo build in formal/conformance/runners/rust/run-scenarios.mjs."
-      );
+    for (const spawnMatch of content.matchAll(/spawnSync\s*\(\s*cargoBin\s*,\s*\[([\s\S]*?)\]/g)) {
+      if (!/--locked/.test(spawnMatch[1])) {
+        const lineNum = content.slice(0, spawnMatch.index).split(/\r?\n/).length;
+        addViolation(
+          "LP-CI-001",
+          rustRunnerPath,
+          lineNum,
+          "Rust conformance runner invokes cargo build without '--locked'.",
+          "Pass '--locked' to cargo build in formal/conformance/runners/rust/run-scenarios.mjs."
+        );
+      }
+    }
+  }
+
+  const buildWasmPath = path.join(root, "scripts", "build-extension-wasm.mjs");
+  if (fs.existsSync(buildWasmPath)) {
+    const content = fs.readFileSync(buildWasmPath, "utf8");
+    for (const callMatch of content.matchAll(/runCargo\s*\(\s*\[([\s\S]*?)\]/g)) {
+      if (!/--locked/.test(callMatch[1])) {
+        const lineNum = content.slice(0, callMatch.index).split(/\r?\n/).length;
+        addViolation(
+          "LP-CI-001",
+          buildWasmPath,
+          lineNum,
+          "build-extension-wasm.mjs invokes cargo without '--locked'.",
+          "Pass '--locked' to every cargo invocation in scripts/build-extension-wasm.mjs."
+        );
+      }
     }
   }
 

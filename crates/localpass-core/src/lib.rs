@@ -36,13 +36,23 @@ pub use noise::{
     derive_sas, NoiseHandshake, NoiseTransport, StaticKeypair, NOISE_PAIR_PATTERN,
     NOISE_SESS_PATTERN, PAIR_PROLOGUE, SAS_CONTEXT, SAVE_PROLOGUE, SESS_PROLOGUE,
 };
-pub use origin::{has_punycode_label, is_registrable_domain, CanonicalOrigin, OriginValidator};
+pub use origin::{
+    has_punycode_label, is_registrable_domain, CanonicalOrigin, OriginErrorCode,
+    OriginValidationError, OriginValidator,
+};
 pub use password_gen::{
-    generate_password, generate_password_bytes, map_byte_to_alphabet_index, sanitize_exclusions,
-    validate_password_policy, PasswordClassId, PasswordClassPolicy, PasswordPolicy,
-    PasswordPolicyClasses, PolicyErrorCode, PolicyValidationError, ValidatedPasswordPolicy,
+    canonicalize_exclusions, count_valid_passwords_decimal, generate_password,
+    generate_password_bytes, map_byte_to_alphabet_index, min_satisfying_length,
+    sanitize_exclusions, validate_password_policy, PasswordClassId, PasswordClassPolicy,
+    PasswordPolicy, PasswordPolicyClasses, PolicyErrorCode, PolicyValidationError,
+    ValidatedPasswordPolicy, PASSWORD_CLASS_IDS,
 };
 pub use replay::{
     ReplayGuard, ScopedReplayGuard, DEFAULT_MAX_REPLAY_CAPACITY, DEFAULT_REPLAY_TTL_MS,
     DEFAULT_SCOPED_MAX_PER_OWNER, DEFAULT_SCOPED_MAX_TOTAL, MAX_CLOCK_SKEW_MS,
+};
+pub use save::{
+    is_valid_save_account, is_valid_save_operation_id_b64, is_valid_save_password,
+    is_valid_save_quote_ttl_ms, MAX_SAVE_PASSWORD_BYTES, MAX_SAVE_QUOTE_TTL_MS,
+    MAX_SAVE_USERNAME_BYTES,
 };

@@ -440,7 +440,7 @@ async fn test_1_pairing_and_noise_kk_e2e() {
         .handle_request(NativeRequest::Fill {
             origin: "HTTPS://Example.COM:443/".into(),
             top_level_origin: "https://example.com".into(),
-            action: "login".into(),
+            action: FillAction::Login,
             phone_id: None,
             endpoint: Some(harness.endpoint.clone()),
             timeout_ms: Some(10_000),
@@ -632,7 +632,7 @@ async fn test_2_negative_security_cases() {
             .handle_request(NativeRequest::Fill {
                 origin: "https://example.com".into(),
                 top_level_origin: "https://evil.example.org".into(),
-                action: "login".into(),
+                action: FillAction::Login,
                 phone_id: None,
                 endpoint: Some(harness.endpoint.clone()),
                 timeout_ms: Some(3000),
@@ -707,7 +707,7 @@ async fn test_2_negative_security_cases() {
                 .handle_request(NativeRequest::Fill {
                     origin: "https://xn--exmple-cua.com".into(),
                     top_level_origin: "https://xn--exmple-cua.com".into(),
-                    action: "login".into(),
+                    action: FillAction::Login,
                     phone_id: None,
                     endpoint: Some(ep),
                     timeout_ms: Some(5000),

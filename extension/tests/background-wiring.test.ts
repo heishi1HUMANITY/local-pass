@@ -20,9 +20,9 @@ class MockPort {
     const command = structuredClone(value);
     this.commands.push(command);
     const data = command.cmd === "save_quote"
-      ? { status: "READY", operation_id: "BBBBBBBBBBBBBBBBBBBBBB", ttl_ms: 10000 }
+      ? { status: "READY", operation_id: "BBBBBBBBBBBBBBBBBBBBBA", ttl_ms: 10000 }
       : command.cmd === "save_password"
-        ? { status: "PENDING", operation_id: "BBBBBBBBBBBBBBBBBBBBBB" }
+        ? { status: "PENDING", operation_id: "BBBBBBBBBBBBBBBBBBBBBA" }
         : command.cmd === "save_cancel"
           ? { status: "NOT_SAVED" }
           : { status: "PENDING" };
@@ -159,7 +159,7 @@ test("background webNavigation optional permission enable, denial, and revocatio
   assert.equal(armed2.ok, true);
   const handedOff = await dispatch({
     type: "LOCALPASS_SAVE_CANDIDATE",
-    operationId: "BBBBBBBBBBBBBBBBBBBBBB",
+    operationId: "BBBBBBBBBBBBBBBBBBBBBA",
     username: "alice@example.com",
     password: "new-secret-value",
     destination: "https://example.com/register",
@@ -175,7 +175,7 @@ test("background webNavigation optional permission enable, denial, and revocatio
   await new Promise<void>((resolve) => queueMicrotask(resolve));
   assert.equal(ports.length, 3);
   assert.equal(ports[2]?.commands[0]?.cmd, "save_cancel");
-  assert.equal(ports[2]?.commands[0]?.operation_id, "BBBBBBBBBBBBBBBBBBBBBB");
+  assert.equal(ports[2]?.commands[0]?.operation_id, "BBBBBBBBBBBBBBBBBBBBBA");
   assert.equal(ports[2]?.closed, true);
   assert.equal(navSignals.onBeforeNavigate.listeners.size, 0);
 });

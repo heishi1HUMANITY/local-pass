@@ -5,6 +5,7 @@ target/
 node_modules/
 extension/dist/
 extension/.test-dist/
+extension/.wasm-pkg/
 extension/node_modules/
 
 # Android / Gradle

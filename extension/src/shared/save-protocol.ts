@@ -1,7 +1,17 @@
+import type { SaveMode, SaveStatus } from "./generated/native-protocol.js";
 import type { PasswordPolicy } from "./password-generator.js";
 
-export type SaveMode = "create" | "replace";
-export type SaveStatus = "PENDING" | "DONE" | "NOT_SAVED" | "UNKNOWN";
+export {
+  type SaveControlData,
+  type SaveMode,
+  type SaveNativeCommand,
+  type SaveQuoteData,
+  type SaveReceiptData,
+  type SaveSessionCommand,
+  type SaveStartCommand,
+  type SaveStatus,
+} from "./generated/native-protocol.js";
+
 export type SaveViewStatus =
   | SaveStatus
   | "READY"
@@ -45,13 +55,24 @@ export interface GenPrepareAndFillMessage {
   targetModeConfirmed: boolean;
   recoveryConfirmed: boolean;
 }
-export interface GenFillMessage {
-  type: "LOCALPASS_GEN_FILL";
+export interface GenPreflightMessage {
+  type: "LOCALPASS_GEN_PREFLIGHT";
   operationId: string;
   origin: string;
   mode: SaveMode;
   account: string;
-  policy: PasswordPolicy;
+  policyLength: number;
+  expiresAt: number;
+  fillDeadlineMs: number;
+}
+export interface GenPlaceMessage {
+  type: "LOCALPASS_GEN_PLACE";
+  operationId: string;
+  origin: string;
+  mode: SaveMode;
+  account: string;
+  policyLength: number;
+  password: string;
   expiresAt: number;
   fillDeadlineMs: number;
 }

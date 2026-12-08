@@ -1,92 +1,22 @@
-export const NATIVE_HOST_NAME = "com.localpass.helper" as const;
+import type { FillAction } from "./generated/native-protocol.js";
 
-/** Hard upper bound enforced by extension and protocol spec (5 seconds). */
-export const MAX_USE_TTL_MS = 5000 as const;
-
-export type FillAction = "login" | "totp";
-
-export type FillStatus =
-  | "APPROVED"
-  | "DENIED"
-  | "NOT_FOUND"
-  | "ORIGIN_MISMATCH"
-  | "EXPIRED";
-
-export interface DeviceInfo {
-  phone_id: string;
-  phone_name: string;
-  last_endpoint: string | null;
-  paired_at: number;
-}
-
-export interface StatusData {
-  pc_id: string;
-  pc_name: string;
-  paired_count: number;
-  allow_dev_localhost: boolean;
-  devices: DeviceInfo[];
-}
-
-export interface StartPairData {
-  qr_svg: string;
-  session_id: string;
-  expires_at: number;
-  listen_addr: string;
-}
-
-export interface WaitPairData {
-  paired: boolean;
-  stage: "none" | "listening" | "awaiting_sas" | "paired" | "rejected";
-  session_id?: string;
-  expires_at?: number;
-  pc_confirmed?: boolean | null;
-  listen_addr?: string;
-  phone_id?: string;
-  phone_name?: string;
-  sas?: string | null;
-  device?: DeviceInfo;
-}
-
-export interface ListDevicesData {
-  devices: DeviceInfo[];
-}
-
-export interface RemoveDeviceData {
-  removed: boolean;
-  phone_id: string;
-}
-
-export interface FillData {
-  status: FillStatus;
-  username?: string;
-  secret?: string;
-  max_use_ttl_ms?: number;
-  origin: string;
-}
-
-export type NativeCommand =
-  | { cmd: "status" }
-  | { cmd: "set_preferences"; allow_dev_localhost: boolean }
-  | { cmd: "start_pair"; pc_name?: string }
-  | { cmd: "wait_pair" }
-  | { cmd: "get_pair_status" }
-  | { cmd: "confirm_pair"; session_id: string; confirmed: boolean }
-  | { cmd: "list_devices" }
-  | { cmd: "remove_device"; phone_id: string }
-  | {
-      cmd: "fill";
-      origin: string;
-      top_level_origin: string;
-      action: FillAction;
-      phone_id?: string;
-    };
-
-export interface NativeResponse<T = unknown> {
-  ok: boolean;
-  cmd: string;
-  data: T | null;
-  error: string | null;
-}
+export {
+  MAX_USE_TTL_MS,
+  NATIVE_HOST_NAME,
+  type DeviceInfo,
+  type FillAction,
+  type FillData,
+  type FillStatus,
+  type ListDevicesData,
+  type NativeCommand,
+  type NativeResponse,
+  type PairStage,
+  type RemoveDeviceData,
+  type SetPreferencesData,
+  type StartPairData,
+  type StatusData,
+  type WaitPairData,
+} from "./generated/native-protocol.js";
 
 export interface ExtensionPreferences {
   allowDevLocalhost: boolean;

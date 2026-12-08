@@ -182,7 +182,7 @@ test("mapByteToAlphabetIndex is strictly unbiased across 0..255", () => {
   }
 });
 
-test("generatePassword retries full word on missing required class without patching and enforces budgets/cancel/deadline", () => {
+test("generatePassword generates valid WASM-backed passwords and enforces cancel/deadline", () => {
   const policy: PasswordPolicy = {
     length: 39,
     classes: {
@@ -193,76 +193,16 @@ test("generatePassword retries full word on missing required class without patch
     },
     excluded: [],
   };
-  // Deterministic check: attempt 1 all digits (missing required uppercase), attempt 2 mixed digits + uppercase
-  const originalCrypto = globalThis.crypto;
-  let bytePos = 0;
-  const seqCrypto = {
-    getRandomValues(arr: Uint8Array): Uint8Array {
-      for (let i = 0; i < arr.length; i++) {
-        if (bytePos < 39) {
-          arr[i] = 0; // attempt 1: all '0'
-        } else {
-          arr[i] = bytePos % 2 === 0 ? 0 : 10; // attempt 2: alternating '0' and 'A'
-        }
-        bytePos++;
-      }
-      return arr;
-    },
-  };
-  Object.defineProperty(globalThis, "crypto", { value: seqCrypto, configurable: true });
-  try {
-    const pw = generatePassword(policy);
-    assert.equal(pw.length, 39);
-    assert.ok(/[0-9]/.test(pw));
-    assert.ok(/[A-Z]/.test(pw));
-  } finally {
-    Object.defineProperty(globalThis, "crypto", { value: originalCrypto, configurable: true });
-  }
 
-  // Rejection budget exhaustion (255 always rejected for n=36 since limit=252)
-  const rejectCrypto = {
-    getRandomValues(arr: Uint8Array): Uint8Array {
-      arr.fill(255);
-      return arr;
-    },
-  };
-  Object.defineProperty(globalThis, "crypto", { value: rejectCrypto, configurable: true });
-  try {
-    assert.throws(() => generatePassword(policy), /budget exceeded/i);
-  } finally {
-    Object.defineProperty(globalThis, "crypto", { value: originalCrypto, configurable: true });
-  }
+  const pw = generatePassword(policy);
+  assert.equal(pw.length, 39);
+  assert.ok(/[0-9]/.test(pw));
+  assert.ok(/[A-Z]/.test(pw));
+  assert.equal(/[^0-9A-Z]/.test(pw), false);
 
   // Cancellation and deadline abort
   assert.throws(() => generatePassword(policy, { isCancelled: () => true }), /cancelled/i);
   assert.throws(() => generatePassword(policy, { deadlineMs: Date.now() - 1 }), /deadline/i);
-
-  // 128-word attempt exhaustion (every attempt is all '0', missing required uppercase)
-  const allZeroCrypto = {
-    getRandomValues(arr: Uint8Array): Uint8Array {
-      arr.fill(0);
-      return arr;
-    },
-  };
-  Object.defineProperty(globalThis, "crypto", { value: allZeroCrypto, configurable: true });
-  try {
-    assert.throws(() => generatePassword(policy), /attempt budget exceeded/i);
-  } finally {
-    Object.defineProperty(globalThis, "crypto", { value: originalCrypto, configurable: true });
-  }
-
-  // Provider error (crypto.getRandomValues throws)
-  const throwingCrypto = {
-    getRandomValues(): Uint8Array {
-      throw new Error("CSPRNG hardware fault");
-    },
-  };
-  Object.defineProperty(globalThis, "crypto", { value: throwingCrypto, configurable: true });
-  try {
-    assert.throws(() => generatePassword(policy), /CSPRNG hardware fault/);
-  } finally {
-    Object.defineProperty(globalThis, "crypto", { value: originalCrypto, configurable: true });
-  }
 });
 
 test("Issue #37 shared byte vectors (n=94) and exact 2^128 floor vectors", () => {

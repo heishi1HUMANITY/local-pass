@@ -2,6 +2,7 @@ import {
   extractCanonicalOrigin,
   validateFrameOrigin,
 } from "./shared/origin.js";
+import { getWasmBindings } from "./shared/wasm-runtime.js";
 import {
   type ActiveTabOriginInfo,
   type BackgroundRequest,
@@ -378,9 +379,7 @@ export class BackgroundController {
 
       if (
         typeof fillData.max_use_ttl_ms !== "number" ||
-        !Number.isFinite(fillData.max_use_ttl_ms) ||
-        fillData.max_use_ttl_ms <= 0 ||
-        fillData.max_use_ttl_ms > MAX_USE_TTL_MS
+        !getWasmBindings().validate_fill_ttl_ms(fillData.max_use_ttl_ms)
       ) {
         return {
           ok: false,

@@ -109,8 +109,27 @@ pub enum PolicyErrorCode {
 pub struct PolicyValidationError {
     pub code: PolicyErrorCode,
     pub message: String,
+    pub alphabet: Vec<u8>,
+    pub required_classes: Vec<PasswordClassId>,
+    pub class_sizes: [usize; 4],
+    pub space_size_decimal: String,
     pub bit_strength: u32,
     pub min_length_for_128_bits: Option<usize>,
+}
+
+impl PolicyValidationError {
+    fn simple(code: PolicyErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            alphabet: Vec::new(),
+            required_classes: Vec::new(),
+            class_sizes: [0; 4],
+            space_size_decimal: "0".to_string(),
+            bit_strength: 0,
+            min_length_for_128_bits: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +138,7 @@ pub struct ValidatedPasswordPolicy {
     pub alphabet: Vec<u8>,
     pub required_classes: Vec<PasswordClassId>,
     pub class_sizes: [usize; 4],
+    pub space_size_decimal: String,
     pub bit_strength: u32,
     pub min_length_for_128_bits: Option<usize>,
 }
@@ -142,6 +162,20 @@ pub fn sanitize_exclusions(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Deduplicates and retains visible non-space ASCII (`0x21..=0x7E`) in canonical ascending order (`0x21..=0x7E`).
+pub fn canonicalize_exclusions(raw: &str) -> Vec<char> {
+    let mut seen = [false; 128];
+    for ch in raw.chars() {
+        if is_visible_ascii(ch) {
+            seen[ch as usize] = true;
+        }
+    }
+    (0x21u8..=0x7Eu8)
+        .filter(|&b| seen[b as usize])
+        .map(char::from)
+        .collect()
 }
 
 /// Classifies a single byte into one of the four password character classes.
@@ -308,6 +342,41 @@ impl BigUint {
     fn ge_2_pow_128(&self) -> bool {
         self.bit_len() >= 129
     }
+
+    fn div_rem_u32(&mut self, divisor: u32) -> u32 {
+        let mut rem: u64 = 0;
+        let d = u64::from(divisor);
+        for limb in self.limbs.iter_mut().rev() {
+            let cur = (rem << 32) | (*limb >> 32);
+            let q_hi = cur / d;
+            rem = cur % d;
+            let cur2 = (rem << 32) | (*limb & 0xffff_ffff);
+            let q_lo = cur2 / d;
+            rem = cur2 % d;
+            *limb = (q_hi << 32) | q_lo;
+        }
+        self.trim();
+        rem as u32
+    }
+
+    fn to_decimal_string(&self) -> String {
+        if self.is_zero() {
+            return "0".to_string();
+        }
+        let mut tmp = self.clone();
+        let mut chunks = Vec::new();
+        while !tmp.is_zero() {
+            chunks.push(tmp.div_rem_u32(1_000_000_000));
+        }
+        let mut out = String::new();
+        if let Some(&top) = chunks.last() {
+            out.push_str(&top.to_string());
+        }
+        for &chunk in chunks.iter().rev().skip(1) {
+            out.push_str(&format!("{chunk:09}"));
+        }
+        out
+    }
 }
 
 fn count_from_counts(length: usize, alphabet_size: usize, required_sizes: &[usize]) -> BigUint {
@@ -400,60 +469,82 @@ fn min_satisfying_length_inner(
         .find(|&len| count_from_counts(len, alphabet_len, &required_sizes).ge_2_pow_128())
 }
 
+/// Returns the exact decimal string count of valid passwords for `policy`.
+pub fn count_valid_passwords_decimal(policy: &PasswordPolicy) -> String {
+    if policy.length == 0 {
+        return "0".to_string();
+    }
+    let mut excluded_set = HashSet::new();
+    for &ch in &policy.excluded {
+        if is_visible_ascii(ch) {
+            excluded_set.insert(ch as u8);
+        }
+    }
+    let (alphabet, required_classes, class_sizes) =
+        compute_allowed_set(&policy.classes, &excluded_set);
+    let required_sizes: Vec<usize> = required_classes
+        .iter()
+        .map(|id| class_sizes[class_index(*id)])
+        .collect();
+    count_from_counts(policy.length, alphabet.len(), &required_sizes).to_decimal_string()
+}
+
+/// Returns the smallest length in `[16, 128]` that reaches at least `2^128` valid passwords, or `None`.
+pub fn min_satisfying_length(classes: &PasswordPolicyClasses, excluded: &[char]) -> Option<usize> {
+    let mut excluded_set = HashSet::new();
+    for &ch in excluded {
+        if is_visible_ascii(ch) {
+            excluded_set.insert(ch as u8);
+        }
+    }
+    let (alphabet, required_classes, class_sizes) = compute_allowed_set(classes, &excluded_set);
+    min_satisfying_length_inner(classes, alphabet.len(), &required_classes, &class_sizes)
+}
+
 /// Validates a `PasswordPolicy`, enforcing length bounds, exclusions, class rules, and >= 128-bit space.
+#[allow(clippy::result_large_err)]
 pub fn validate_password_policy(
     policy: &PasswordPolicy,
 ) -> Result<ValidatedPasswordPolicy, PolicyValidationError> {
     if policy.length < MIN_PASSWORD_LENGTH || policy.length > MAX_PASSWORD_LENGTH {
-        return Err(PolicyValidationError {
-            code: PolicyErrorCode::InvalidLength,
-            message: format!(
+        return Err(PolicyValidationError::simple(
+            PolicyErrorCode::InvalidLength,
+            format!(
                 "Password length must be between {MIN_PASSWORD_LENGTH} and {MAX_PASSWORD_LENGTH}."
             ),
-            bit_strength: 0,
-            min_length_for_128_bits: None,
-        });
+        ));
     }
 
     for id in PASSWORD_CLASS_IDS {
         let cfg = policy.classes.get(id);
         if !cfg.enabled && cfg.required {
-            return Err(PolicyValidationError {
-                code: PolicyErrorCode::DisabledRequiredClass,
-                message: format!("Required class '{id:?}' cannot be disabled."),
-                bit_strength: 0,
-                min_length_for_128_bits: None,
-            });
+            return Err(PolicyValidationError::simple(
+                PolicyErrorCode::DisabledRequiredClass,
+                format!("Required class '{id:?}' cannot be disabled."),
+            ));
         }
     }
 
     if policy.excluded.len() > CANONICAL_ASCII_COUNT {
-        return Err(PolicyValidationError {
-            code: PolicyErrorCode::InvalidExclusion,
-            message: "Too many excluded characters.".to_string(),
-            bit_strength: 0,
-            min_length_for_128_bits: None,
-        });
+        return Err(PolicyValidationError::simple(
+            PolicyErrorCode::InvalidExclusion,
+            "Too many excluded characters.",
+        ));
     }
 
     let mut excluded_set = HashSet::new();
     for &ch in &policy.excluded {
         if !is_visible_ascii(ch) {
-            return Err(PolicyValidationError {
-                code: PolicyErrorCode::InvalidExclusion,
-                message: "Excluded characters must be visible non-space ASCII (0x21..=0x7E)."
-                    .to_string(),
-                bit_strength: 0,
-                min_length_for_128_bits: None,
-            });
+            return Err(PolicyValidationError::simple(
+                PolicyErrorCode::InvalidExclusion,
+                "Excluded characters must be visible non-space ASCII (0x21..=0x7E).",
+            ));
         }
         if !excluded_set.insert(ch as u8) {
-            return Err(PolicyValidationError {
-                code: PolicyErrorCode::DuplicateExclusion,
-                message: format!("Duplicate excluded character '{ch}'."),
-                bit_strength: 0,
-                min_length_for_128_bits: None,
-            });
+            return Err(PolicyValidationError::simple(
+                PolicyErrorCode::DuplicateExclusion,
+                format!("Duplicate excluded character '{ch}'."),
+            ));
         }
     }
 
@@ -470,6 +561,10 @@ pub fn validate_password_policy(
             return Err(PolicyValidationError {
                 code: PolicyErrorCode::EmptyClass,
                 message: format!("Enabled class '{id:?}' has no characters left after exclusions."),
+                alphabet,
+                required_classes,
+                class_sizes,
+                space_size_decimal: "0".to_string(),
                 bit_strength: 0,
                 min_length_for_128_bits: None,
             });
@@ -480,6 +575,10 @@ pub fn validate_password_policy(
         return Err(PolicyValidationError {
             code: PolicyErrorCode::EmptyAlphabet,
             message: "At least one character class must be enabled.".to_string(),
+            alphabet,
+            required_classes,
+            class_sizes,
+            space_size_decimal: "0".to_string(),
             bit_strength: 0,
             min_length_for_128_bits: None,
         });
@@ -490,6 +589,7 @@ pub fn validate_password_policy(
         .map(|id| class_sizes[class_index(*id)])
         .collect();
     let space = count_from_counts(policy.length, alphabet.len(), &required_sizes);
+    let space_size_decimal = space.to_decimal_string();
     let bit_strength = space.floor_log2();
     let min_len = min_satisfying_length_inner(
         &policy.classes,
@@ -499,11 +599,19 @@ pub fn validate_password_policy(
     );
 
     if !space.ge_2_pow_128() {
+        let hint = match min_len {
+            Some(len) => format!(" Increase length to at least {len} (or enable more characters)."),
+            None => " Enable more characters because 128-bit strength cannot be reached within 128 characters.".to_string(),
+        };
         return Err(PolicyValidationError {
             code: PolicyErrorCode::InsufficientStrength,
             message: format!(
-                "Policy strength is {bit_strength} bits (requires at least {MIN_PASSWORD_STRENGTH_BITS} bits)."
+                "Policy strength is {bit_strength} bits (requires at least {MIN_PASSWORD_STRENGTH_BITS} bits).{hint}"
             ),
+            alphabet,
+            required_classes,
+            class_sizes,
+            space_size_decimal,
             bit_strength,
             min_length_for_128_bits: min_len,
         });
@@ -518,6 +626,7 @@ pub fn validate_password_policy(
         alphabet,
         required_classes,
         class_sizes,
+        space_size_decimal,
         bit_strength,
         min_length_for_128_bits: min_len,
     })
@@ -526,8 +635,12 @@ pub fn validate_password_policy(
 /// Generates a password using unbiased rejection sampling over `OsRng`.
 /// Builds the full word before checking required classes; never patches characters.
 pub fn generate_password(policy: &PasswordPolicy) -> Result<Zeroizing<String>, ProtocolError> {
-    let bytes = generate_password_bytes(policy)?;
-    let s = String::from_utf8(bytes.to_vec()).map_err(|_| {
+    use zeroize::Zeroize;
+    let mut bytes = generate_password_bytes(policy)?;
+    let raw = std::mem::take(&mut *bytes);
+    let s = String::from_utf8(raw).map_err(|e| {
+        let mut invalid = e.into_bytes();
+        invalid.zeroize();
         ProtocolError::PasswordGeneration("non-UTF-8 generated password".to_string())
     })?;
     Ok(Zeroizing::new(s))
@@ -539,12 +652,16 @@ pub fn generate_password_bytes(
 ) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
     let validated =
         validate_password_policy(policy).map_err(|e| ProtocolError::PasswordPolicy(e.message))?;
-    generate_with_source(&validated, |buf| OsRng.fill_bytes(buf))
+    generate_with_source(&validated, |buf| {
+        OsRng
+            .try_fill_bytes(buf)
+            .map_err(|e| ProtocolError::PasswordGeneration(format!("CSPRNG failure: {e}")))
+    })
 }
 
 fn generate_with_source(
     validated: &ValidatedPasswordPolicy,
-    mut fill_random: impl FnMut(&mut [u8]),
+    mut fill_random: impl FnMut(&mut [u8]) -> Result<(), ProtocolError>,
 ) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
     let alphabet = &validated.alphabet;
     let alphabet_size = alphabet.len();
@@ -558,23 +675,18 @@ fn generate_with_source(
     let mut word_bytes = Zeroizing::new(vec![0u8; length]);
     let mut pool_idx = random_pool.len();
 
-    let mut next_random_byte = || -> u8 {
-        if pool_idx >= random_pool.len() {
-            fill_random(&mut random_pool);
-            pool_idx = 0;
-        }
-        let b = random_pool[pool_idx];
-        random_pool[pool_idx] = 0;
-        pool_idx += 1;
-        b
-    };
-
     for _attempt in 0..MAX_WORD_ATTEMPTS {
         let mut seen_mask = 0u8;
         for slot in word_bytes.iter_mut() {
             let mut mapped = None;
             for _draw in 0..MAX_BYTE_DRAWS_PER_POSITION {
-                let byte = next_random_byte();
+                if pool_idx >= random_pool.len() {
+                    fill_random(&mut random_pool)?;
+                    pool_idx = 0;
+                }
+                let byte = random_pool[pool_idx];
+                random_pool[pool_idx] = 0;
+                pool_idx += 1;
                 if let Some(idx) = map_byte_to_alphabet_index(byte, alphabet_size) {
                     mapped = Some(idx);
                     break;
@@ -736,9 +848,114 @@ mod tests {
                 *b = counter;
                 counter = counter.wrapping_add(17);
             }
+            Ok(())
         })
         .unwrap();
         assert_eq!(det.len(), DEFAULT_PASSWORD_LENGTH);
         assert_eq!(sanitize_exclusions("l 1\tO0l\n\u{007F}\u{0020}1"), "l1O0");
+        assert_eq!(
+            canonicalize_exclusions("O0 O0 l1\t1"),
+            vec!['0', '1', 'O', 'l']
+        );
+    }
+
+    #[test]
+    fn biguint_decimal_string_vectors() {
+        assert_eq!(BigUint::zero().to_decimal_string(), "0");
+        assert_eq!(BigUint::from_u64(1).to_decimal_string(), "1");
+        assert_eq!(
+            BigUint::from_u64(u64::MAX).to_decimal_string(),
+            "18446744073709551615"
+        );
+        assert_eq!(
+            BigUint::pow(2, 64).to_decimal_string(),
+            "18446744073709551616"
+        );
+        assert_eq!(
+            BigUint::pow(2, 128).to_decimal_string(),
+            "340282366920938463463374607431768211456"
+        );
+        assert_eq!(
+            BigUint::pow(36, 32).to_decimal_string(),
+            "63340286662973277706162286946811886609896461828096"
+        );
+        assert_eq!(
+            BigUint::pow(62, 20).to_decimal_string(),
+            "704423425546998022968330264616370176"
+        );
+        let max_dec = BigUint::pow(94, 128).to_decimal_string();
+        assert_eq!(max_dec.len(), 253);
+        assert!(max_dec.starts_with("36338354783244812012"));
+    }
+
+    #[test]
+    fn deterministic_retry_budgets_and_rng_fault() {
+        let policy = PasswordPolicy {
+            length: 39,
+            classes: PasswordPolicyClasses {
+                uppercase: PasswordClassPolicy {
+                    enabled: true,
+                    required: true,
+                },
+                lowercase: PasswordClassPolicy {
+                    enabled: false,
+                    required: false,
+                },
+                digits: PasswordClassPolicy {
+                    enabled: true,
+                    required: true,
+                },
+                punctuation: PasswordClassPolicy {
+                    enabled: false,
+                    required: false,
+                },
+            },
+            excluded: Vec::new(),
+        };
+        let validated = validate_password_policy(&policy).unwrap();
+
+        // Attempt 1: all digits (missing required uppercase); Attempt 2: alternating digits & uppercase.
+        let mut pos = 0usize;
+        let retried = generate_with_source(&validated, |buf| {
+            for b in buf.iter_mut() {
+                *b = if pos < 39 || pos.is_multiple_of(2) {
+                    0
+                } else {
+                    10
+                };
+                pos += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let s = std::str::from_utf8(&retried).unwrap();
+        assert_eq!(s.len(), 39);
+        assert!(s.bytes().any(|b| b.is_ascii_digit()));
+        assert!(s.bytes().any(|b| b.is_ascii_uppercase()));
+
+        // Byte-draw rejection budget exhaustion (255 always rejected for n=36 since limit=252)
+        let rej_err = generate_with_source(&validated, |buf| {
+            buf.fill(255);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(rej_err, ProtocolError::PasswordGeneration(_)));
+
+        // 128-word attempt exhaustion (all '0', missing uppercase)
+        let att_err = generate_with_source(&validated, |buf| {
+            buf.fill(0);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(att_err, ProtocolError::PasswordGeneration(_)));
+
+        // RNG fault propagation without panic
+        let fault_err = generate_with_source(&validated, |_| {
+            Err(ProtocolError::PasswordGeneration(
+                "CSPRNG fault".to_string(),
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(fault_err, ProtocolError::PasswordGeneration(_)));
     }
 }
