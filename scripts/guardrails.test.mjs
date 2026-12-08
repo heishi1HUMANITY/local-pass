@@ -838,8 +838,39 @@ Specs live in \`formal/*.tla\` and \`formal/*.cfg\`.
 
 | Feature ID | Security Requirement | TLA+ Model(s) |
 | :--- | :--- | :--- |
-| **FEAT-01** | Alpha | \`AlphaModel\` |
+| **FEAT-01** | Security Requirement | \`AlphaModel\` |
 | **FEAT-02** | Beta | \`BetaModel\` |
+`
+  );
+
+  writeFixtureFile(root, ".github/workflows/security-pentest.yml", "name: Security Pentest\n");
+  writeFixtureFile(root, "crates/e2e-tests/tests/pentest_protocol_crypto.rs", "// pentest\n");
+  writeFixtureFile(root, "extension/tests/pentest-dom-extension.test.ts", "// pentest\n");
+  writeFixtureFile(root, "android/app/src/test/java/com/localpass/app/security/AndroidSecurityPentestTest.kt", "// pentest\n");
+  writeFixtureFile(root, "crates/pc-helper/tests/pentest_ipc_installer.rs", "// pentest\n");
+  writeFixtureFile(root, "scripts/pentest-installer.test.mjs", "// pentest\n");
+
+  writeFixtureFile(
+    root,
+    "docs/security/THREAT_MODEL.md",
+    `# Threat Model
+
+See [alpha.rs](../../crates/localpass-core/src/alpha.rs) and \`crates/vault/src/beta.rs:1-2\`.
+Tokens like \`0x01/0x02/0x03\` and \`StrongBox/TEE\` are allowed.
+Model: \`AlphaModel.tla\`, \`BetaModel.cfg\`, rule \`LP-DOC-001\`.
+
+\`\`\`mermaid
+flowchart LR
+  A["Not/A/Repo/Path"] --> B["\`crates/does/not/exist.rs\`"]
+\`\`\`
+
+Pentest:
+- \`.github/workflows/security-pentest.yml\`
+- \`crates/e2e-tests/tests/pentest_protocol_crypto.rs\`
+- \`extension/tests/pentest-dom-extension.test.ts\`
+- \`android/app/src/test/java/com/localpass/app/security/AndroidSecurityPentestTest.kt\`
+- \`crates/pc-helper/tests/pentest_ipc_installer.rs\`
+- \`scripts/pentest-installer.test.mjs\`
 `
   );
 }
@@ -987,6 +1018,57 @@ test("LP-DOC-001 detects missing or commented-out TLA+ actions and .cfg properti
 test("LP-DOC-001 passes on the real repository", () => {
   const violations = checkDocAndModelIntegrity(REPO_ROOT);
   assert.deepEqual(violations, []);
+});
+
+test("LP-DOC-001 validates docs/security/THREAT_MODEL.md links, repo paths, rule IDs, TLA+ models/operators, and pentest references", () => {
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      const tmPath = path.join(root, "docs/security/THREAT_MODEL.md");
+      fs.writeFileSync(
+        tmPath,
+        `${fs.readFileSync(tmPath, "utf8")}\n[missing](../../crates/gone.rs)\n\`crates/missing.rs:10\`\n\`LP-FAKE-999\`\n\`GhostModel.tla\`\n\`AlphaModel.tla\` (\`NonExistentOp\`)\n`
+      );
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /Broken relative markdown link.*gone\.rs/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /crates\/missing\.rs:10.*does not exist/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /Unknown guardrail rule ID 'LP-FAKE-999'/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /GhostModel\.tla.*does not exist/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /'NonExistentOp'.*AlphaModel\.tla/.test(v.message)));
+    }
+  );
+});
+
+test("LP-DOC-001 detects missing THREAT_MODEL.md, missing pentest artifacts, and unreferenced pentest artifacts", () => {
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      fs.unlinkSync(path.join(root, "docs/security/THREAT_MODEL.md"));
+      fs.unlinkSync(path.join(root, "scripts/pentest-installer.test.mjs"));
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /Missing docs\/security\/THREAT_MODEL\.md/.test(v.message)));
+      assert.ok(violations.some((v) => v.ruleId === "LP-DOC-001" && /Missing continuous pentest artifact 'scripts\/pentest-installer\.test\.mjs'/.test(v.message)));
+    }
+  );
+
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      const tmPath = path.join(root, "docs/security/THREAT_MODEL.md");
+      const updated = fs.readFileSync(tmPath, "utf8").replace(/^.*pentest-installer\.test\.mjs.*\r?\n?/gm, "");
+      fs.writeFileSync(tmPath, updated, "utf8");
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /does not reference continuous pentest artifact 'scripts\/pentest-installer\.test\.mjs'/.test(v.message))
+      );
+    }
+  );
 });
 
 test("LP-DOC-002 allows English docs, root README.ja.md, and README.md language switcher link", () => {

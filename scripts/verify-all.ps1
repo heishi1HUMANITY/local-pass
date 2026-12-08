@@ -80,6 +80,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "check-licenses.mjs failed" }
     & node --test scripts/check-licenses.test.mjs
     if ($LASTEXITCODE -ne 0) { throw "check-licenses.test.mjs failed" }
+    & node --test scripts/pentest-installer.test.mjs
+    if ($LASTEXITCODE -ne 0) { throw "pentest-installer.test.mjs failed" }
     $guardrailsStatus = "PASS"
 
     Write-Host "=== [2/7] Running Rust fmt & Clippy (-D warnings) ===" -ForegroundColor Cyan

@@ -51,11 +51,13 @@ Reviewers inspect verification artifacts before reading line-by-line diffs:
 - [docs/verification/latest-report.md](verification/latest-report.md): Auto-generated pass/fail report from `scripts/verify-all.ps1` across guardrails, Clippy, Rust unit/property/state-machine/E2E/conformance tests, extension build/tests, all 14 TLC v1.7.4 TLA+ models, and bidirectional TLA+ conformance checks.
 - [docs/verification/tla-coverage-report.md](verification/tla-coverage-report.md): Live TLC v1.7.4 state-space metrics and requirement-by-requirement coverage across all 14 TLA+ models (`FEAT-01` through `FEAT-09`).
 - [docs/verification/state-chart.md](verification/state-chart.md): Verified protocol & approval gate state transitions.
-- GitHub Actions CI checks (`.github/workflows/ci.yml`): `guardrails`, `supply-chain-audit`, `rust-qa` on Ubuntu + Windows, `extension-qa`, `android-unit-tests`, `formal-tla` (all 14 models), and `formal-conformance` (Rust, Extension, and Android bidirectional TLA+ conformance).
+- [docs/security/THREAT_MODEL.md](security/THREAT_MODEL.md): Architecture-level threat model across all 4 trust boundaries, STRIDE traceability, and Rust FFI/WASM boundary contracts.
+- GitHub Actions CI checks (`.github/workflows/ci.yml` and `.github/workflows/security-pentest.yml`): `guardrails`, `supply-chain-audit`, `rust-qa` on Ubuntu + Windows, `extension-qa`, `android-unit-tests`, `formal-tla` (all 14 models), `formal-conformance` (Rust, Extension, and Android bidirectional TLA+ conformance), and the 4 continuous penetration test suites (`pentest-protocol-crypto`, `pentest-extension-dom`, `pentest-android-surface`, `pentest-pc-ipc-installer`).
 
 ---
 
 ## 4. Outer Loop (Automated Fuzzing & Regression)
 
 - `.github/workflows/outer-loop-fuzz.yml` runs nightly (and on manual dispatch) with `PROPTEST_CASES=2000` and `PROPTEST_KDF_CASES=32`, validating invariants under extended randomized stress.
+- `.github/workflows/security-pentest.yml` runs daily at `04:00 UTC` (and on pull requests, `v*` tags, and manual dispatch) to continuously verify protocol/crypto, extension/DOM, Android security surface, and PC IPC/installer defenses.
 - Any failure found by Outer Loop MUST be promoted into a deterministic regression test and/or guardrail rule.
