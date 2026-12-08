@@ -453,7 +453,8 @@ class VaultRepository internal constructor(
             generation++
             lock()
             return GeneratedWriteResult.UNKNOWN
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            System.err.println("finishGeneratedWrite caught ${error::class.java.name}: ${error.message}")
             return GeneratedWriteResult.NOT_SAVED
         } finally {
             dek?.zeroize()

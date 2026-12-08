@@ -98,6 +98,7 @@ android {
             it.systemProperty("jna.library.path", ffiLibDir)
             it.testLogging {
                 exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                showStandardStreams = true
             }
         }
     }
