@@ -60,9 +60,17 @@ impl SaveSession {
             timestamp_ms: ReplayGuard::now_ms(),
         };
         let quote_started = Instant::now();
-        let reply = timeout(Duration::from_secs(5), exchange(&mut session, &request))
-            .await
-            .map_err(|_| HelperError::SaveTimeout)??;
+        let reply = match timeout(Duration::from_secs(5), exchange(&mut session, &request)).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => {
+                let _ = session.close().await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = session.close().await;
+                return Err(HelperError::SaveTimeout);
+            }
+        };
         match reply {
             SaveReply::Quote {
                 request_id: echoed,
@@ -72,6 +80,7 @@ impl SaveSession {
             } if ct_eq(&echoed, &request_id) => {
                 let expires = quote_started + Duration::from_millis(u64::from(ttl_ms));
                 if Instant::now() >= expires {
+                    let _ = session.close().await;
                     return Err(HelperError::SaveDeadlineInvalid);
                 }
                 Ok(Self {
@@ -82,7 +91,10 @@ impl SaveSession {
                     healthy: true,
                 })
             }
-            _ => Err(HelperError::SaveQuoteUnavailable),
+            _ => {
+                let _ = session.close().await;
+                Err(HelperError::SaveQuoteUnavailable)
+            }
         }
     }
 
@@ -96,6 +108,13 @@ impl SaveSession {
 
     pub fn endpoint(&self) -> SocketAddr {
         self.session.endpoint()
+    }
+
+    /// Gracefully closes the underlying Noise session and drops the TCP socket so the
+    /// phone immediately releases its save-session permit.
+    pub async fn close(mut self) {
+        self.healthy = false;
+        let _ = self.session.close().await;
     }
 
     /// Consumes the only candidate handoff even if the transport or acknowledgement fails.
@@ -223,16 +242,41 @@ pub async fn control_existing(
     operation_id: [u8; 16],
     cancel: bool,
 ) -> Result<SaveStatus, HelperError> {
+    control_existing_with_timeouts(
+        addr,
+        pc,
+        phone_pub,
+        operation_id,
+        cancel,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+/// Query or cancel a known operation on a specific local endpoint with explicit timeouts.
+#[allow(clippy::too_many_arguments)]
+pub async fn control_existing_with_timeouts(
+    addr: SocketAddr,
+    pc: &StaticKeypair,
+    phone_pub: &[u8; 32],
+    operation_id: [u8; 16],
+    cancel: bool,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    exchange_timeout: Duration,
+) -> Result<SaveStatus, HelperError> {
     let session = open_kk_session(
         addr,
         SessionKind::Save,
         pc,
         phone_pub,
-        DEFAULT_CONNECT_TIMEOUT,
-        DEFAULT_HANDSHAKE_TIMEOUT,
+        connect_timeout,
+        handshake_timeout,
     )
     .await?;
-    control_over_session(session, operation_id, cancel).await
+    control_over_session(session, operation_id, cancel, exchange_timeout).await
 }
 
 /// Resolves the phone endpoint (`explicit -> cached -> mDNS`) and queries or cancels a known operation.
@@ -251,7 +295,8 @@ pub async fn control_existing_with_resolver<B: PhoneEndpointBrowser>(
         .connect_kk_session(phone_id, SessionKind::Save, explicit, cached, pc, phone_pub)
         .await?;
     let endpoint = session.endpoint();
-    let status = control_over_session(session, operation_id, cancel).await?;
+    let status =
+        control_over_session(session, operation_id, cancel, Duration::from_secs(5)).await?;
     Ok((status, endpoint))
 }
 
@@ -259,8 +304,9 @@ async fn control_over_session(
     mut session: NoiseSession,
     operation_id: [u8; 16],
     cancel: bool,
+    exchange_timeout: Duration,
 ) -> Result<SaveStatus, HelperError> {
-    let res = timeout(Duration::from_secs(5), async {
+    let res = match timeout(exchange_timeout, async {
         let request_id = random_id();
         let timestamp_ms = ReplayGuard::now_ms();
         let command = if cancel {
@@ -291,7 +337,10 @@ async fn control_over_session(
         }
     })
     .await
-    .map_err(|_| HelperError::SaveTimeout)?;
+    {
+        Ok(res) => res,
+        Err(_) => Err(HelperError::SaveTimeout),
+    };
     let _ = session.close().await;
     res
 }

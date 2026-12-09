@@ -25,6 +25,16 @@ pub trait PhoneEndpointBrowser: Send + Sync {
     ) -> impl Future<Output = Result<Option<DiscoveredDevice>, ProtocolError>> + Send;
 }
 
+impl<B: PhoneEndpointBrowser + ?Sized> PhoneEndpointBrowser for &B {
+    fn browse_phone(
+        &self,
+        phone_id: String,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Option<DiscoveredDevice>, ProtocolError>> + Send {
+        (*self).browse_phone(phone_id, timeout)
+    }
+}
+
 /// Default mDNS phone browser backed by `MdnsDiscovery::browse_for_phone_async`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MdnsPhoneBrowser;
@@ -100,6 +110,26 @@ impl<B> EndpointResolver<B> {
     pub fn with_max_mdns_candidates(mut self, max_candidates: usize) -> Self {
         self.max_mdns_candidates = max_candidates.max(1);
         self
+    }
+
+    /// Returns a borrowed resolver view with step timeouts clamped to the given bounds.
+    pub fn clamped(
+        &self,
+        max_connect: Duration,
+        max_handshake: Duration,
+        max_mdns_discovery: Duration,
+        max_mdns_phase: Duration,
+    ) -> EndpointResolver<&B> {
+        EndpointResolver {
+            browser: &self.browser,
+            explicit_connect_timeout: self.explicit_connect_timeout.min(max_connect),
+            cached_connect_timeout: self.cached_connect_timeout.min(max_connect),
+            mdns_connect_timeout: self.mdns_connect_timeout.min(max_connect),
+            mdns_discovery_timeout: self.mdns_discovery_timeout.min(max_mdns_discovery),
+            mdns_phase_timeout: self.mdns_phase_timeout.min(max_mdns_phase),
+            handshake_timeout: self.handshake_timeout.min(max_handshake),
+            max_mdns_candidates: self.max_mdns_candidates,
+        }
     }
 }
 

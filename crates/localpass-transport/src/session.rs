@@ -67,6 +67,32 @@ fn timeout_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+fn canonicalize_peer_addr(peer: SocketAddr) -> SocketAddr {
+    match peer {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), v6.port()),
+            None => SocketAddr::V6(v6),
+        },
+        SocketAddr::V4(v4) => SocketAddr::V4(v4),
+    }
+}
+
+/// Returns `true` if `peer` is a non-routable local endpoint after unmapping
+/// IPv4-mapped IPv6 addresses produced by dual-stack listeners.
+pub fn is_local_peer(peer: SocketAddr) -> bool {
+    is_local_endpoint(canonicalize_peer_addr(peer))
+}
+
+fn validate_local_peer(peer: SocketAddr) -> Result<SocketAddr, TransportError> {
+    let canonical = canonicalize_peer_addr(peer);
+    if !is_local_endpoint(canonical) {
+        return Err(TransportError::InvalidLocalEndpoint {
+            endpoint: peer.to_string(),
+        });
+    }
+    Ok(canonical)
+}
+
 async fn connect_local_tcp(
     addr: SocketAddr,
     connect_timeout: Duration,
@@ -193,6 +219,13 @@ pub async fn complete_kk_session(
     known_peer_pubs: &[[u8; 32]],
     handshake_timeout: Duration,
 ) -> Result<NoiseSession, TransportError> {
+    let endpoint = match validate_local_peer(endpoint) {
+        Ok(addr) => addr,
+        Err(err) => {
+            let _ = transport.close().await;
+            return Err(err);
+        }
+    };
     if kind == SessionKind::Pairing {
         let _ = transport.close().await;
         return Err(TransportError::UnexpectedSessionKind { actual: kind });
@@ -243,6 +276,14 @@ pub async fn accept_kk_session(
     handshake_timeout: Duration,
 ) -> Result<NoiseSession, TransportError> {
     let endpoint = stream.peer_addr().map_err(ProtocolError::from)?;
+    let endpoint = match validate_local_peer(endpoint) {
+        Ok(addr) => addr,
+        Err(err) => {
+            let mut transport = TcpFrameTransport::from_stream(stream);
+            let _ = transport.close().await;
+            return Err(err);
+        }
+    };
     let _ = stream.set_nodelay(true);
     let mut transport = TcpFrameTransport::from_stream(stream);
     let started = tokio::time::Instant::now();
@@ -292,6 +333,14 @@ pub async fn accept_pairing_session(
     handshake_timeout: Duration,
 ) -> Result<NoiseSession, TransportError> {
     let endpoint = stream.peer_addr().map_err(ProtocolError::from)?;
+    let endpoint = match validate_local_peer(endpoint) {
+        Ok(addr) => addr,
+        Err(err) => {
+            let mut transport = TcpFrameTransport::from_stream(stream);
+            let _ = transport.close().await;
+            return Err(err);
+        }
+    };
     let _ = stream.set_nodelay(true);
     let mut transport = TcpFrameTransport::from_stream(stream);
 
@@ -453,5 +502,140 @@ mod tests {
         client.send_encrypted(b"hello-pair").await.unwrap();
         let pc_sas = server.await.unwrap();
         assert_eq!(client.sas(), pc_sas);
+    }
+
+    #[test]
+    fn local_peer_validation_handles_routable_and_ipv4_mapped_addresses() {
+        for addr in [
+            "127.0.0.1:54321",
+            "192.168.1.10:54321",
+            "10.0.0.5:54321",
+            "169.254.1.2:54321",
+            "[::1]:54321",
+            "[fd00::1]:54321",
+            "[fe80::1]:54321",
+            "[::ffff:127.0.0.1]:54321",
+            "[::ffff:192.168.1.10]:54321",
+            "[::ffff:10.0.0.5]:54321",
+            "[::ffff:169.254.1.2]:54321",
+        ] {
+            let parsed: SocketAddr = addr.parse().unwrap();
+            assert!(is_local_peer(parsed), "expected local peer: {addr}");
+            assert!(
+                validate_local_peer(parsed).is_ok(),
+                "expected validate_local_peer Ok: {addr}"
+            );
+        }
+
+        for addr in [
+            "8.8.8.8:54321",
+            "1.1.1.1:54321",
+            "[2001:db8::1]:54321",
+            "[::ffff:8.8.8.8]:54321",
+            "[::ffff:0.0.0.0]:54321",
+            "[::ffff:100.64.0.1]:54321",
+            "0.0.0.0:54321",
+            "127.0.0.1:0",
+            "[::ffff:127.0.0.1]:0",
+        ] {
+            let parsed: SocketAddr = addr.parse().unwrap();
+            assert!(!is_local_peer(parsed), "expected non-local peer: {addr}");
+            assert!(matches!(
+                validate_local_peer(parsed),
+                Err(TransportError::InvalidLocalEndpoint { .. })
+            ));
+        }
+
+        let mapped_lan: SocketAddr = "[::ffff:192.168.1.10]:54321".parse().unwrap();
+        assert_eq!(
+            validate_local_peer(mapped_lan).unwrap(),
+            "192.168.1.10:54321".parse::<SocketAddr>().unwrap()
+        );
+
+        let link_local_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            54321,
+            0,
+            7,
+        ));
+        assert_eq!(validate_local_peer(link_local_v6).unwrap(), link_local_v6);
+    }
+
+    #[tokio::test]
+    async fn complete_kk_session_rejects_non_local_peers_and_accepts_ipv4_mapped_local() {
+        let pc = StaticKeypair::generate().unwrap();
+        let phone = StaticKeypair::generate().unwrap();
+        let pc_pub = *pc.public_bytes();
+
+        for bad_peer in [
+            "8.8.8.8:54321",
+            "[2001:db8::1]:54321",
+            "[::ffff:8.8.8.8]:54321",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client_task = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+            let (server_stream, _) = listener.accept().await.unwrap();
+            let _client_stream = client_task.await.unwrap();
+
+            let err = complete_kk_session(
+                TcpFrameTransport::from_stream(server_stream),
+                bad_peer.parse().unwrap(),
+                SessionKind::Save,
+                &phone,
+                &[pc_pub],
+                DEFAULT_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(
+                matches!(err, TransportError::InvalidLocalEndpoint { .. }),
+                "expected InvalidLocalEndpoint for {bad_peer}, got {err:?}"
+            );
+        }
+
+        for (mapped_peer, expected_canonical) in [
+            ("[::ffff:127.0.0.1]:54321", "127.0.0.1:54321"),
+            ("[::ffff:192.168.1.10]:54321", "192.168.1.10:54321"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let phone_srv = phone.clone();
+            let mapped: SocketAddr = mapped_peer.parse().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut transport = TcpFrameTransport::from_stream(stream);
+                let kind = transport.recv_demux().await.unwrap();
+                assert_eq!(kind, SessionKind::Save);
+                complete_kk_session(
+                    transport,
+                    mapped,
+                    kind,
+                    &phone_srv,
+                    &[pc_pub],
+                    DEFAULT_HANDSHAKE_TIMEOUT,
+                )
+                .await
+                .unwrap()
+            });
+
+            let client = open_kk_session(
+                addr,
+                SessionKind::Save,
+                &pc,
+                phone.public_bytes(),
+                DEFAULT_CONNECT_TIMEOUT,
+                DEFAULT_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            let accepted = server.await.unwrap();
+            assert_eq!(
+                accepted.endpoint(),
+                expected_canonical.parse::<SocketAddr>().unwrap()
+            );
+            drop(client);
+        }
     }
 }

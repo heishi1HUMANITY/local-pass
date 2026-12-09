@@ -4,8 +4,8 @@ use localpass_core::{
     SessionKind, MAX_CREDENTIAL_TTL_MS,
 };
 use localpass_transport::{
-    complete_kk_session, MdnsAdvertiser, MdnsDiscovery, NoiseSession, TcpFrameTransport,
-    DEFAULT_HANDSHAKE_TIMEOUT,
+    complete_kk_session, is_local_peer, MdnsAdvertiser, MdnsDiscovery, NoiseSession,
+    TcpFrameTransport, DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,6 +109,11 @@ pub async fn start_phone_server(
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
+                    if !is_local_peer(peer) {
+                        tracing::warn!("phone-sim rejected non-local peer: {}", peer);
+                        drop(stream);
+                        continue;
+                    }
                     let Ok(permit) = total_permits.clone().try_acquire_owned() else {
                         drop(stream);
                         continue;

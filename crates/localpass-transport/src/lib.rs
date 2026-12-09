@@ -17,7 +17,7 @@ pub use mdns::{
 };
 pub use resolver::{EndpointResolver, MdnsPhoneBrowser, PhoneEndpointBrowser};
 pub use session::{
-    accept_kk_session, accept_pairing_session, complete_kk_session, open_kk_session,
+    accept_kk_session, accept_pairing_session, complete_kk_session, is_local_peer, open_kk_session,
     open_pairing_session, NoiseSession, DEFAULT_CACHED_CONNECT_TIMEOUT, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MDNS_PHASE_TIMEOUT, DEFAULT_MDNS_TIMEOUT,
     MAX_MDNS_CANDIDATES,

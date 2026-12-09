@@ -4,7 +4,9 @@ use localpass_core::{
     ct_eq, PairingConfirmation, PairingQrPayload, PairingReady, PairingRequest, PairingResponse,
     StaticKeypair,
 };
-use localpass_transport::{accept_pairing_session, NoiseSession, DEFAULT_HANDSHAKE_TIMEOUT};
+use localpass_transport::{
+    accept_pairing_session, is_local_peer, NoiseSession, DEFAULT_HANDSHAKE_TIMEOUT,
+};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use rand::rngs::OsRng;
@@ -365,7 +367,12 @@ async fn agree_session(
     let (mut session, request, phone_pub) = loop {
         tokio::select! {
             conn = listener.accept(), if connections.len() < 4 => {
-                let (stream, _) = conn?;
+                let (stream, peer) = conn?;
+                if !is_local_peer(peer) {
+                    tracing::warn!("pairing rejected non-local peer: {}", peer);
+                    drop(stream);
+                    continue;
+                }
                 let pc_kp = StaticKeypair::from_bytes(*pc_kp.private_bytes(), *pc_kp.public_bytes());
                 let token = Zeroizing::new(*token);
                 connections.spawn(async move {
