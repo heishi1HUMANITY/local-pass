@@ -516,7 +516,11 @@ async fn phone_sim_0x03_save_interactive_cancel_and_authorization_gates() {
         pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
         settle_pc
     );
-    pair_res.unwrap();
+    let pair = pair_res.unwrap();
+    phone_state.set_remote_save_enabled(true).unwrap();
+    phone_state
+        .set_peer_save_enabled(&pair.pc_id, true)
+        .unwrap();
 
     let server = start_phone_server(
         phone_state,
@@ -660,12 +664,7 @@ async fn phone_sim_0x03_save_interactive_cancel_and_authorization_gates() {
     drop(sess);
 
     // 2. Disabling device-level remote_save_enabled closes 0x03 session before reading any save frame
-    server
-        .state()
-        .lock()
-        .await
-        .set_remote_save_enabled(false)
-        .unwrap();
+    server.set_remote_save_enabled(false).await.unwrap();
     let mut blocked_sess = open_kk_session(
         server.listen_addr,
         SessionKind::Save,
@@ -740,7 +739,11 @@ async fn phone_sim_save_permits_do_not_starve_fill_sessions() {
         pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
         settle_pc
     );
-    pair_res.unwrap();
+    let pair = pair_res.unwrap();
+    phone_state.set_remote_save_enabled(true).unwrap();
+    phone_state
+        .set_peer_save_enabled(&pair.pc_id, true)
+        .unwrap();
 
     let server = start_phone_server(
         phone_state,
@@ -843,6 +846,257 @@ async fn phone_sim_save_permits_do_not_starve_fill_sessions() {
             ..
         }
     ));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn pair_with_pc_clamps_u64_max_exp_without_panicking() {
+    use localpass_core::PairingQrPayload;
+
+    let pc_dir = TempDir::new().unwrap();
+    let phone_dir = TempDir::new().unwrap();
+    let pc_svc =
+        PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+    let mut phone_state = PhoneState::init(phone_dir.path(), Some("ClampExpPhone".into())).unwrap();
+
+    let start = pc_svc
+        .start_pair_cli(Some("127.0.0.1:0".into()))
+        .await
+        .unwrap();
+    let mut qr = PairingQrPayload::from_json(&start.qr_payload).unwrap();
+    qr.exp = u64::MAX;
+    let clamped_qr_json = qr.to_json().unwrap();
+
+    let settle_pc = async {
+        let ready = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5000),
+            })
+            .await;
+        assert_eq!(ready.data["stage"], "awaiting_sas");
+        pc_svc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: start.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+    };
+    let (pair_res, ()) = tokio::join!(
+        pair_with_pc(&mut phone_state, &clamped_qr_json, None, |_| Ok(true)),
+        settle_pc
+    );
+    let pair = pair_res.unwrap();
+    assert!(!pair.sas.is_empty());
+    assert!(!phone_state.remote_save_enabled());
+    assert!(!phone_state.paired_pcs[0].save_enabled());
+}
+
+#[tokio::test]
+async fn running_phone_server_save_policy_revocation_purges_pending_ui_and_open_sessions() {
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
+    use localpass_core::{ReplayGuard, SessionKind, StaticKeypair};
+    use localpass_transport::{
+        open_kk_session, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+    };
+
+    let phone_dir = TempDir::new().unwrap();
+    let mut phone_state =
+        PhoneState::init(phone_dir.path(), Some("RevokeSimPhone".into())).unwrap();
+    let pc1_kp = StaticKeypair::generate().unwrap();
+    let pc2_kp = StaticKeypair::generate().unwrap();
+    let pc1_pub = *pc1_kp.public_bytes();
+    let pc2_pub = *pc2_kp.public_bytes();
+    phone_state
+        .upsert_pc("pc-1".into(), "PC-1".into(), &pc1_pub)
+        .unwrap();
+    phone_state
+        .upsert_pc("pc-2".into(), "PC-2".into(), &pc2_pub)
+        .unwrap();
+    phone_state.set_remote_save_enabled(true).unwrap();
+    phone_state.set_peer_save_enabled("pc-1", true).unwrap();
+    phone_state.set_peer_save_enabled("pc-2", true).unwrap();
+    let phone_pub = *phone_state.keypair().public_bytes();
+
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: false,
+            auto_deny: false,
+        },
+    )
+    .await
+    .unwrap();
+    let ui_addr = server.ui_addr.unwrap();
+
+    // 1. PC-1 submits a candidate -> PENDING in SaveCoordinator and ApprovalQueue UI
+    let mut pending_sess = open_kk_session(
+        server.listen_addr,
+        SessionKind::Save,
+        &pc1_kp,
+        &phone_pub,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    pending_sess
+        .send_encrypted(
+            &SaveCommand::Quote {
+                request_id: [1; 16],
+                timestamp_ms: ReplayGuard::now_ms(),
+            }
+            .to_cbor()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let op_id = match SaveReply::from_cbor(&pending_sess.recv_encrypted().await.unwrap()).unwrap() {
+        SaveReply::Quote {
+            status: QuoteStatus::Ready,
+            operation_id: Some(id),
+            ..
+        } => id,
+        other => panic!("unexpected quote reply: {other:?}"),
+    };
+    pending_sess
+        .send_encrypted(
+            &SaveCommand::Password {
+                request_id: [2; 16],
+                timestamp_ms: ReplayGuard::now_ms(),
+                operation_id: op_id,
+                origin: "https://revoke.example".into(),
+                top_level_origin: "https://revoke.example".into(),
+                mode: SaveMode::Create,
+                username: "alice".into(),
+                new_password: "RevokeTestPassword!1".into(),
+            }
+            .to_cbor()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        SaveReply::from_cbor(&pending_sess.recv_encrypted().await.unwrap()).unwrap(),
+        SaveReply::Password {
+            request_id: [2; 16],
+            operation_id: op_id,
+            status: SaveStatus::Pending,
+        }
+    );
+    drop(pending_sess);
+
+    let pending_before: serde_json::Value =
+        serde_json::from_str(&http_request(ui_addr, "GET", "/api/pending", "", "").await).unwrap();
+    assert_eq!(pending_before.as_array().unwrap().len(), 1);
+
+    // 2. Open 4 idle 0x03 sessions for PC-1 saturating all 4 save_permits
+    let mut idle_pc1_sessions = Vec::new();
+    for _ in 0..4u8 {
+        let s = open_kk_session(
+            server.listen_addr,
+            SessionKind::Save,
+            &pc1_kp,
+            &phone_pub,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        idle_pc1_sessions.push(s);
+    }
+    assert!(
+        open_kk_session(
+            server.listen_addr,
+            SessionKind::Save,
+            &pc2_kp,
+            &phone_pub,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .is_err(),
+        "5th 0x03 session must be rejected while 4 permits are saturated"
+    );
+
+    // 3. Revoke PC-1 -> immediately purges SaveCoordinator, ApprovalQueue UI, and tears down all 4 open sessions
+    assert!(server.set_peer_save_enabled("pc-1", false).await.unwrap());
+    {
+        let coord = server.save_coordinator().lock().await;
+        assert_eq!(coord.quote_count(), 0);
+        assert_eq!(coord.pending_count(), 0);
+        assert_eq!(coord.receipt_count(), 0);
+    }
+    let pending_after: serde_json::Value =
+        serde_json::from_str(&http_request(ui_addr, "GET", "/api/pending", "", "").await).unwrap();
+    assert!(pending_after.as_array().unwrap().is_empty());
+
+    // All 4 revoked PC-1 sessions must close promptly (well under 2s, not 120s)
+    for mut s in idle_pc1_sessions {
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), s.recv_encrypted())
+            .await
+            .expect("revoked 0x03 session did not close promptly");
+        assert!(closed.is_err());
+    }
+
+    // 4. Freed save_permit lets PC-2 connect and quote immediately, then global disable tears it down too
+    let mut pc2_sess = open_kk_session(
+        server.listen_addr,
+        SessionKind::Save,
+        &pc2_kp,
+        &phone_pub,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    pc2_sess
+        .send_encrypted(
+            &SaveCommand::Quote {
+                request_id: [20; 16],
+                timestamp_ms: ReplayGuard::now_ms(),
+            }
+            .to_cbor()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        SaveReply::from_cbor(&pc2_sess.recv_encrypted().await.unwrap()).unwrap(),
+        SaveReply::Quote {
+            status: QuoteStatus::Ready,
+            ..
+        }
+    ));
+    assert_eq!(server.save_coordinator().lock().await.quote_count(), 1);
+
+    server.set_remote_save_enabled(false).await.unwrap();
+    {
+        let coord = server.save_coordinator().lock().await;
+        assert_eq!(coord.quote_count(), 0);
+        assert_eq!(coord.pending_count(), 0);
+        assert_eq!(coord.receipt_count(), 0);
+    }
+    let closed_pc2 =
+        tokio::time::timeout(std::time::Duration::from_secs(2), pc2_sess.recv_encrypted())
+            .await
+            .expect("globally revoked 0x03 session did not close promptly");
+    assert!(closed_pc2.is_err());
+
+    // Vault remains untouched
+    assert!(server
+        .state()
+        .lock()
+        .await
+        .open_unlocked_vault()
+        .unwrap()
+        .list_entries()
+        .unwrap()
+        .is_empty());
 
     server.abort();
 }

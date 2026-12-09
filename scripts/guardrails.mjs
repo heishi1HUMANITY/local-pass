@@ -57,6 +57,120 @@ function stripRustTestSection(content) {
   return lines.join("\n");
 }
 
+export function stripRustComments(source) {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    // Raw string literals: r#*"..."#*, br#*"..."#*, cr#*"..."#* (only when not preceded by ident char).
+    const prevCh = i > 0 ? source[i - 1] : "";
+    const isIdentBefore = /[A-Za-z0-9_]/.test(prevCh);
+    let rawPrefixLen = 0;
+    if (!isIdentBefore) {
+      if (ch === "r") rawPrefixLen = 1;
+      else if ((ch === "b" || ch === "c") && next === "r") rawPrefixLen = 2;
+    }
+    if (rawPrefixLen > 0) {
+      let j = i + rawPrefixLen;
+      let hashes = 0;
+      while (j < n && source[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (source[j] === '"') {
+        out += source.slice(i, j + 1);
+        i = j + 1;
+        while (i < n) {
+          if (source[i] === '"') {
+            let k = 0;
+            while (k < hashes && source[i + 1 + k] === "#") {
+              k++;
+            }
+            if (k === hashes) {
+              out += source.slice(i, i + 1 + hashes);
+              i += 1 + hashes;
+              break;
+            }
+          }
+          out += source[i++];
+        }
+        continue;
+      }
+    }
+
+    // Normal / byte / C string literals.
+    if (ch === '"' || ((ch === "b" || ch === "c") && next === '"')) {
+      const startLen = ch === '"' ? 1 : 2;
+      out += source.slice(i, i + startLen);
+      i += startLen;
+      while (i < n) {
+        const c = source[i++];
+        out += c;
+        if (c === "\\" && i < n) {
+          out += source[i++];
+        } else if (c === '"') {
+          break;
+        }
+      }
+      continue;
+    }
+
+    // Char / byte-char literals (must not swallow lifetimes like 'a, '_, 'static).
+    if (ch === "'" || (ch === "b" && next === "'")) {
+      const quoteStart = ch === "'" ? i : i + 1;
+      const slice = source.slice(quoteStart);
+      const charMatch = /^'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\r\n])'/.exec(slice);
+      if (charMatch) {
+        const totalLen = (quoteStart - i) + charMatch[0].length;
+        out += source.slice(i, i + totalLen);
+        i += totalLen;
+        continue;
+      }
+      out += source[i++];
+      continue;
+    }
+
+    // Line comments.
+    if (ch === "/" && next === "/") {
+      out += "  ";
+      i += 2;
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") {
+        out += " ";
+        i++;
+      }
+      continue;
+    }
+
+    // Nested block comments.
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out += "  ";
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth++;
+          out += "  ";
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth--;
+          out += "  ";
+          i += 2;
+        } else {
+          out += source[i] === "\n" || source[i] === "\r" ? source[i] : " ";
+          i++;
+        }
+      }
+      continue;
+    }
+
+    out += source[i++];
+  }
+  return out;
+}
+
 function stripTsComments(source) {
   let out = "";
   let i = 0;
@@ -314,14 +428,14 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
     const srcDir = path.join(root, "crates", crateName, "src");
     for (const file of walkFiles(srcDir, [".rs"])) {
       const rel = path.relative(root, file).replace(/\\/g, "/");
-      const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
+      const prod = stripRustTestSection(stripRustComments(fs.readFileSync(file, "utf8")));
       scanLines(
         addViolation,
         file,
         prod,
         [
           {
-            regex: /\bNoiseHandshake::(?:new_|accept_session_from_known)/,
+            regex: /\bNoiseHandshake\b/,
             message: `${crateName} production code must use localpass_transport NoiseSession/EndpointResolver helpers instead of direct NoiseHandshake.`,
           },
         ],
@@ -350,7 +464,7 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
 
   const transportSrcDir = path.join(root, "crates", "localpass-transport", "src");
   for (const file of walkFiles(transportSrcDir, [".rs"])) {
-    const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
+    const prod = stripRustTestSection(stripRustComments(fs.readFileSync(file, "utf8")));
     scanLines(
       addViolation,
       file,
@@ -366,22 +480,26 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
     );
   }
 
-  const phoneSimMain = path.join(root, "crates", "phone-sim", "src", "main.rs");
-  if (fs.existsSync(phoneSimMain)) {
-    const prod = stripRustTestSection(fs.readFileSync(phoneSimMain, "utf8"));
-    scanLines(
-      addViolation,
-      phoneSimMain,
-      prod,
-      [
-        {
-          regex: /\b(?:secret|totp|passphrase|recovery_key)\s*:\s*(?:Option<\s*)?String\b/,
-          message: "phone-sim CLI must not accept string-valued secret/totp/passphrase/recovery_key arguments in argv.",
-        },
-      ],
-      "LP-ARCH-001",
-      "Read CLI secrets from stdin or interactive prompt (using bool flags like --with-totp / --with-passphrase)."
-    );
+  const cliFieldRegex =
+    /\b([A-Za-z0-9_]+)\s*:\s*(?:(?:::\s*)?[A-Za-z0-9_]+(?:\s*::\s*[A-Za-z0-9_]+)*\s*<\s*)*(?:::\s*)?(?:[A-Za-z0-9_]+\s*::\s*)*(?:(?:Os)?String\b(?!\s*::)|Box\s*<\s*str\s*>)/g;
+  const secretFieldNameRegex =
+    /(?:secret|password|totp|passphrase|recovery_?key|token|qr_json|private_?key|dek)/i;
+  for (const crateName of ["phone-sim", "pc-helper"]) {
+    const cliMain = path.join(root, "crates", crateName, "src", "main.rs");
+    if (!fs.existsSync(cliMain)) continue;
+    const prod = stripRustTestSection(stripRustComments(fs.readFileSync(cliMain, "utf8")));
+    for (const match of prod.matchAll(cliFieldRegex)) {
+      if (!secretFieldNameRegex.test(match[1])) continue;
+      const prefix = prod.slice(Math.max(0, match.index - 32), match.index);
+      if (/\blet(?:\s+mut)?\s+$/.test(prefix)) continue;
+      addViolation(
+        "LP-ARCH-001",
+        cliMain,
+        lineNumberAt(prod, match.index),
+        `${crateName} CLI must not accept string-valued secret/password/totp/passphrase/recovery_key arguments in argv.`,
+        "Read CLI secrets from stdin or interactive prompt (using bool flags like --with-totp / --with-passphrase)."
+      );
+    }
   }
 
   return violations;

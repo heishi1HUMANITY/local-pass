@@ -1154,7 +1154,11 @@ async fn test_5_feat08_save_mdns_after_pairing_and_e2e() {
         pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
         confirm
     );
-    pair_res.unwrap();
+    let pair = pair_res.unwrap();
+    phone_state.set_remote_save_enabled(true).unwrap();
+    phone_state
+        .set_peer_save_enabled(&pair.pc_id, true)
+        .unwrap();
     assert!(pc_svc
         .store()
         .lock()
@@ -1497,8 +1501,12 @@ async fn test_6_feat08_save_cancel_foreign_owner_and_auto_deny() {
             pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
             confirm
         );
-        pair_res.unwrap();
+        let pair = pair_res.unwrap();
+        phone_state
+            .set_peer_save_enabled(&pair.pc_id, true)
+            .unwrap();
     }
+    phone_state.set_remote_save_enabled(true).unwrap();
 
     // Interactive server: requests stay PENDING until cancelled or decided.
     let server = start_phone_server(
