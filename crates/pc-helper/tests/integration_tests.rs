@@ -2308,3 +2308,399 @@ async fn save_native_uses_mdns_when_last_endpoint_is_none_and_caches_endpoint() 
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn save_native_one_shot_status_and_cancel_succeed_on_immediate_stdin_eof() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use localpass_core::save::{SaveCommand, SaveReply, SaveStatus};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let (dir, _svc, phone, pc_pub, listener) = setup_save_fixture(false).await;
+    let op_id = [0x5a; 16];
+    let op_id_b64 = URL_SAFE_NO_PAD.encode(op_id);
+
+    // 1. Both save_status and save_cancel must complete and write stdout response even when stdin closes immediately.
+    for (cmd, expected_status, expected_str) in [
+        ("save_status", SaveStatus::Pending, "PENDING"),
+        ("save_cancel", SaveStatus::NotSaved, "NOT_SAVED"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+            .arg("--data-dir")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let req = serde_json::json!({
+            "cmd": cmd,
+            "phone_id": "phone-save",
+            "operation_id": op_id_b64,
+        });
+        write_native_frame(&mut input, &serde_json::to_vec(&req).unwrap()).unwrap();
+        drop(input);
+
+        let (mut transport, mut noise) = tokio::time::timeout(
+            Duration::from_secs(3),
+            accept_save_session(&listener, &phone, &pc_pub),
+        )
+        .await
+        .unwrap();
+        let reply = match recv_save_command(&mut transport, &mut noise).await {
+            SaveCommand::Status {
+                request_id,
+                operation_id,
+                ..
+            } if cmd == "save_status" => {
+                assert_eq!(operation_id, op_id);
+                SaveReply::Status {
+                    request_id,
+                    operation_id,
+                    status: expected_status,
+                }
+            }
+            SaveCommand::Cancel {
+                request_id,
+                operation_id,
+                ..
+            } if cmd == "save_cancel" => {
+                assert_eq!(operation_id, op_id);
+                SaveReply::Cancel {
+                    request_id,
+                    operation_id,
+                    status: expected_status,
+                }
+            }
+            _ => panic!("unexpected command for {cmd}"),
+        };
+        send_save_reply(&mut transport, &mut noise, &reply).await;
+
+        let reply_frame = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || read_native_frame(&mut output).unwrap().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let resp: NativeResponse = serde_json::from_slice(&reply_frame).unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.cmd, cmd);
+        assert_eq!(resp.data["status"], expected_str);
+
+        let exited = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || child.wait()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(exited.success());
+    }
+
+    // 2. Fire-and-forget save_cancel where both stdin and stdout are dropped immediately still delivers cancel and exits 0.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let req = serde_json::json!({
+        "cmd": "save_cancel",
+        "phone_id": "phone-save",
+        "operation_id": op_id_b64,
+    });
+    write_native_frame(&mut input, &serde_json::to_vec(&req).unwrap()).unwrap();
+    drop(input);
+    drop(output);
+
+    let (mut transport, mut noise) = tokio::time::timeout(
+        Duration::from_secs(3),
+        accept_save_session(&listener, &phone, &pc_pub),
+    )
+    .await
+    .unwrap();
+    let req_id = match recv_save_command(&mut transport, &mut noise).await {
+        SaveCommand::Cancel {
+            request_id,
+            operation_id,
+            ..
+        } => {
+            assert_eq!(operation_id, op_id);
+            request_id
+        }
+        _ => panic!("expected save_cancel_req"),
+    };
+    send_save_reply(
+        &mut transport,
+        &mut noise,
+        &SaveReply::Cancel {
+            request_id: req_id,
+            operation_id: op_id,
+            status: SaveStatus::NotSaved,
+        },
+    )
+    .await;
+
+    let exited = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(exited.success());
+}
+
+#[tokio::test]
+async fn save_native_eof_during_handoff_cancels_when_all_four_save_permits_saturated() {
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply, SaveStatus};
+    use localpass_transport::{accept_kk_session, DEFAULT_HANDSHAKE_TIMEOUT};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    let (dir, _svc, phone, pc_pub, listener) = setup_save_fixture(false).await;
+    let op_id = [0x7c; 16];
+    let save_permits = Arc::new(Semaphore::new(4));
+    // Pre-hold 3 of 4 save_permits so the helper's quote connection occupies slot 4/4.
+    let _held = [
+        Arc::clone(&save_permits).try_acquire_owned().unwrap(),
+        Arc::clone(&save_permits).try_acquire_owned().unwrap(),
+        Arc::clone(&save_permits).try_acquire_owned().unwrap(),
+    ];
+    let (candidate_seen_tx, candidate_seen_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        // Conn #1: acquires permit 4/4, serves READY, reads SaveCommand::Password, and holds permit until EOF.
+        {
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let permit = Arc::clone(&save_permits).try_acquire_owned().unwrap();
+            assert_eq!(save_permits.available_permits(), 0);
+
+            let mut sess = accept_kk_session(
+                socket,
+                &[SessionKind::Save],
+                &phone,
+                &[pc_pub],
+                DEFAULT_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            let q_bytes = sess.recv_encrypted().await.unwrap();
+            let q_id = match SaveCommand::from_cbor(&q_bytes).unwrap() {
+                SaveCommand::Quote { request_id, .. } => request_id,
+                _ => panic!("expected quote"),
+            };
+            sess.send_encrypted(
+                &SaveReply::Quote {
+                    request_id: q_id,
+                    status: QuoteStatus::Ready,
+                    operation_id: Some(op_id),
+                    ttl_ms: Some(10_000),
+                }
+                .to_cbor()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let p_bytes = sess.recv_encrypted().await.unwrap();
+            assert!(matches!(
+                SaveCommand::from_cbor(&p_bytes).unwrap(),
+                SaveCommand::Password { operation_id, .. } if operation_id == op_id
+            ));
+            let _ = candidate_seen_tx.send(());
+            // Do not reply; wait for conn #1 to observe TCP EOF from session.close() before releasing permit1.
+            let eof_res = tokio::time::timeout(Duration::from_secs(3), sess.recv_encrypted())
+                .await
+                .unwrap();
+            assert!(eof_res.is_err(), "expected conn #1 EOF before conn #2");
+            drop(sess);
+            drop(permit);
+        }
+
+        // Conn #2: must succeed in acquiring permit 4/4 because conn #1 closed first.
+        let (socket2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let _permit2 = Arc::clone(&save_permits)
+            .try_acquire_owned()
+            .expect("slot 4/4 must be free before conn #2");
+        let mut sess2 = accept_kk_session(
+            socket2,
+            &[SessionKind::Save],
+            &phone,
+            &[pc_pub],
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let c_bytes = sess2.recv_encrypted().await.unwrap();
+        let c_id = match SaveCommand::from_cbor(&c_bytes).unwrap() {
+            SaveCommand::Cancel {
+                request_id,
+                operation_id,
+                ..
+            } => {
+                assert_eq!(operation_id, op_id);
+                request_id
+            }
+            _ => panic!("expected cancel on conn #2"),
+        };
+        sess2
+            .send_encrypted(
+                &SaveReply::Cancel {
+                    request_id: c_id,
+                    operation_id: op_id,
+                    status: SaveStatus::NotSaved,
+                }
+                .to_cbor()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+
+    write_native_frame(
+        &mut input,
+        br#"{"cmd":"save_quote","phone_id":"phone-save"}"#,
+    )
+    .unwrap();
+    let ready_frame = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || read_native_frame(&mut output).unwrap().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ready: NativeResponse = serde_json::from_slice(&ready_frame).unwrap();
+    assert!(ready.ok);
+
+    let candidate = serde_json::json!({
+        "cmd": "save_password",
+        "origin": "https://example.com",
+        "top_level_origin": "https://example.com",
+        "mode": "create",
+        "username": "synthetic",
+        "new_password": "synthetic-password",
+        "deadline_ms": localpass_core::ReplayGuard::now_ms() + 4_500,
+    });
+    write_native_frame(&mut input, &serde_json::to_vec(&candidate).unwrap()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), candidate_seen_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(input);
+
+    server.await.unwrap();
+    let exited = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(exited.success());
+}
+
+#[tokio::test]
+async fn save_native_malformed_second_frame_uses_extracted_cmd_hint() {
+    use localpass_core::save::{QuoteStatus, SaveCommand, SaveReply};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let (dir, _svc, phone, pc_pub, listener) = setup_save_fixture(false).await;
+    for (bad_second_frame, expected_cmd) in [
+        (
+            br#"{"cmd":"save_status","phone_id":"p","operation_id":"x"}"#.as_slice(),
+            "save_status",
+        ),
+        (br#"{"cmd":"unknown_cmd"}"#.as_slice(), "save"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_localpass-pc-helper"))
+            .arg("--data-dir")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        write_native_frame(
+            &mut input,
+            br#"{"cmd":"save_quote","phone_id":"phone-save"}"#,
+        )
+        .unwrap();
+
+        let (mut transport, mut noise) = accept_save_session(&listener, &phone, &pc_pub).await;
+        let q_id = match recv_save_command(&mut transport, &mut noise).await {
+            SaveCommand::Quote { request_id, .. } => request_id,
+            _ => panic!("expected quote"),
+        };
+        send_save_reply(
+            &mut transport,
+            &mut noise,
+            &SaveReply::Quote {
+                request_id: q_id,
+                status: QuoteStatus::Ready,
+                operation_id: Some([0x33; 16]),
+                ttl_ms: Some(10_000),
+            },
+        )
+        .await;
+
+        let (mut output, _ready) = tokio::task::spawn_blocking(move || {
+            let frame = read_native_frame(&mut output).unwrap().unwrap();
+            (output, frame)
+        })
+        .await
+        .unwrap();
+
+        write_native_frame(&mut input, bad_second_frame).unwrap();
+        let err_frame = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || read_native_frame(&mut output).unwrap().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let resp: NativeResponse = serde_json::from_slice(&err_frame).unwrap();
+        assert!(!resp.ok);
+        assert_eq!(resp.cmd, expected_cmd);
+        assert_eq!(resp.error.as_deref(), Some("save unavailable"));
+        drop(input);
+
+        let exited = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || child.wait()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(exited.success());
+    }
+}
