@@ -1,7 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use localpass_phone_sim::error::PhoneError;
-use localpass_phone_sim::pair::pair_with_pc;
+use localpass_phone_sim::pair::{
+    pair_with_pc_json, read_bounded_qr_from_reader, MAX_QR_INPUT_BYTES,
+};
 use localpass_phone_sim::server::{start_phone_server, ServeConfig};
 use localpass_phone_sim::state::{default_data_dir, PhoneState};
 use localpass_vault::{NewVaultEntry, OfflineBackup, RecoveryKey};
@@ -12,7 +14,6 @@ use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_SECRET_LINE_BYTES: usize = 4096;
-const MAX_QR_INPUT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -53,6 +54,11 @@ enum Commands {
         #[arg(long)]
         yes_trust_sas: bool,
     },
+    /// Manage 0x03 remote password save policy (changes persist to disk and take effect on `serve` startup/restart).
+    Save {
+        #[command(subcommand)]
+        action: SaveCommands,
+    },
     /// Serve Noise_KK fill/save listener, mDNS advertisement, and Approval Gate HTTP UI.
     Serve {
         #[arg(long, default_value = "0.0.0.0:0")]
@@ -67,6 +73,26 @@ enum Commands {
         auto_deny: bool,
         #[arg(long)]
         allow_dev_localhost: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SaveCommands {
+    /// Show device-level and per-PC 0x03 remote save authorization state.
+    Status,
+    /// Enable device-level 0x03 remote save gate (takes effect on `serve` startup/restart).
+    Enable,
+    /// Disable device-level 0x03 remote save gate (takes effect on `serve` startup/restart).
+    Disable,
+    /// Authorize 0x03 remote save for a specific paired PC (takes effect on `serve` startup/restart).
+    AllowPeer {
+        #[arg(long)]
+        pc_id: String,
+    },
+    /// Revoke 0x03 remote save for a specific paired PC (takes effect on `serve` startup/restart).
+    RevokePeer {
+        #[arg(long)]
+        pc_id: String,
     },
 }
 
@@ -122,11 +148,11 @@ fn read_secret_line_from<R: Read>(
         err.flush()?;
     }
 
-    let mut raw = Zeroizing::new(Vec::new());
-    let mut byte = [0u8; 1];
     let limit = max_bytes.saturating_add(2);
+    let mut raw = Zeroizing::new(Vec::with_capacity(limit));
+    let mut byte = Zeroizing::new([0u8; 1]);
     loop {
-        match reader.read(&mut byte) {
+        match reader.read(&mut *byte) {
             Ok(0) => break,
             Ok(_) => {
                 if byte[0] == b'\n' {
@@ -176,37 +202,8 @@ fn read_secret_line_stdin(
     read_secret_line_from(&mut stdin, is_tty.then_some(prompt), max_bytes, trim_ws)
 }
 
-fn read_bounded_qr_from_reader<R: Read>(reader: &mut R) -> Result<Zeroizing<String>, PhoneError> {
-    let mut buf = Zeroizing::new(Vec::new());
-    let mut chunk = Zeroizing::new([0u8; 1024]);
-    loop {
-        match reader.read(&mut *chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() + n > MAX_QR_INPUT_BYTES {
-                    return Err(PhoneError::InvalidQrInput(format!(
-                        "QR JSON exceeds {MAX_QR_INPUT_BYTES} bytes"
-                    )));
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(PhoneError::Io(e)),
-        }
-    }
-    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *buf)).map_err(|e| {
-        let mut bad = e.into_bytes();
-        bad.zeroize();
-        PhoneError::InvalidQrInput("QR JSON must be valid UTF-8".into())
-    })?);
-    if text.trim().is_empty() {
-        return Err(PhoneError::InvalidQrInput("empty QR JSON input".into()));
-    }
-    Ok(text)
-}
-
 fn load_cli_qr_json(arg: &str, yes_trust_sas: bool) -> Result<Zeroizing<String>, PhoneError> {
-    let trimmed = arg.trim();
+    let trimmed = arg.trim_start_matches('\u{FEFF}').trim();
     if trimmed.starts_with('{') {
         return Err(PhoneError::CliInput(
             "raw QR JSON on command line is prohibited; pass a file path or '-' for stdin".into(),
@@ -220,7 +217,24 @@ fn load_cli_qr_json(arg: &str, yes_trust_sas: bool) -> Result<Zeroizing<String>,
         // Single-line read keeps line 2 free for interactive SAS confirmation ("yes").
         return read_secret_line_stdin("Paste Pairing QR JSON: ", MAX_QR_INPUT_BYTES, true);
     }
-    let mut file = fs::File::open(Path::new(trimmed))?;
+    let path = Path::new(trimmed);
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                && fs::metadata(path).is_ok_and(|meta| meta.is_dir()) =>
+        {
+            return Err(PhoneError::InvalidQrInput(
+                "QR input path is a directory".into(),
+            ));
+        }
+        Err(err) => return Err(PhoneError::Io(err)),
+    };
+    if file.metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Err(PhoneError::InvalidQrInput(
+            "QR input path is a directory".into(),
+        ));
+    }
     read_bounded_qr_from_reader(&mut file)
 }
 
@@ -372,7 +386,7 @@ fn main() -> Result<()> {
             let qr_json = load_cli_qr_json(&qr_file_or_stdin, yes_trust_sas)?;
             let mut state = PhoneState::load_or_init(&data_dir, None)?;
             let rt = tokio::runtime::Runtime::new()?;
-            let res = rt.block_on(pair_with_pc(
+            let res = rt.block_on(pair_with_pc_json(
                 &mut state,
                 &qr_json,
                 endpoint.as_deref(),
@@ -392,6 +406,62 @@ fn main() -> Result<()> {
             println!("6-digit SAS: {}", res.sas);
             Ok(())
         }
+        Commands::Save { action } => {
+            let mut state = PhoneState::load(&data_dir)?;
+            match action {
+                SaveCommands::Status => {
+                    println!(
+                        "Remote 0x03 Save: {}",
+                        if state.remote_save_enabled() {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                    );
+                    if state.paired_pcs.is_empty() {
+                        println!("No paired PCs.");
+                    } else {
+                        for pc in &state.paired_pcs {
+                            println!(
+                                "{} | {} | save_enabled={}",
+                                pc.pc_id,
+                                pc.pc_name,
+                                pc.save_enabled()
+                            );
+                        }
+                    }
+                }
+                SaveCommands::Enable => {
+                    state.set_remote_save_enabled(true)?;
+                    println!("Enabled device-level 0x03 remote save (restart `serve` if already running).");
+                }
+                SaveCommands::Disable => {
+                    state.set_remote_save_enabled(false)?;
+                    println!("Disabled device-level 0x03 remote save (restart `serve` if already running).");
+                }
+                SaveCommands::AllowPeer { pc_id } => {
+                    if !state.set_peer_save_enabled(&pc_id, true)? {
+                        return Err(
+                            PhoneError::State(format!("paired PC '{pc_id}' not found")).into()
+                        );
+                    }
+                    println!(
+                        "Authorized 0x03 remote save for peer '{pc_id}' (restart `serve` if already running)."
+                    );
+                }
+                SaveCommands::RevokePeer { pc_id } => {
+                    if !state.set_peer_save_enabled(&pc_id, false)? {
+                        return Err(
+                            PhoneError::State(format!("paired PC '{pc_id}' not found")).into()
+                        );
+                    }
+                    println!(
+                        "Revoked 0x03 remote save for peer '{pc_id}' (restart `serve` if already running)."
+                    );
+                }
+            }
+            Ok(())
+        }
         Commands::Serve {
             bind,
             ui_bind,
@@ -402,6 +472,12 @@ fn main() -> Result<()> {
         } => {
             let state = PhoneState::load(&data_dir)?;
             let phone_id = state.phone_id.clone();
+            let remote_save_enabled = state.remote_save_enabled();
+            let allowed_peers = state
+                .paired_pcs
+                .iter()
+                .filter(|pc| pc.save_enabled())
+                .count();
             let rt = tokio::runtime::Runtime::new()?;
             Ok(rt.block_on(async move {
                 let server = start_phone_server(
@@ -420,6 +496,11 @@ fn main() -> Result<()> {
                     "phone-sim serving Noise_KK on {} (phone_id={})",
                     server.listen_addr, phone_id
                 );
+                if remote_save_enabled {
+                    println!("Remote 0x03 Save: enabled ({allowed_peers} peer(s) allowed)");
+                } else {
+                    println!("Remote 0x03 Save: disabled");
+                }
                 if let Some(ui) = server.ui_addr {
                     println!("Approval Gate UI listening at http://{}/", ui);
                 } else if auto_approve {
@@ -476,5 +557,31 @@ mod tests {
     fn load_cli_qr_json_rejects_inline_json() {
         let err = load_cli_qr_json(r#"{"v":1}"#, true).unwrap_err();
         assert!(matches!(err, PhoneError::CliInput(_)));
+
+        let bom_err = load_cli_qr_json("\u{FEFF}{\"v\":1}", true).unwrap_err();
+        assert!(matches!(bom_err, PhoneError::CliInput(_)));
+    }
+
+    #[test]
+    fn cli_parses_save_policy_subcommands() {
+        assert!(Cli::try_parse_from(["localpass-phone-sim", "save", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["localpass-phone-sim", "save", "enable"]).is_ok());
+        assert!(Cli::try_parse_from(["localpass-phone-sim", "save", "disable"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "localpass-phone-sim",
+            "save",
+            "allow-peer",
+            "--pc-id",
+            "pc-1"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "localpass-phone-sim",
+            "save",
+            "revoke-peer",
+            "--pc-id",
+            "pc-1"
+        ])
+        .is_ok());
     }
 }

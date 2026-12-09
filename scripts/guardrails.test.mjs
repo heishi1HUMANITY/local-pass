@@ -17,6 +17,7 @@ import {
   checkEnglishOnlyDocs,
   checkSpecSync,
   parseManifestActivities,
+  stripRustComments,
 } from "./guardrails.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1617,4 +1618,100 @@ test("LP-ARCH-001 enforces transport NoiseSession, typed library errors, and no 
       assert.equal(arch.length, 0);
     }
   );
+
+  // Compound, wrapped, multiline, and pc-helper CLI secret argv bypasses + aliased/multiline NoiseHandshake.
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "crates/phone-sim/src/pair.rs",
+        `use localpass_core::NoiseHandshake as Hs;\npub fn x() { let _ = localpass_core::NoiseHandshake\n::new_session_initiator; }\n`
+      );
+      writeFixtureFile(
+        root,
+        "crates/phone-sim/src/main.rs",
+        `enum VaultCommands {
+          Add {
+            totp_secret: Option<String>,
+            new_password: String,
+            backup_passphrase: Option<String>,
+            password: Zeroizing<String>,
+            recoveryKey: ::std::string::String,
+            secret_os: Option<OsString>,
+            multiline_totp:
+              Option<
+                zeroize::Zeroizing<String>
+              >,
+            dek: Box<str>,
+          }
+        }
+        /*
+        #[cfg(test)]
+        mod fake {
+        */
+        struct Extra { qr_json: String }
+        fn dummy() {}\n`
+      );
+      writeFixtureFile(
+        root,
+        "crates/pc-helper/src/main.rs",
+        `struct Cli { secret_token: String }\n`
+      );
+    },
+    (root) => {
+      const arch = checkRustCrateBoundaries(root);
+      const noiseHits = arch.filter((v) => v.ruleId === "LP-ARCH-001" && /NoiseSession\/EndpointResolver/.test(v.message));
+      assert.equal(noiseHits.length, 2, `Expected 2 NoiseHandshake hits, got: ${JSON.stringify(arch)}`);
+      const cliHits = arch.filter((v) => v.ruleId === "LP-ARCH-001" && /string-valued secret/.test(v.message));
+      assert.equal(cliHits.length, 10, `Expected 10 CLI secret hits (9 phone-sim + 1 pc-helper), got: ${JSON.stringify(cliHits)}`);
+    }
+  );
+
+  // Positive fixtures: boolean flags, typed local let bindings, struct-literal expressions, comments, and #[cfg(test)].
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "crates/phone-sim/src/approval_ui.rs",
+        `pub fn escape(s: &str) -> String {
+          // NoiseHandshake in line comment
+          /* /* nested NoiseHandshake comment */ */
+          let _r = r#"/* not a comment */"#; // NoiseHandshake in trailing comment
+          let _id = r#type_helper(s);
+          s.replace('"', "&quot;").replace('\\'', "&#x27;")
+        }
+        fn life<'a, 'b>(_x: &'a str, _y: &'b str) {}
+        fn r#type_helper(_s: &str) {}
+        #[cfg(test)]
+        mod tests {
+          use localpass_core::NoiseHandshake;
+        }\n`
+      );
+      writeFixtureFile(
+        root,
+        "crates/phone-sim/src/main.rs",
+        `enum VaultCommands { Add { with_totp: bool } }
+        enum BackupCommands { Export { with_passphrase: bool } }
+        fn main() {
+          let secret: Zeroizing<String> = Zeroizing::new(String::new());
+          let _e1 = NewVaultEntry { secret: String::from("x") };
+          let _e2 = NewVaultEntry { secret: string };
+        }\n`
+      );
+    },
+    (root) => {
+      const arch = checkRustCrateBoundaries(root);
+      assert.deepEqual(arch, []);
+    }
+  );
+
+  // stripRustComments preserves line count and handles char literals + lifetimes + raw identifiers.
+  const stripped = stripRustComments(`fn f<'a, 'b>() { let c = '"'; let r#type = 1; /* NoiseHandshake\n*/ // NoiseHandshake\n}`);
+  assert.equal(stripped.split("\n").length, 3);
+  assert.ok(!stripped.includes("NoiseHandshake"));
+  assert.ok(stripped.includes(`'"'`));
+  assert.ok(stripped.includes("r#type"));
+
+  // Real repository must pass LP-ARCH-001 with zero violations.
+  assert.deepEqual(checkRustCrateBoundaries(REPO_ROOT), []);
 });

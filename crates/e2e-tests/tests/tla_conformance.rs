@@ -1145,162 +1145,310 @@ fn feat04_05_06_vault_backup_transport_traces_conform() {
     emit_and_check_trace(&transport_trace);
 }
 
+async fn http_ui_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    csrf: &str,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect ui");
+    let req = if method == "POST" {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-LocalPass-Csrf: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    } else {
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    };
+    stream.write_all(req.as_bytes()).await.expect("write ui");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read ui");
+    let text = String::from_utf8_lossy(&buf);
+    text.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+}
+
 #[tokio::test]
 async fn feat08_password_save_cross_model_traces_conform() {
-    use localpass_core::save::{QuoteStatus, SaveReply};
-    use tokio::net::TcpListener;
+    let phone_dir = TempDir::new().expect("tempdir");
+    let mut phone_state = PhoneState::init(phone_dir.path(), Some("Phone-Save-Synth".to_string()))
+        .expect("init phone");
+    let allowed_kp = StaticKeypair::generate().expect("allowed pc kp");
+    let other_kp = StaticKeypair::generate().expect("other pc kp");
+    let allowed_pub = *allowed_kp.public_bytes();
+    let other_pub = *other_kp.public_bytes();
+    let phone_pub = *phone_state.keypair().public_bytes();
 
-    let dir = TempDir::new().expect("tempdir");
-    let wrapper = LocalSoftwareKeyWrapper::from_or_create_key_file(dir.path().join("kek.key"))
-        .expect("wrapper");
-    let vault_path = dir.path().join("vault.dat");
-    let mut vault = Vault::init(&vault_path, &wrapper).expect("init vault");
-    vault
-        .add_entry(NewVaultEntry {
-            origin: "https://bank.example".to_string(),
-            allow_subdomains: false,
-            username: "primary".to_string(),
-            secret: "old-synth".to_string(),
-            totp_secret: None,
-        })
-        .expect("seed vault");
+    phone_state
+        .upsert_pc("pc-allowed".into(), "Allowed-PC".into(), &allowed_pub)
+        .expect("upsert allowed pc");
+    phone_state
+        .upsert_pc("pc-other".into(), "Other-PC".into(), &other_pub)
+        .expect("upsert other pc");
+    {
+        let mut vault = phone_state.open_unlocked_vault().expect("open vault");
+        vault
+            .add_entry(NewVaultEntry {
+                origin: "https://bank.example".to_string(),
+                allow_subdomains: false,
+                username: "primary".to_string(),
+                secret: "old-synth".to_string(),
+                totp_secret: None,
+            })
+            .expect("seed vault");
+    }
 
-    let pc_kp = StaticKeypair::generate().expect("pc kp");
-    let phone_kp = StaticKeypair::generate().expect("phone kp");
-    let pc_pub = *pc_kp.public_bytes();
-    let phone_pub = *phone_kp.public_bytes();
+    assert!(!phone_state.remote_save_enabled());
+    assert!(!phone_state.is_save_authorized(&allowed_pub));
+    assert!(!phone_state.is_save_authorized(&other_pub));
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let responder = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.expect("accept");
-        let mut transport = TcpFrameTransport::from_stream(socket);
-        assert_eq!(
-            transport.recv_demux().await.expect("demux"),
-            SessionKind::Save
-        );
-        let mut hs = NoiseHandshake::new_save_responder(&phone_kp, &pc_pub).expect("hs");
-        hs.read_message(&transport.recv_frame().await.expect("msg1"))
-            .expect("read msg1");
-        transport
-            .send_frame(&hs.write_message(b"").expect("msg2"))
-            .await
-            .expect("send msg2");
-        let mut noise = hs.into_transport().expect("transport");
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("bind"),
+            ui_bind_addr: "127.0.0.1:0".parse().expect("ui bind"),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: false,
+            auto_deny: false,
+        },
+    )
+    .await
+    .expect("start phone server");
+    let addr = server.listen_addr;
+    let ui_addr = server.ui_addr.expect("ui addr");
 
-        let quote_frame = transport.recv_frame().await.expect("quote");
-        let quote_cmd = SaveCommand::from_cbor(&noise.decrypt(&quote_frame).expect("dec quote"))
-            .expect("cbor quote");
-        let q_req_id = match quote_cmd {
-            SaveCommand::Quote { request_id, .. } => request_id,
-            _ => panic!("expected Quote"),
-        };
-        let q_reply = SaveReply::Quote {
-            request_id: q_req_id,
-            status: QuoteStatus::Ready,
-            operation_id: Some([9; 16]),
-            ttl_ms: Some(10_000),
-        };
-        transport
-            .send_frame(
-                &noise
-                    .encrypt(&q_reply.to_cbor().expect("cbor"))
-                    .expect("enc"),
-            )
-            .await
-            .expect("send quote reply");
+    // 1. Admission trace (real PhoneState + RunningPhoneServer + SaveCoordinator)
+    let mut adm_trace = CanonicalTrace::new(
+        "rust-feat08-save-admission",
+        "LocalPassPasswordSaveAdmission",
+        "FEAT-08-save-admission",
+    );
+    let mut adm_t = 1u64;
+    let mut push_adm = |action: &str,
+                        decision: Decision,
+                        peer_id: Option<&str>,
+                        p: Option<BTreeMap<String, Value>>| {
+        adm_trace.push_event(TraceEvent {
+            step: None,
+            action: action.to_string(),
+            decision,
+            logical_time: adm_t,
+            ids: peer_id.map(|id| TraceIds {
+                peer_id: Some(id.to_string()),
+                ..Default::default()
+            }),
+            params: p,
+            expected_state: None,
+            metadata: None,
+        });
+        adm_t += 1;
+    };
 
-        let cand_frame = transport.recv_frame().await.expect("cand");
-        let cand_cmd = SaveCommand::from_cbor(&noise.decrypt(&cand_frame).expect("dec cand"))
-            .expect("cbor cand");
-        let c_req_id = match cand_cmd {
-            SaveCommand::Password {
-                request_id,
-                operation_id,
-                ..
-            } if operation_id == [9; 16] => request_id,
-            _ => panic!("expected Password"),
-        };
-        let c_reply = SaveReply::Password {
-            request_id: c_req_id,
-            operation_id: [9; 16],
-            status: SaveStatus::Done,
-        };
-        transport
-            .send_frame(
-                &noise
-                    .encrypt(&c_reply.to_cbor().expect("cbor"))
-                    .expect("enc"),
-            )
-            .await
-            .expect("send cand reply");
-    });
-
-    let mut save_sess = SaveSession::quote(addr, &pc_kp, &phone_pub)
+    // Default disabled: quote from allowedCandidate is rejected before reading save frames.
+    assert!(SaveSession::quote(addr, &allowed_kp, &phone_pub)
         .await
-        .expect("quote");
-    let op_id = save_sess.operation_id();
-    let deadline = save_sess.expires();
-    let cmd = SaveCommand::Password {
+        .is_err());
+    push_adm(
+        "RemoteOffer",
+        Decision::Reject,
+        Some("allowedCandidate"),
+        params(&[("transport", json!("lan"))]),
+    );
+
+    // Explicit opt-in for pc-allowed only.
+    server
+        .set_remote_save_enabled(true)
+        .await
+        .expect("enable global save");
+    assert!(server
+        .set_peer_save_enabled("pc-allowed", true)
+        .await
+        .expect("enable pc-allowed"));
+    push_adm(
+        "GrantLocally",
+        Decision::Allow,
+        None,
+        params(&[
+            ("gate", json!(true)),
+            ("allowedPeers", json!(["allowedCandidate"])),
+        ]),
+    );
+
+    // Unselected paired peer pc-other is still rejected.
+    assert!(SaveSession::quote(addr, &other_kp, &phone_pub)
+        .await
+        .is_err());
+    push_adm(
+        "RemoteOffer",
+        Decision::Reject,
+        Some("otherPaired"),
+        params(&[("transport", json!("lan"))]),
+    );
+
+    // Authorized peer pc-allowed quotes and submits Op 1.
+    let mut save_sess1 = SaveSession::quote(addr, &allowed_kp, &phone_pub)
+        .await
+        .expect("quote op 1");
+    push_adm(
+        "RemoteOffer",
+        Decision::Allow,
+        Some("allowedCandidate"),
+        params(&[("transport", json!("lan"))]),
+    );
+
+    let op1_id = save_sess1.operation_id();
+    let deadline1 = save_sess1.expires();
+    let cmd1 = SaveCommand::Password {
         request_id: [0x44u8; 16],
         timestamp_ms: ReplayGuard::now_ms(),
-        operation_id: op_id,
+        operation_id: op1_id,
         origin: "https://bank.example".to_string(),
         top_level_origin: "https://bank.example".to_string(),
         mode: SaveMode::Replace,
         username: "primary".to_string(),
         new_password: "new-synth-value".to_string(),
     };
-    let status = save_sess
-        .send_candidate(cmd, deadline)
+    let status1 = save_sess1
+        .send_candidate(cmd1, deadline1)
         .await
-        .expect("send_candidate");
-    assert_eq!(status, SaveStatus::Done);
-    responder.await.expect("responder");
+        .expect("send_candidate op 1");
+    assert_eq!(status1, SaveStatus::Pending);
 
-    vault
-        .add_entry(NewVaultEntry {
-            origin: "https://bank.example".to_string(),
-            allow_subdomains: false,
-            username: "primary".to_string(),
-            secret: "new-synth-value".to_string(),
-            totp_secret: None,
-        })
-        .expect("commit save to vault");
+    // Approve Op 1 via real HTTP Approval Gate UI -> DONE in real Vault.
+    let html = http_ui_request(ui_addr, "GET", "/", "", "").await;
+    let csrf = html
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .expect("csrf")
+        .split('"')
+        .next()
+        .expect("csrf value");
+    let pending_json = http_ui_request(ui_addr, "GET", "/api/pending", "", "").await;
+    let pending_items: Value = serde_json::from_str(&pending_json).expect("pending json");
+    let approval_id = pending_items[0]["id"]
+        .as_str()
+        .expect("approval id")
+        .to_string();
+    let decide_body = json!({ "id": approval_id, "decision": "approve" }).to_string();
+    let decide_resp = http_ui_request(ui_addr, "POST", "/api/decide", &decide_body, csrf).await;
+    assert!(decide_resp.contains("true"));
 
-    // 1. Admission trace
-    let mut adm_trace = CanonicalTrace::new(
-        "rust-feat08-save-admission",
-        "LocalPassPasswordSaveAdmission",
-        "FEAT-08-save-admission",
+    let mut polled_status = SaveStatus::Pending;
+    for _ in 0..20 {
+        polled_status = save_sess1.status().await.expect("status op 1");
+        if polled_status != SaveStatus::Pending {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(polled_status, SaveStatus::Done);
+    drop(save_sess1);
+
+    {
+        let guard = server.state().lock().await;
+        assert_eq!(guard.vault_generation(), 1);
+        let vault = guard.open_unlocked_vault().expect("open vault");
+        let entries = vault.list_entries().expect("list entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].secret, "new-synth-value");
+        assert_eq!(
+            entries[0]
+                .password_history
+                .pinned
+                .as_ref()
+                .map(|h| h.password.as_str()),
+            Some("old-synth")
+        );
+    }
+
+    // Op 2: start a second interactive save ("second" / Create), then revoke peer mid-flight.
+    let mut save_sess2 = SaveSession::quote(addr, &allowed_kp, &phone_pub)
+        .await
+        .expect("quote op 2");
+    let op2_id = save_sess2.operation_id();
+    let deadline2 = save_sess2.expires();
+    let cmd2 = SaveCommand::Password {
+        request_id: [0x45u8; 16],
+        timestamp_ms: ReplayGuard::now_ms(),
+        operation_id: op2_id,
+        origin: "https://bank.example".to_string(),
+        top_level_origin: "https://bank.example".to_string(),
+        mode: SaveMode::Create,
+        username: "second".to_string(),
+        new_password: "revoked-synth-value".to_string(),
+    };
+    let status2 = save_sess2
+        .send_candidate(cmd2, deadline2)
+        .await
+        .expect("send_candidate op 2");
+    assert_eq!(status2, SaveStatus::Pending);
+    drop(save_sess2);
+
+    // Revoke peer -> immediately purges SaveCoordinator & ApprovalQueue UI.
+    assert!(server
+        .set_peer_save_enabled("pc-allowed", false)
+        .await
+        .expect("revoke pc-allowed"));
+    {
+        let coord = server.save_coordinator().lock().await;
+        assert_eq!(coord.quote_count(), 0);
+        assert_eq!(coord.pending_count(), 0);
+        assert_eq!(coord.receipt_count(), 0);
+    }
+    let ui_after_revoke: Value =
+        serde_json::from_str(&http_ui_request(ui_addr, "GET", "/api/pending", "", "").await)
+            .expect("pending after revoke");
+    assert!(ui_after_revoke.as_array().expect("arr").is_empty());
+    push_adm(
+        "GrantLocally",
+        Decision::Allow,
+        None,
+        params(&[("gate", json!(true)), ("allowedPeers", json!([]))]),
     );
-    adm_trace.push_event(TraceEvent {
-        step: None,
-        action: "GrantLocally".to_string(),
-        decision: Decision::Allow,
-        logical_time: 1,
-        ids: None,
-        params: params(&[
-            ("gate", json!(true)),
-            ("allowedPeers", json!(["allowedCandidate"])),
-        ]),
-        expected_state: None,
-        metadata: None,
-    });
-    adm_trace.push_event(TraceEvent {
-        step: None,
-        action: "RemoteOffer".to_string(),
-        decision: Decision::Allow,
-        logical_time: 2,
-        ids: Some(TraceIds {
-            peer_id: Some("allowedCandidate".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("transport", json!("lan"))]),
-        expected_state: None,
-        metadata: None,
-    });
+    assert!(SaveSession::quote(addr, &allowed_kp, &phone_pub)
+        .await
+        .is_err());
+    push_adm(
+        "RemoteOffer",
+        Decision::Reject,
+        Some("allowedCandidate"),
+        params(&[("transport", json!("lan"))]),
+    );
+
+    // Revoke global gate -> remains rejected.
+    server
+        .set_remote_save_enabled(false)
+        .await
+        .expect("disable global save");
+    push_adm(
+        "GrantLocally",
+        Decision::Allow,
+        None,
+        params(&[("gate", json!(false)), ("allowedPeers", json!([]))]),
+    );
+    assert!(SaveSession::quote(addr, &allowed_kp, &phone_pub)
+        .await
+        .is_err());
+    push_adm(
+        "RemoteOffer",
+        Decision::Reject,
+        Some("allowedCandidate"),
+        params(&[("transport", json!("lan"))]),
+    );
     emit_and_check_trace(&adm_trace);
+
+    // Vault was never modified by revoked Op 2.
+    {
+        let guard = server.state().lock().await;
+        assert_eq!(guard.vault_generation(), 1);
+        let vault = guard.open_unlocked_vault().expect("open vault");
+        assert_eq!(vault.list_entries().expect("list").len(), 1);
+    }
+    server.abort();
 
     // 2. Ingress trace
     let mut ing_trace = CanonicalTrace::new(
@@ -1350,7 +1498,7 @@ async fn feat08_password_save_cross_model_traces_conform() {
     });
     emit_and_check_trace(&ing_trace);
 
-    // 3. Review -> Commit -> Receipt trace
+    // 3. Review -> Commit -> Receipt (Op 1) & FailOrExpire on Revocation (Op 2)
     let mut save_trace = CanonicalTrace::new(
         "rust-feat08-save-commit",
         "LocalPassPasswordSave",
@@ -1431,6 +1579,55 @@ async fn feat08_password_save_cross_model_traces_conform() {
             }),
             params(&[("nextPhase", json!("reported"))]),
             state_map(&[("phase", json!("reported"))]),
+        ),
+        (
+            "Quote",
+            Decision::Allow,
+            7,
+            Some(TraceIds {
+                req_id: Some("2".to_string()),
+                ..Default::default()
+            }),
+            params(&[("channel", json!("pc"))]),
+            state_map(&[("phase", json!("quoted"))]),
+        ),
+        (
+            "Capture",
+            Decision::Allow,
+            8,
+            Some(TraceIds {
+                req_id: Some("2".to_string()),
+                account_id: Some("second".to_string()),
+                ..Default::default()
+            }),
+            params(&[
+                ("mode", json!("create")),
+                ("source", json!("verified")),
+                ("valueTag", json!("new2")),
+            ]),
+            state_map(&[("phase", json!("candidate"))]),
+        ),
+        (
+            "ConfirmServiceSuccess",
+            Decision::Accept,
+            9,
+            Some(TraceIds {
+                req_id: Some("2".to_string()),
+                ..Default::default()
+            }),
+            None,
+            state_map(&[("phase", json!("review"))]),
+        ),
+        (
+            "FailOrExpire",
+            Decision::Abort,
+            10,
+            Some(TraceIds {
+                req_id: Some("2".to_string()),
+                ..Default::default()
+            }),
+            None,
+            state_map(&[("phase", json!("failed")), ("head", json!(1))]),
         ),
     ] {
         save_trace.push_event(TraceEvent {

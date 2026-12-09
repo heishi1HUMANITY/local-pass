@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::time::{timeout, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::approval_ui::{
@@ -22,7 +22,8 @@ use crate::approval_ui::{
 };
 use crate::error::PhoneError;
 use crate::save::{
-    handle_admit_command, handle_control_command, handle_quote_command, SaveCoordinator,
+    cancel_ui_ids, handle_admit_command, handle_control_command, handle_quote_command,
+    SaveCoordinator,
 };
 use crate::state::PhoneState;
 
@@ -48,6 +49,8 @@ pub struct RunningPhoneServer {
     pub ui_addr: Option<SocketAddr>,
     state: Arc<Mutex<PhoneState>>,
     save_coordinator: Arc<Mutex<SaveCoordinator>>,
+    approval_mode: ApprovalMode,
+    policy_watch: watch::Sender<u64>,
     _mdns: Option<MdnsAdvertiser>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -59,6 +62,56 @@ impl RunningPhoneServer {
 
     pub fn save_coordinator(&self) -> &Arc<Mutex<SaveCoordinator>> {
         &self.save_coordinator
+    }
+
+    pub async fn set_remote_save_enabled(&self, enabled: bool) -> Result<(), PhoneError> {
+        let (res, cancel_ids) = {
+            let mut state = self.state.lock().await;
+            let mut coord = self.save_coordinator.lock().await;
+            let res = state.set_remote_save_enabled(enabled);
+            let cancel_ids = if !enabled {
+                coord.revoke_all()
+            } else {
+                Vec::new()
+            };
+            (res, cancel_ids)
+        };
+        if !enabled {
+            self.policy_watch.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        cancel_ui_ids(&self.approval_mode, cancel_ids).await;
+        res
+    }
+
+    pub async fn set_peer_save_enabled(
+        &self,
+        pc_id: &str,
+        enabled: bool,
+    ) -> Result<bool, PhoneError> {
+        let (res, cancel_ids, should_notify) = {
+            let mut state = self.state.lock().await;
+            let mut coord = self.save_coordinator.lock().await;
+            let pc_pub = state
+                .paired_pcs
+                .iter()
+                .find(|pc| pc.pc_id == pc_id)
+                .and_then(|pc| pc.pc_pub_bytes().ok());
+            let res = state.set_peer_save_enabled(pc_id, enabled);
+            let mut cancel_ids = Vec::new();
+            let mut should_notify = false;
+            if !enabled {
+                if let Some(owner) = pc_pub {
+                    cancel_ids = coord.revoke_peer(&owner);
+                    should_notify = true;
+                }
+            }
+            (res, cancel_ids, should_notify)
+        };
+        if should_notify {
+            self.policy_watch.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        cancel_ui_ids(&self.approval_mode, cancel_ids).await;
+        res
     }
 
     pub fn abort(self) {
@@ -96,6 +149,7 @@ pub async fn start_phone_server(
     let shared_state = Arc::new(Mutex::new(state));
     let replay_guard = Arc::new(Mutex::new(ReplayGuard::default()));
     let save_coordinator = Arc::new(Mutex::new(SaveCoordinator::new()));
+    let (policy_tx, _policy_rx) = watch::channel(0u64);
     let session_counter = Arc::new(AtomicU64::new(1));
     let allow_dev_localhost = config.allow_dev_localhost;
 
@@ -105,6 +159,8 @@ pub async fn start_phone_server(
 
     let state_for_loop = Arc::clone(&shared_state);
     let coord_for_loop = Arc::clone(&save_coordinator);
+    let mode_for_loop = approval_mode.clone();
+    let policy_for_loop = policy_tx.clone();
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -123,7 +179,8 @@ pub async fn start_phone_server(
                     let sc = Arc::clone(&coord_for_loop);
                     let sp = Arc::clone(&save_permits);
                     let sc_ctr = Arc::clone(&session_counter);
-                    let mode = approval_mode.clone();
+                    let mode = mode_for_loop.clone();
+                    let policy_rx = policy_for_loop.subscribe();
                     tokio::spawn(async move {
                         let _permit = permit;
                         if let Err(err) = handle_client_connection(
@@ -135,6 +192,7 @@ pub async fn start_phone_server(
                             sp,
                             sc_ctr,
                             mode,
+                            policy_rx,
                             allow_dev_localhost,
                         )
                         .await
@@ -156,6 +214,8 @@ pub async fn start_phone_server(
         ui_addr,
         state: shared_state,
         save_coordinator,
+        approval_mode,
+        policy_watch: policy_tx,
         _mdns: mdns,
         task,
     })
@@ -171,6 +231,7 @@ async fn handle_client_connection(
     save_permits: Arc<Semaphore>,
     session_counter: Arc<AtomicU64>,
     approval_mode: ApprovalMode,
+    policy_rx: watch::Receiver<u64>,
     allow_dev_localhost: bool,
 ) -> Result<(), PhoneError> {
     let _ = stream.set_nodelay(true);
@@ -262,6 +323,7 @@ async fn handle_client_connection(
                 &state,
                 &save_coordinator,
                 &approval_mode,
+                policy_rx,
             )
             .await
         }
@@ -313,6 +375,7 @@ async fn handle_save_session(
     state: &Arc<Mutex<PhoneState>>,
     save_coordinator: &Arc<Mutex<SaveCoordinator>>,
     approval_mode: &ApprovalMode,
+    policy_rx: watch::Receiver<u64>,
 ) -> Result<(), PhoneError> {
     let owner = session.remote_static();
 
@@ -330,6 +393,7 @@ async fn handle_save_session(
         state,
         save_coordinator,
         approval_mode,
+        policy_rx,
     )
     .await;
     save_coordinator.lock().await.end_session(session_id);
@@ -337,6 +401,41 @@ async fn handle_save_session(
     res
 }
 
+async fn recv_encrypted_until_revoked(
+    session: &mut NoiseSession,
+    deadline: Instant,
+    state: &Arc<Mutex<PhoneState>>,
+    owner: &[u8; 32],
+    policy_rx: &mut watch::Receiver<u64>,
+) -> Option<Result<Zeroizing<Vec<u8>>, PhoneError>> {
+    let recv_fut = session.recv_encrypted();
+    let sleep_fut = tokio::time::sleep_until(deadline);
+    tokio::pin!(recv_fut);
+    tokio::pin!(sleep_fut);
+
+    loop {
+        if !state.lock().await.is_save_authorized(owner) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            changed = policy_rx.changed() => {
+                if changed.is_err() || !state.lock().await.is_save_authorized(owner) {
+                    return None;
+                }
+            }
+            res = &mut recv_fut => {
+                if res.is_ok() && !state.lock().await.is_save_authorized(owner) {
+                    return None;
+                }
+                return Some(res.map_err(PhoneError::from));
+            }
+            _ = &mut sleep_fut => return None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_save_session_inner(
     session: &mut NoiseSession,
     session_id: u64,
@@ -345,11 +444,20 @@ async fn handle_save_session_inner(
     state: &Arc<Mutex<PhoneState>>,
     save_coordinator: &Arc<Mutex<SaveCoordinator>>,
     approval_mode: &ApprovalMode,
+    mut policy_rx: watch::Receiver<u64>,
 ) -> Result<(), PhoneError> {
-    let first_plain = match timeout(Duration::from_secs(10), session.recv_encrypted()).await {
-        Ok(Ok(plain)) => plain,
-        Ok(Err(err)) => return Err(err.into()),
-        Err(_) => return Ok(()),
+    let first_plain = match recv_encrypted_until_revoked(
+        session,
+        Instant::now() + Duration::from_secs(10),
+        state,
+        &owner,
+        &mut policy_rx,
+    )
+    .await
+    {
+        Some(Ok(plain)) => plain,
+        Some(Err(err)) => return Err(err),
+        None => return Ok(()),
     };
     let first_cmd = SaveCommand::from_cbor(&first_plain)?;
     drop(first_plain);
@@ -392,12 +500,17 @@ async fn handle_save_session_inner(
             let deadline = Instant::now() + Duration::from_millis(u64::from(ttl_ms));
             let mut candidate_sent = false;
             while Instant::now() < deadline {
-                if !state.lock().await.is_save_authorized(&owner) {
-                    break;
-                }
-                let next_plain = match timeout_at(deadline, session.recv_encrypted()).await {
-                    Ok(Ok(plain)) => plain,
-                    Ok(Err(_)) | Err(_) => break,
+                let next_plain = match recv_encrypted_until_revoked(
+                    session,
+                    deadline,
+                    state,
+                    &owner,
+                    &mut policy_rx,
+                )
+                .await
+                {
+                    Some(Ok(plain)) => plain,
+                    Some(Err(_)) | None => break,
                 };
                 let Ok(mut next_cmd) = SaveCommand::from_cbor(&next_plain) else {
                     break;

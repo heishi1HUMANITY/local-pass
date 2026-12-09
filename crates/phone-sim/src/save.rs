@@ -104,6 +104,18 @@ impl SaveCoordinator {
         }
     }
 
+    pub fn quote_count(&self) -> usize {
+        self.quotes.len()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn receipt_count(&self) -> usize {
+        self.receipts.len()
+    }
+
     pub fn mono_now_ms(&self) -> u64 {
         u64::try_from(self.mono_origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -622,7 +634,7 @@ impl SaveCoordinator {
     }
 }
 
-async fn cancel_ui_ids(approval_mode: &ApprovalMode, ids: Vec<String>) {
+pub(crate) async fn cancel_ui_ids(approval_mode: &ApprovalMode, ids: Vec<String>) {
     if let ApprovalMode::Interactive(queue) = approval_mode {
         for id in ids {
             queue.cancel(&id).await;
@@ -870,6 +882,12 @@ mod tests {
         let wall = ReplayGuard::now_ms();
         let mut mono = 1_000u64;
 
+        // Default disabled: quote_at must reject until explicitly opted in.
+        let (q0, _) = coord.quote_at(&state, owner, 0, [0; 16], wall, wall, mono);
+        assert!(q0.is_none());
+        state.set_remote_save_enabled(true).unwrap();
+        state.set_peer_save_enabled("pc-1", true).unwrap();
+
         // 1. Quote rate limit: 3 allowed in 60s window, 4th rejected
         let (q1, _) = coord.quote_at(&state, owner, 1, [1; 16], wall, wall, mono);
         let op1 = q1.unwrap().0;
@@ -939,6 +957,8 @@ mod tests {
         state
             .upsert_pc("pc-1".into(), "PC-1".into(), &owner)
             .unwrap();
+        state.set_remote_save_enabled(true).unwrap();
+        state.set_peer_save_enabled("pc-1", true).unwrap();
 
         let mut coord = SaveCoordinator::new();
         let queue = ApprovalQueue::new();
