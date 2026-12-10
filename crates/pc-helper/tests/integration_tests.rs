@@ -187,6 +187,83 @@ async fn fill_client_checks_ttl_and_request_id_echo() {
     assert!(!resp.ok);
 }
 
+#[tokio::test]
+async fn fill_client_propagates_received_at_ms_on_approved_outcome() {
+    let dir = TempDir::new().unwrap();
+    let svc =
+        PcHelperService::open(dir.path().to_path_buf(), false, PairingMode::InProcess).unwrap();
+
+    let phone_kp = StaticKeypair::generate().unwrap();
+    {
+        let mut store = svc.store().lock().await;
+        store
+            .upsert_device(localpass_pc_helper::keystore::PairedPhone::new(
+                "phone-fill-2".into(),
+                "MockPhone".into(),
+                phone_kp.public_bytes(),
+                None,
+            ))
+            .unwrap();
+    }
+    let pc_pub = { *svc.store().lock().await.pc_pub() };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let phone_kp_clone = phone_kp.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut transport = TcpFrameTransport::from_stream(stream);
+        assert_eq!(transport.recv_demux().await.unwrap(), SessionKind::Session);
+        let mut hs = NoiseHandshake::new_session_responder(&phone_kp_clone, &pc_pub).unwrap();
+        let m1 = transport.recv_frame().await.unwrap();
+        hs.read_message(&m1).unwrap();
+        let m2 = hs.write_message(b"").unwrap();
+        transport.send_frame(&m2).await.unwrap();
+        let mut noise = hs.into_transport().unwrap();
+
+        let req_ct = transport.recv_frame().await.unwrap();
+        let req = FillRequest::from_cbor(&noise.decrypt(&req_ct).unwrap()).unwrap();
+        let ok_resp = FillResponse {
+            msg_type: "fill_res".into(),
+            request_id: req.request_id,
+            status: FillStatus::Approved,
+            credential: Some(Credential {
+                username: "alice".into(),
+                secret: "hunter2".into(),
+                max_use_ttl_ms: 4_500,
+            }),
+            error: None,
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&ok_resp, &mut cbor).unwrap();
+        let ct = noise.encrypt(&cbor).unwrap();
+        transport.send_frame(&ct).await.unwrap();
+    });
+
+    let before_ms = localpass_core::ReplayGuard::now_ms();
+    let resp = svc
+        .handle_request(NativeRequest::Fill {
+            origin: "https://example.com".into(),
+            top_level_origin: "https://example.com".into(),
+            action: localpass_core::FillAction::Login,
+            phone_id: Some("phone-fill-2".into()),
+            endpoint: Some(addr),
+            timeout_ms: Some(5000),
+        })
+        .await;
+    let after_ms = localpass_core::ReplayGuard::now_ms();
+    assert!(resp.ok);
+    assert_eq!(resp.data["status"], "APPROVED");
+    assert_eq!(resp.data["max_use_ttl_ms"], 4_500);
+    let received_at_ms = resp.data["received_at_ms"]
+        .as_u64()
+        .expect("received_at_ms");
+    assert!(received_at_ms > 0);
+    assert!(received_at_ms >= before_ms.saturating_sub(50));
+    assert!(received_at_ms <= after_ms);
+}
+
 #[test]
 fn print_manifest_contains_expected_fields() {
     let manifest = build_native_manifest(

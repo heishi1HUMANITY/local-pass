@@ -2,7 +2,8 @@ import {
   extractCanonicalOrigin,
   validateFrameOrigin,
 } from "./shared/origin.js";
-import { getWasmBindings } from "./shared/wasm-runtime.js";
+import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
+import { getWasmBindings, isWasmReady } from "./shared/wasm-runtime.js";
 import {
   type ActiveTabOriginInfo,
   type BackgroundRequest,
@@ -23,9 +24,31 @@ import {
   type WaitPairData,
 } from "./shared/protocol.js";
 
+const DEFAULT_FILL_TIMEOUT_MS = 30_000;
+const MAX_IPC_CLOCK_SKEW_MS = 50;
+const MAX_REQUEST_TOKEN_LEN = 128;
+
 export interface TabInfo {
   id?: number;
   url?: string;
+  active?: boolean;
+  windowId?: number;
+}
+
+export interface WindowInfo {
+  id?: number;
+  focused?: boolean;
+}
+
+export interface FrameInfo {
+  url?: string;
+  documentId?: string;
+}
+
+export interface TabUpdateChangeInfo {
+  status?: string;
+  url?: string;
+  discarded?: boolean;
 }
 
 export interface MessageSenderInfo {
@@ -33,6 +56,7 @@ export interface MessageSenderInfo {
   isPopupContext: boolean;
   tab?: TabInfo;
   frameId?: number;
+  documentId?: string;
   origin?: string;
   url?: string;
 }
@@ -44,21 +68,207 @@ export interface BackgroundDeps {
   ) => Promise<NativeResponse<T>>;
   queryActiveTab: () => Promise<TabInfo | null>;
   getTab: (tabId: number) => Promise<TabInfo | null>;
+  getWindow?: (windowId: number) => Promise<WindowInfo | null>;
+  getFrame?: (tabId: number, frameId: number) => Promise<FrameInfo | null | undefined>;
   sendTabMessage: (
     tabId: number,
     message: InjectCredentialsMessage,
-    options: { frameId: number }
+    options: { frameId: number; documentId?: string }
   ) => Promise<InjectCredentialsAck | undefined>;
   now?: () => number;
+  fillTimeoutMs?: number;
+}
+
+type FillCancelCode = "CANCELLED" | "EXPIRED" | "TAB_CLOSED" | "TARGET_CHANGED";
+
+interface ActiveFillRequest {
+  readonly reqId: number;
+  phase: "preflight" | "requested" | "received";
+  targetTabId: number | null;
+  targetWindowId: number | undefined;
+  targetFrameId: number;
+  targetDocumentId: string | undefined;
+  origin: string | null;
+  allowDevLocalhost: boolean;
+  readonly startedAtMs: number;
+  readonly deadlineMs: number;
+  cancelled: boolean;
+  cancelCode: FillCancelCode | null;
+  cancelReason: string | null;
+  deadlineTimer: TimerHandle | null;
+  readonly cancelPromise: Promise<void>;
+  readonly resolveCancel: () => void;
 }
 
 export class BackgroundController {
   private readonly deps: BackgroundDeps;
   private readonly now: () => number;
+  private readonly fillTimeoutMs: number;
+  private readonly enableWallClockTimer: boolean;
+  private nextReqId = 1;
+  private activeFill: ActiveFillRequest | null = null;
 
   constructor(deps: BackgroundDeps) {
     this.deps = deps;
     this.now = deps.now ?? (() => Date.now());
+    const rawTimeout = deps.fillTimeoutMs ?? DEFAULT_FILL_TIMEOUT_MS;
+    this.fillTimeoutMs = Number.isFinite(rawTimeout)
+      ? Math.min(60_000, Math.max(1_000, Math.trunc(rawTimeout)))
+      : DEFAULT_FILL_TIMEOUT_MS;
+    this.enableWallClockTimer = deps.now === undefined;
+  }
+
+  public getActiveFillId(): number {
+    return this.activeFill?.reqId ?? 0;
+  }
+
+  public cancelActiveFill(
+    reason = "Fill request cancelled.",
+    errorCode: FillCancelCode = "CANCELLED"
+  ): boolean {
+    const active = this.activeFill;
+    if (!active) return false;
+    active.deadlineTimer?.cancel();
+    active.deadlineTimer = null;
+    active.cancelled = true;
+    active.cancelCode = errorCode;
+    active.cancelReason = reason;
+    this.activeFill = null;
+    active.resolveCancel();
+    return true;
+  }
+
+  public expireActiveFillIfDue(): boolean {
+    const active = this.activeFill;
+    if (!active || (active.phase !== "preflight" && active.phase !== "requested")) {
+      return false;
+    }
+    const currentNow = this.now();
+    if (currentNow >= active.deadlineMs || currentNow < active.startedAtMs) {
+      return this.cancelActiveFill("Fill request timed out.", "EXPIRED");
+    }
+    return false;
+  }
+
+  public onTabRemoved(tabId: number): void {
+    const active = this.activeFill;
+    if (!active) return;
+    if (active.targetTabId === null || active.targetTabId === tabId) {
+      this.cancelActiveFill("Target tab was closed.", "TAB_CLOSED");
+    }
+  }
+
+  public onTabActivated(tabId: number): void {
+    const active = this.activeFill;
+    if (!active) return;
+    if (active.targetTabId === null || active.targetTabId !== tabId) {
+      this.cancelActiveFill("Active tab changed before credential delivery.", "TARGET_CHANGED");
+    }
+  }
+
+  public onWindowFocusChanged(windowId: number): void {
+    const active = this.activeFill;
+    if (!active) return;
+    if (
+      active.targetTabId === null ||
+      windowId < 0 ||
+      (active.targetWindowId !== undefined && windowId !== active.targetWindowId)
+    ) {
+      this.cancelActiveFill("Browser focus changed before credential delivery.", "TARGET_CHANGED");
+    }
+  }
+
+  public onFrameNavigated(tabId: number, frameId: number): void {
+    const active = this.activeFill;
+    if (!active) return;
+    if (
+      active.targetTabId === null ||
+      (active.targetTabId === tabId && (frameId === 0 || frameId === active.targetFrameId))
+    ) {
+      this.cancelActiveFill("Target frame navigated before credential delivery.", "TARGET_CHANGED");
+    }
+  }
+
+  public onTabUpdated(tabId: number, changeInfo: TabUpdateChangeInfo): void {
+    const active = this.activeFill;
+    if (!active) return;
+    const isNavOrDiscard =
+      changeInfo.status === "loading" ||
+      changeInfo.discarded === true ||
+      typeof changeInfo.url === "string";
+    if (!isNavOrDiscard) return;
+
+    if (active.targetTabId === null) {
+      this.cancelActiveFill("Target tab navigated before credential delivery.", "TARGET_CHANGED");
+      return;
+    }
+    if (active.targetTabId !== tabId) return;
+
+    if (changeInfo.status === "loading" || changeInfo.discarded === true) {
+      this.cancelActiveFill("Target tab navigated before credential delivery.", "TARGET_CHANGED");
+      return;
+    }
+
+    if (typeof changeInfo.url === "string" && active.origin !== null && isWasmReady()) {
+      const parsed = extractCanonicalOrigin(changeInfo.url, {
+        allowDevLocalhost: active.allowDevLocalhost,
+      });
+      if (!parsed.ok || parsed.origin !== active.origin) {
+        this.cancelActiveFill("Tab navigated to a different origin before delivery.", "TARGET_CHANGED");
+      }
+    }
+  }
+
+  private createActiveFill(params: {
+    targetTabId: number | null;
+    targetWindowId: number | undefined;
+    targetFrameId: number;
+    targetDocumentId: string | undefined;
+  }): ActiveFillRequest {
+    let resolveCancel!: () => void;
+    const cancelPromise = new Promise<void>((resolve) => {
+      resolveCancel = resolve;
+    });
+    const startedAtMs = this.now();
+    const deadlineMs = startedAtMs + this.fillTimeoutMs;
+    const req: ActiveFillRequest = {
+      reqId: this.nextReqId++,
+      phase: "preflight",
+      targetTabId: params.targetTabId,
+      targetWindowId: params.targetWindowId,
+      targetFrameId: params.targetFrameId,
+      targetDocumentId: params.targetDocumentId,
+      origin: null,
+      allowDevLocalhost: false,
+      startedAtMs,
+      deadlineMs,
+      cancelled: false,
+      cancelCode: null,
+      cancelReason: null,
+      deadlineTimer: null,
+      cancelPromise,
+      resolveCancel,
+    };
+    if (this.enableWallClockTimer) {
+      req.deadlineTimer = scheduleDeadline(() => {
+        if (this.activeFill === req && (req.phase === "preflight" || req.phase === "requested")) {
+          this.cancelActiveFill("Fill request timed out.", "EXPIRED");
+        }
+      }, deadlineMs);
+    }
+    return req;
+  }
+
+  private isRequestStillActive(req: ActiveFillRequest): boolean {
+    return this.activeFill === req && !req.cancelled;
+  }
+
+  private cancelledResponse(req: ActiveFillRequest): BackgroundResponse<{ filledFields: number; origin: string }> {
+    return {
+      ok: false,
+      errorCode: req.cancelCode ?? "CANCELLED",
+      error: req.cancelReason ?? "Fill request was cancelled.",
+    };
   }
 
   private async localhostEnabled(url: string | undefined): Promise<boolean> {
@@ -71,6 +281,34 @@ export class BackgroundController {
     message: BackgroundRequest,
     sender: MessageSenderInfo
   ): Promise<BackgroundResponse> {
+    if (message.type === "LOCALPASS_CANCEL_FILL") {
+      if (sender.isPopupContext !== true && sender.tab?.id == null) {
+        return {
+          ok: false,
+          errorCode: "FORBIDDEN_SENDER",
+          error: "Cancel request requires an extension popup or tab sender.",
+        };
+      }
+      if (sender.isPopupContext === true) {
+        const cancelled = this.cancelActiveFill("Fill request cancelled.", "CANCELLED");
+        return { ok: true, data: { cancelled } };
+      }
+      const active = this.activeFill;
+      if (!active) {
+        return { ok: true, data: { cancelled: false } };
+      }
+      const senderFrameId = typeof sender.frameId === "number" ? sender.frameId : 0;
+      if (active.targetTabId !== sender.tab?.id || active.targetFrameId !== senderFrameId) {
+        return {
+          ok: false,
+          errorCode: "FORBIDDEN_SENDER",
+          error: "Cannot cancel another frame's fill request.",
+        };
+      }
+      const cancelled = this.cancelActiveFill("Fill request cancelled by page.", "CANCELLED");
+      return { ok: true, data: { cancelled } };
+    }
+
     if (message.type === "LOCALPASS_REQUEST_FILL" ? sender.tab?.id == null : sender.isPopupContext !== true) {
       return {
         ok: false,
@@ -135,7 +373,8 @@ export class BackgroundController {
         return this.handleContentFillRequest(
           sender,
           message.action ?? "login",
-          message.phoneId
+          message.phoneId,
+          message.requestToken
         );
 
       case "LOCALPASS_FILL_ACTIVE_TAB":
@@ -234,8 +473,30 @@ export class BackgroundController {
   private async handleContentFillRequest(
     sender: MessageSenderInfo,
     action: FillAction,
-    phoneId?: string
+    phoneId?: string,
+    requestToken?: string
   ): Promise<BackgroundResponse<{ filledFields: number; origin: string }>> {
+    if (this.activeFill !== null) {
+      return {
+        ok: false,
+        errorCode: "FILL_IN_PROGRESS",
+        error: "Another autofill request is already in progress.",
+      };
+    }
+
+    if (
+      requestToken !== undefined &&
+      (typeof requestToken !== "string" ||
+        requestToken.length === 0 ||
+        requestToken.length > MAX_REQUEST_TOKEN_LEN)
+    ) {
+      return {
+        ok: false,
+        errorCode: "INVALID_REQUEST",
+        error: "Invalid fill request token.",
+      };
+    }
+
     const tabId = sender.tab?.id;
     const topLevelUrl = sender.tab?.url;
     if (typeof tabId !== "number" || typeof topLevelUrl !== "string") {
@@ -246,100 +507,279 @@ export class BackgroundController {
       };
     }
 
-    // Derive frame origin strictly from trusted browser sender metadata (never message payload).
-    const trustedFrameUrlOrOrigin =
-      typeof sender.origin === "string" && sender.origin.length > 0
-        ? sender.origin
-        : sender.url;
-
-    const frameCheck = validateFrameOrigin({
-      frameUrlOrOrigin: trustedFrameUrlOrOrigin,
-      topLevelUrlOrOrigin: topLevelUrl,
-      allowDevLocalhost: await this.localhostEnabled(topLevelUrl),
-    });
-
-    if (!frameCheck.ok) {
+    if (sender.tab?.active === false) {
       return {
         ok: false,
-        errorCode: frameCheck.errorCode,
-        error: frameCheck.error,
+        errorCode: "TAB_INACTIVE",
+        error: "Fill request must originate from an active tab.",
       };
     }
 
     const targetFrameId = typeof sender.frameId === "number" ? sender.frameId : 0;
-
-    return this.executeFill({
+    const req = this.createActiveFill({
       targetTabId: tabId,
+      targetWindowId: sender.tab?.windowId,
       targetFrameId,
-      origin: frameCheck.origin,
-      topLevelOrigin: frameCheck.topLevelOrigin,
-      action,
-      phoneId,
+      targetDocumentId: sender.documentId,
     });
+    this.activeFill = req;
+
+    try {
+      const allowLocalhost = await this.localhostEnabled(topLevelUrl);
+      if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+
+      // Derive frame origin strictly from trusted browser sender metadata (never message payload).
+      const trustedFrameUrlOrOrigin =
+        typeof sender.origin === "string" && sender.origin.length > 0
+          ? sender.origin
+          : sender.url;
+
+      const frameCheck = validateFrameOrigin({
+        frameUrlOrOrigin: trustedFrameUrlOrOrigin,
+        topLevelUrlOrOrigin: topLevelUrl,
+        allowDevLocalhost: allowLocalhost,
+      });
+
+      if (!frameCheck.ok) {
+        return {
+          ok: false,
+          errorCode: frameCheck.errorCode,
+          error: frameCheck.error,
+        };
+      }
+
+      req.allowDevLocalhost = allowLocalhost;
+      req.origin = frameCheck.origin;
+
+      if (req.targetWindowId !== undefined && this.deps.getWindow) {
+        const browserWin = await this.deps.getWindow(req.targetWindowId);
+        if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+        if (!browserWin || browserWin.focused === false) {
+          return {
+            ok: false,
+            errorCode: "WINDOW_UNFOCUSED",
+            error: "Browser focus is not on the target tab.",
+          };
+        }
+      }
+
+      if (req.targetDocumentId === undefined && this.deps.getFrame) {
+        const frame = await this.deps.getFrame(tabId, targetFrameId);
+        if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+        if (frame === null) {
+          return {
+            ok: false,
+            errorCode: "FRAME_CHANGED",
+            error: "Target frame is no longer available.",
+          };
+        }
+        if (frame !== undefined) {
+          if (frame.url !== undefined) {
+            const liveFrameCheck = validateFrameOrigin({
+              frameUrlOrOrigin: frame.url,
+              topLevelUrlOrOrigin: topLevelUrl,
+              allowDevLocalhost: allowLocalhost,
+            });
+            if (!liveFrameCheck.ok || liveFrameCheck.origin !== frameCheck.origin) {
+              return {
+                ok: false,
+                errorCode: "ORIGIN_MISMATCH",
+                error: "Target frame origin changed before fill request started.",
+              };
+            }
+          }
+          req.targetDocumentId = frame.documentId;
+        }
+      }
+
+      return await this.executeFill(req, {
+        targetTabId: tabId,
+        targetFrameId,
+        origin: frameCheck.origin,
+        topLevelOrigin: frameCheck.topLevelOrigin,
+        action,
+        phoneId,
+        requestToken,
+      });
+    } finally {
+      req.deadlineTimer?.cancel();
+      req.deadlineTimer = null;
+      if (this.activeFill === req) {
+        this.activeFill = null;
+      }
+    }
   }
 
   private async handlePopupFillRequest(
     action: FillAction,
     phoneId?: string
   ): Promise<BackgroundResponse<{ filledFields: number; origin: string }>> {
-    const tab = await this.deps.queryActiveTab();
-    if (!tab || typeof tab.id !== "number" || typeof tab.url !== "string") {
+    if (this.activeFill !== null) {
       return {
         ok: false,
-        errorCode: "NO_ACTIVE_TAB",
-        error: "No active tab URL available to fill.",
+        errorCode: "FILL_IN_PROGRESS",
+        error: "Another autofill request is already in progress.",
       };
     }
 
-    const originCheck = extractCanonicalOrigin(tab.url, {
-      allowDevLocalhost: await this.localhostEnabled(tab.url),
-    });
-    if (!originCheck.ok) {
-      return {
-        ok: false,
-        errorCode: originCheck.errorCode,
-        error: originCheck.error,
-      };
-    }
-
-    return this.executeFill({
-      targetTabId: tab.id,
+    const req = this.createActiveFill({
+      targetTabId: null,
+      targetWindowId: undefined,
       targetFrameId: 0,
-      origin: originCheck.origin,
-      topLevelOrigin: originCheck.origin,
-      action,
-      phoneId,
+      targetDocumentId: undefined,
     });
+    this.activeFill = req;
+
+    try {
+      const tab = await this.deps.queryActiveTab();
+      if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+      if (!tab || typeof tab.id !== "number" || typeof tab.url !== "string") {
+        return {
+          ok: false,
+          errorCode: "NO_ACTIVE_TAB",
+          error: "No active tab URL available to fill.",
+        };
+      }
+      if (tab.active === false) {
+        return {
+          ok: false,
+          errorCode: "TAB_INACTIVE",
+          error: "Target tab is not active.",
+        };
+      }
+
+      // Bind tab and browser-container IDs immediately so unrelated tab updates cannot cancel preflight.
+      req.targetTabId = tab.id;
+      req.targetWindowId = tab.windowId;
+
+      const allowLocalhost = await this.localhostEnabled(tab.url);
+      if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+
+      const originCheck = extractCanonicalOrigin(tab.url, {
+        allowDevLocalhost: allowLocalhost,
+      });
+      if (!originCheck.ok) {
+        return {
+          ok: false,
+          errorCode: originCheck.errorCode,
+          error: originCheck.error,
+        };
+      }
+
+      req.allowDevLocalhost = allowLocalhost;
+      req.origin = originCheck.origin;
+
+      if (tab.windowId !== undefined && this.deps.getWindow) {
+        const browserWin = await this.deps.getWindow(tab.windowId);
+        if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+        if (!browserWin || browserWin.focused === false) {
+          return {
+            ok: false,
+            errorCode: "WINDOW_UNFOCUSED",
+            error: "Browser focus is not on the target tab.",
+          };
+        }
+      }
+
+      if (this.deps.getFrame) {
+        const frame = await this.deps.getFrame(tab.id, 0);
+        if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+        if (frame === null) {
+          return {
+            ok: false,
+            errorCode: "FRAME_CHANGED",
+            error: "Target frame is no longer available.",
+          };
+        }
+        if (frame !== undefined) {
+          if (frame.url !== undefined) {
+            const frameOriginCheck = extractCanonicalOrigin(frame.url, {
+              allowDevLocalhost: allowLocalhost,
+            });
+            if (!frameOriginCheck.ok || frameOriginCheck.origin !== originCheck.origin) {
+              return {
+                ok: false,
+                errorCode: "ORIGIN_MISMATCH",
+                error: "Top-level frame origin changed before fill request started.",
+              };
+            }
+          }
+          req.targetDocumentId = frame.documentId;
+        }
+      }
+
+      return await this.executeFill(req, {
+        targetTabId: tab.id,
+        targetFrameId: 0,
+        origin: originCheck.origin,
+        topLevelOrigin: originCheck.origin,
+        action,
+        phoneId,
+      });
+    } finally {
+      req.deadlineTimer?.cancel();
+      req.deadlineTimer = null;
+      if (this.activeFill === req) {
+        this.activeFill = null;
+      }
+    }
   }
 
-  private async executeFill(params: {
-    targetTabId: number;
-    targetFrameId: number;
-    origin: string;
-    topLevelOrigin: string;
-    action: FillAction;
-    phoneId?: string;
-  }): Promise<BackgroundResponse<{ filledFields: number; origin: string }>> {
-    let nativeRes: NativeResponse<FillData>;
-    try {
-      nativeRes = await this.deps.sendNativeMessage<FillData>(NATIVE_HOST_NAME, {
-        cmd: "fill",
-        origin: params.origin,
-        top_level_origin: params.topLevelOrigin,
-        action: params.action,
-        ...(params.phoneId ? { phone_id: params.phoneId } : {}),
-      });
-    } catch (err) {
+  private async executeFill(
+    req: ActiveFillRequest,
+    params: {
+      targetTabId: number;
+      targetFrameId: number;
+      origin: string;
+      topLevelOrigin: string;
+      action: FillAction;
+      phoneId?: string;
+      requestToken?: string;
+    }
+  ): Promise<BackgroundResponse<{ filledFields: number; origin: string }>> {
+    req.phase = "requested";
+
+    const nativePromise = this.deps.sendNativeMessage<FillData>(NATIVE_HOST_NAME, {
+      cmd: "fill",
+      origin: params.origin,
+      top_level_origin: params.topLevelOrigin,
+      action: params.action,
+      ...(params.phoneId ? { phone_id: params.phoneId } : {}),
+    });
+
+    const raceResult = await Promise.race([
+      nativePromise.then(
+        (res) => ({ kind: "native" as const, res }),
+        (err: unknown) => ({ kind: "error" as const, err })
+      ),
+      req.cancelPromise.then(() => ({ kind: "cancelled" as const })),
+    ]);
+
+    if (raceResult.kind === "cancelled" || !this.isRequestStillActive(req)) {
+      void nativePromise.then(
+        (late) => {
+          if (late?.data) {
+            late.data.secret = "";
+            late.data.username = "";
+          }
+        },
+        () => undefined
+      );
+      return this.cancelledResponse(req);
+    }
+
+    if (raceResult.kind === "error") {
       return {
         ok: false,
         errorCode: "NATIVE_DISCONNECTED",
         error:
-          err instanceof Error
-            ? err.message
+          raceResult.err instanceof Error
+            ? raceResult.err.message
             : "Failed to communicate with native helper.",
       };
     }
 
+    const nativeRes = raceResult.res;
     if (!nativeRes || typeof nativeRes !== "object") {
       return {
         ok: false,
@@ -348,19 +788,37 @@ export class BackgroundController {
       };
     }
 
-    if (!nativeRes.ok || !nativeRes.data) {
-      return {
-        ok: false,
-        errorCode: nativeRes.data?.status ?? "NATIVE_ERROR",
-        error: nativeRes.error ?? "Fill request failed.",
-      };
-    }
-
     const fillData = nativeRes.data;
-    let secret = typeof fillData.secret === "string" ? fillData.secret : "";
-    let username = typeof fillData.username === "string" ? fillData.username : "";
+    let secret = typeof fillData?.secret === "string" ? fillData.secret : "";
+    let username = typeof fillData?.username === "string" ? fillData.username : "";
 
     try {
+      if (!this.isRequestStillActive(req)) {
+        return this.cancelledResponse(req);
+      }
+
+      const responseNow = this.now();
+      if (responseNow < req.startedAtMs || responseNow >= req.deadlineMs) {
+        return {
+          ok: false,
+          errorCode: "EXPIRED",
+          error: "Fill request timed out before response arrived.",
+        };
+      }
+
+      // Cancel request deadline timer once response is accepted; max_use_ttl_ms governs delivery.
+      req.phase = "received";
+      req.deadlineTimer?.cancel();
+      req.deadlineTimer = null;
+
+      if (!nativeRes.ok || !fillData) {
+        return {
+          ok: false,
+          errorCode: fillData?.status ?? "NATIVE_ERROR",
+          error: nativeRes.error ?? "Fill request failed.",
+        };
+      }
+
       if (fillData.status !== "APPROVED") {
         return {
           ok: false,
@@ -396,10 +854,46 @@ export class BackgroundController {
         };
       }
 
-      const issuedAtMs = this.now();
+      let issuedAtMs: number;
+      if (fillData.received_at_ms !== undefined) {
+        if (
+          typeof fillData.received_at_ms !== "number" ||
+          !Number.isSafeInteger(fillData.received_at_ms) ||
+          fillData.received_at_ms <= 0
+        ) {
+          return {
+            ok: false,
+            errorCode: "INVALID_TTL",
+            error: "Native helper returned invalid received_at_ms.",
+          };
+        }
+        if (fillData.received_at_ms <= responseNow) {
+          if (responseNow - fillData.received_at_ms > fillData.max_use_ttl_ms) {
+            return {
+              ok: false,
+              errorCode: "EXPIRED",
+              error: "Credential max_use_ttl_ms elapsed after helper receipt.",
+            };
+          }
+          issuedAtMs = fillData.received_at_ms;
+        } else {
+          const leadMs = fillData.received_at_ms - responseNow;
+          if (leadMs > MAX_IPC_CLOCK_SKEW_MS) {
+            return {
+              ok: false,
+              errorCode: "EXPIRED",
+              error: "Clock rollback detected between helper receipt and extension.",
+            };
+          }
+          issuedAtMs = responseNow;
+        }
+      } else {
+        issuedAtMs = responseNow;
+      }
 
-      // Re-check current tab URL right before delivering secret to target tabId/frameId.
+      // Re-check current tab, focus, and frame right before delivering secret to target.
       const currentTab = await this.deps.getTab(params.targetTabId);
+      if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
       if (!currentTab || typeof currentTab.url !== "string") {
         return {
           ok: false,
@@ -407,9 +901,29 @@ export class BackgroundController {
           error: "Target tab is no longer available.",
         };
       }
+      if (currentTab.active === false) {
+        return {
+          ok: false,
+          errorCode: "TAB_INACTIVE",
+          error: "Target tab became inactive before credential delivery.",
+        };
+      }
+      if (
+        req.targetWindowId !== undefined &&
+        currentTab.windowId !== undefined &&
+        currentTab.windowId !== req.targetWindowId
+      ) {
+        return {
+          ok: false,
+          errorCode: "TARGET_CHANGED",
+          error: "Target tab moved to another browser container before delivery.",
+        };
+      }
 
+      const allowLocalhost = await this.localhostEnabled(currentTab.url);
+      if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
       const currentOriginCheck = extractCanonicalOrigin(currentTab.url, {
-        allowDevLocalhost: await this.localhostEnabled(currentTab.url),
+        allowDevLocalhost: allowLocalhost,
       });
       if (!currentOriginCheck.ok || currentOriginCheck.origin !== params.origin) {
         return {
@@ -419,7 +933,65 @@ export class BackgroundController {
         };
       }
 
-      if (this.now() - issuedAtMs > fillData.max_use_ttl_ms) {
+      const targetWinId = currentTab.windowId ?? req.targetWindowId;
+      if (this.deps.getWindow && targetWinId !== undefined) {
+        const currentWin = await this.deps.getWindow(targetWinId);
+        if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+        if (!currentWin || currentWin.focused === false) {
+          return {
+            ok: false,
+            errorCode: "WINDOW_UNFOCUSED",
+            error: "Browser focus changed before credential delivery.",
+          };
+        }
+      }
+
+      if (this.deps.getFrame) {
+        const currentFrame = await this.deps.getFrame(params.targetTabId, params.targetFrameId);
+        if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+        if (currentFrame === null) {
+          return {
+            ok: false,
+            errorCode: "FRAME_CHANGED",
+            error: "Target frame was removed before credential delivery.",
+          };
+        }
+        if (currentFrame !== undefined) {
+          if (
+            req.targetDocumentId &&
+            currentFrame.documentId &&
+            currentFrame.documentId !== req.targetDocumentId
+          ) {
+            return {
+              ok: false,
+              errorCode: "FRAME_CHANGED",
+              error: "Target frame navigated before credential delivery.",
+            };
+          }
+          if (currentFrame.url !== undefined) {
+            const currentFrameCheck = validateFrameOrigin({
+              frameUrlOrOrigin: currentFrame.url,
+              topLevelUrlOrOrigin: currentTab.url,
+              allowDevLocalhost: allowLocalhost,
+            });
+            if (!currentFrameCheck.ok || currentFrameCheck.origin !== params.origin) {
+              return {
+                ok: false,
+                errorCode: "ORIGIN_MISMATCH",
+                error: "Target frame origin changed before credential delivery.",
+              };
+            }
+          }
+        }
+      }
+
+      const preDeliverNow = this.now();
+      if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+      if (
+        preDeliverNow < responseNow ||
+        preDeliverNow < issuedAtMs ||
+        preDeliverNow - issuedAtMs > fillData.max_use_ttl_ms
+      ) {
         return {
           ok: false,
           errorCode: "EXPIRED",
@@ -435,13 +1007,17 @@ export class BackgroundController {
         maxUseTtlMs: fillData.max_use_ttl_ms,
         issuedAtMs,
         expectedOrigin: params.origin,
+        ...(params.requestToken ? { requestToken: params.requestToken } : {}),
       };
 
       try {
         const ack = await this.deps.sendTabMessage(
           params.targetTabId,
           injectMsg,
-          { frameId: params.targetFrameId }
+          {
+            frameId: params.targetFrameId,
+            ...(req.targetDocumentId ? { documentId: req.targetDocumentId } : {}),
+          }
         );
         if (!ack || !ack.ok) {
           return {
@@ -456,6 +1032,15 @@ export class BackgroundController {
             filledFields: ack.filledFields,
             origin: params.origin,
           },
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: req.targetDocumentId ? "FRAME_CHANGED" : "INJECT_FAILED",
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to deliver credential to target frame.",
         };
       } finally {
         injectMsg.secret = "";

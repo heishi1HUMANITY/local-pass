@@ -178,6 +178,7 @@ export interface InjectParams {
   currentOrigin: string;
   message: InjectCredentialsMessage;
   preferredPasswordInput?: HTMLInputElement | null;
+  strictTargetBinding?: boolean;
   now?: () => number;
   ctx?: InputSetterContext;
 }
@@ -205,16 +206,32 @@ export function injectCredentialsIntoDom(
       };
     }
 
+    const currentTime = now();
     if (
       typeof message.maxUseTtlMs !== "number" ||
-      message.maxUseTtlMs <= 0 ||
+      !Number.isInteger(message.maxUseTtlMs) ||
+      message.maxUseTtlMs < 1 ||
       message.maxUseTtlMs > MAX_USE_TTL_MS ||
-      now() - message.issuedAtMs > message.maxUseTtlMs
+      typeof message.issuedAtMs !== "number" ||
+      !(
+        Number.isFinite(message.issuedAtMs) &&
+        Number.isFinite(currentTime) &&
+        currentTime >= message.issuedAtMs &&
+        currentTime - message.issuedAtMs <= message.maxUseTtlMs
+      )
     ) {
       return {
         ok: false,
         filledFields: 0,
         error: "Credential TTL expired before DOM injection.",
+      };
+    }
+
+    if (params.strictTargetBinding === true && params.preferredPasswordInput == null) {
+      return {
+        ok: false,
+        filledFields: 0,
+        error: "Bound password input is no longer active.",
       };
     }
 
@@ -228,11 +245,35 @@ export function injectCredentialsIntoDom(
     }
 
     const passwordInputs = findPasswordInputs(params.doc);
-    const targetPassword =
-      params.preferredPasswordInput &&
-      passwordInputs.includes(params.preferredPasswordInput)
-        ? params.preferredPasswordInput
-        : passwordInputs[0] ?? null;
+    let targetPassword: HTMLInputElement | null = null;
+    if (params.preferredPasswordInput != null) {
+      const bound = params.preferredPasswordInput;
+      const activeEl = params.doc.activeElement;
+      const focusedOtherPassword =
+        activeEl != null &&
+        activeEl !== bound &&
+        passwordInputs.includes(activeEl as HTMLInputElement);
+      if (
+        bound.isConnected === false ||
+        !passwordInputs.includes(bound) ||
+        focusedOtherPassword
+      ) {
+        return {
+          ok: false,
+          filledFields: 0,
+          error: "Bound password input changed or is no longer fillable.",
+        };
+      }
+      targetPassword = bound;
+    } else if (passwordInputs.length === 1) {
+      targetPassword = passwordInputs[0] ?? null;
+    } else if (passwordInputs.length > 1) {
+      return {
+        ok: false,
+        filledFields: 0,
+        error: "Multiple password inputs found; click LocalPass on the target field.",
+      };
+    }
 
     if (!targetPassword) {
       return {
@@ -260,4 +301,60 @@ export function injectCredentialsIntoDom(
     message.secret = "";
     message.username = "";
   }
+}
+
+export interface PendingContentFillState {
+  readonly token: string;
+  readonly input: HTMLInputElement;
+  invalidated: boolean;
+}
+
+export function prepareInlineFillTarget(
+  doc: Document,
+  input: HTMLInputElement,
+  focusInput: (target: HTMLInputElement) => void
+): boolean {
+  if (doc.activeElement !== input) {
+    focusInput(input);
+  }
+  const passwordInputs = findPasswordInputs(doc);
+  if (input.isConnected === false || !passwordInputs.includes(input)) {
+    return false;
+  }
+  const activeEl = doc.activeElement;
+  if (
+    activeEl != null &&
+    activeEl !== input &&
+    passwordInputs.includes(activeEl as HTMLInputElement)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveContentInjectOptions(params: {
+  requestToken?: string;
+  pendingFill: PendingContentFillState | null;
+  activePasswordInput: HTMLInputElement | null;
+}): {
+  preferredPasswordInput: HTMLInputElement | null;
+  strictTargetBinding: boolean;
+  clearPendingFill: boolean;
+} {
+  if (typeof params.requestToken === "string") {
+    const matched =
+      params.pendingFill !== null &&
+      params.pendingFill.token === params.requestToken &&
+      !params.pendingFill.invalidated;
+    return {
+      preferredPasswordInput: matched ? params.pendingFill!.input : null,
+      strictTargetBinding: true,
+      clearPendingFill: params.pendingFill?.token === params.requestToken,
+    };
+  }
+  return {
+    preferredPasswordInput: params.activePasswordInput,
+    strictTargetBinding: false,
+    clearPendingFill: false,
+  };
 }

@@ -41,7 +41,7 @@ pub enum HelperError {
     #[error("APPROVED response missing credential")]
     MissingApprovedCredential,
 
-    #[error("credential max_use_ttl_ms {actual} exceeds limit {limit}")]
+    #[error("credential max_use_ttl_ms {actual} must be in 1..={limit}")]
     CredentialTtlExceeded { actual: u32, limit: u32 },
 
     #[error("invalid native messaging request: {0}")]

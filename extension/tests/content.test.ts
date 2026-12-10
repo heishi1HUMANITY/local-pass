@@ -4,6 +4,8 @@ import {
   findAssociatedUsernameInput,
   findPasswordInputs,
   injectCredentialsIntoDom,
+  prepareInlineFillTarget,
+  resolveContentInjectOptions,
 } from "../src/content-core.js";
 import type { InjectCredentialsMessage } from "../src/shared/protocol.js";
 
@@ -252,4 +254,214 @@ test("TOTP fills a single visible one-time-code input on a passwordless page", (
   assert.equal(otp.value, "012345");
   assert.equal(hidden.value, "");
   assert.equal(username.value, "");
+});
+
+test("injectCredentialsIntoDom discards rather than falling back when bound password input changes or is unfocused", () => {
+  const boundPass = createMockInput({ type: "password" });
+  const otherPass = createMockInput({ type: "password" });
+  const doc = createMockDoc([boundPass, otherPass]);
+
+  // 1. Bound input becomes disabled while a second password field exists -> must NOT fall back to otherPass
+  boundPass.disabled = true;
+  const msg1: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
+    username: "alice",
+    secret: "secret-1",
+    maxUseTtlMs: 4000,
+    issuedAtMs: 1000,
+    expectedOrigin: "https://example.com",
+  };
+  const ack1 = injectCredentialsIntoDom({
+    doc,
+    currentOrigin: "https://example.com",
+    message: msg1,
+    preferredPasswordInput: boundPass as unknown as HTMLInputElement,
+    now: () => 1100,
+  });
+  assert.equal(ack1.ok, false);
+  assert.equal(otherPass.getMetrics().rawValue, "");
+  assert.equal(msg1.secret, "");
+
+  // 2. Focus moved to another password input -> must discard
+  boundPass.disabled = false;
+  (doc as unknown as { activeElement: unknown }).activeElement = otherPass;
+  const msg2: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
+    username: "alice",
+    secret: "secret-2",
+    maxUseTtlMs: 4000,
+    issuedAtMs: 1000,
+    expectedOrigin: "https://example.com",
+  };
+  const ack2 = injectCredentialsIntoDom({
+    doc,
+    currentOrigin: "https://example.com",
+    message: msg2,
+    preferredPasswordInput: boundPass as unknown as HTMLInputElement,
+    now: () => 1100,
+  });
+  assert.equal(ack2.ok, false);
+  assert.equal(boundPass.getMetrics().rawValue, "");
+  assert.equal(otherPass.getMetrics().rawValue, "");
+  assert.equal(msg2.secret, "");
+
+  // 3. Unbound multi-password page refuses ambiguous fallback
+  (doc as unknown as { activeElement: unknown }).activeElement = null;
+  const msg3: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
+    username: "alice",
+    secret: "secret-3",
+    maxUseTtlMs: 4000,
+    issuedAtMs: 1000,
+    expectedOrigin: "https://example.com",
+  };
+  const ack3 = injectCredentialsIntoDom({
+    doc,
+    currentOrigin: "https://example.com",
+    message: msg3,
+    now: () => 1100,
+  });
+  assert.equal(ack3.ok, false);
+  assert.equal(boundPass.getMetrics().rawValue, "");
+  assert.equal(otherPass.getMetrics().rawValue, "");
+  assert.equal(msg3.secret, "");
+});
+
+test("injectCredentialsIntoDom enforces strictTargetBinding for login+totp and rejects clock rollback / fractional TTL", () => {
+  const otp = createMockInput({ type: "text", autocomplete: "one-time-code" });
+  const pass = createMockInput({ type: "password" });
+  const doc = createMockDoc([otp, pass]);
+
+  // strictTargetBinding with null input rejects even totp
+  const totpMsg: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "totp",
+    username: "",
+    secret: "123456",
+    maxUseTtlMs: 4000,
+    issuedAtMs: 1000,
+    expectedOrigin: "https://example.com",
+  };
+  const totpAck = injectCredentialsIntoDom({
+    doc,
+    currentOrigin: "https://example.com",
+    message: totpMsg,
+    preferredPasswordInput: null,
+    strictTargetBinding: true,
+    now: () => 1100,
+  });
+  assert.equal(totpAck.ok, false);
+  assert.equal(otp.value, "");
+  assert.equal(totpMsg.secret, "");
+
+  // Clock rollback (now < issuedAtMs)
+  const rollbackMsg: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
+    username: "alice",
+    secret: "secret-rb",
+    maxUseTtlMs: 4000,
+    issuedAtMs: 2000,
+    expectedOrigin: "https://example.com",
+  };
+  const rollbackAck = injectCredentialsIntoDom({
+    doc,
+    currentOrigin: "https://example.com",
+    message: rollbackMsg,
+    now: () => 1999,
+  });
+  assert.equal(rollbackAck.ok, false);
+  assert.equal(pass.getMetrics().rawValue, "");
+  assert.equal(rollbackMsg.secret, "");
+
+  // Fractional TTL rejected
+  const fracMsg: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
+    username: "alice",
+    secret: "secret-frac",
+    maxUseTtlMs: 2500.5,
+    issuedAtMs: 1000,
+    expectedOrigin: "https://example.com",
+  };
+  const fracAck = injectCredentialsIntoDom({
+    doc,
+    currentOrigin: "https://example.com",
+    message: fracMsg,
+    now: () => 1100,
+  });
+  assert.equal(fracAck.ok, false);
+  assert.equal(pass.getMetrics().rawValue, "");
+  assert.equal(fracMsg.secret, "");
+});
+
+test("prepareInlineFillTarget focuses target input and rejects hostile focus hijacking", () => {
+  const input1 = createMockInput({ type: "password" });
+  const input2 = createMockInput({ type: "password" });
+  const mockDoc = createMockDoc([input1, input2]) as unknown as {
+    activeElement: unknown;
+    querySelectorAll: Document["querySelectorAll"];
+  };
+  mockDoc.activeElement = input2;
+
+  // Clicking trigger for input1 while input2 has focus moves focus to input1 and succeeds
+  const ok = prepareInlineFillTarget(
+    mockDoc as unknown as Document,
+    input1 as unknown as HTMLInputElement,
+    (target) => {
+      mockDoc.activeElement = target;
+    }
+  );
+  assert.equal(ok, true);
+  assert.equal(mockDoc.activeElement, input1);
+
+  // Hostile focus handler redirecting focus back to input2 aborts pre-request
+  mockDoc.activeElement = input2;
+  const hijacked = prepareInlineFillTarget(
+    mockDoc as unknown as Document,
+    input1 as unknown as HTMLInputElement,
+    () => {
+      mockDoc.activeElement = input2;
+    }
+  );
+  assert.equal(hijacked, false);
+});
+
+test("resolveContentInjectOptions preserves popup activePasswordInput so disabling it discards instead of falling back to lure", () => {
+  const loginPw = createMockInput({ type: "password" });
+  const lurePw = createMockInput({ type: "password" });
+  const doc = createMockDoc([loginPw, lurePw]);
+
+  // User focused loginPw, then popup fill was triggered; page disables loginPw leaving only lurePw fillable.
+  loginPw.disabled = true;
+  const opts = resolveContentInjectOptions({
+    pendingFill: null,
+    activePasswordInput: loginPw as unknown as HTMLInputElement,
+  });
+  assert.equal(opts.preferredPasswordInput, loginPw as unknown as HTMLInputElement);
+  assert.equal(opts.strictTargetBinding, false);
+
+  const msg: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS",
+    action: "login",
+    username: "alice",
+    secret: "popup-secret",
+    maxUseTtlMs: 4000,
+    issuedAtMs: 1000,
+    expectedOrigin: "https://example.com",
+  };
+  const ack = injectCredentialsIntoDom({
+    doc,
+    currentOrigin: "https://example.com",
+    message: msg,
+    preferredPasswordInput: opts.preferredPasswordInput,
+    strictTargetBinding: opts.strictTargetBinding,
+    now: () => 1100,
+  });
+  assert.equal(ack.ok, false);
+  assert.equal(lurePw.getMetrics().rawValue, "");
+  assert.equal(msg.secret, "");
 });

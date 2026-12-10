@@ -12,7 +12,10 @@ pub(crate) fn max_save_quote_ttl_ms_impl() -> u32 {
 }
 
 pub(crate) fn validate_fill_ttl_ms_impl(ttl_ms: f64) -> bool {
-    ttl_ms.is_finite() && ttl_ms > 0.0 && ttl_ms <= f64::from(MAX_CREDENTIAL_TTL_MS)
+    ttl_ms.is_finite()
+        && ttl_ms.fract() == 0.0
+        && ttl_ms >= 1.0
+        && ttl_ms <= f64::from(MAX_CREDENTIAL_TTL_MS)
 }
 
 pub(crate) fn validate_save_account_impl(account: &str) -> bool {
@@ -43,9 +46,15 @@ mod tests {
     fn policy_validators_enforce_spec_bounds() {
         assert_eq!(max_credential_ttl_ms_impl(), 5000);
         assert_eq!(max_save_quote_ttl_ms_impl(), 120_000);
+        assert!(validate_fill_ttl_ms_impl(1.0));
         assert!(validate_fill_ttl_ms_impl(5000.0));
         assert!(!validate_fill_ttl_ms_impl(5001.0));
         assert!(!validate_fill_ttl_ms_impl(0.0));
+        assert!(!validate_fill_ttl_ms_impl(-1.0));
+        assert!(!validate_fill_ttl_ms_impl(0.5));
+        assert!(!validate_fill_ttl_ms_impl(2500.5));
+        assert!(!validate_fill_ttl_ms_impl(f64::NAN));
+        assert!(!validate_fill_ttl_ms_impl(f64::INFINITY));
         assert!(validate_save_operation_id_impl("BBBBBBBBBBBBBBBBBBBBBA"));
         assert!(!validate_save_operation_id_impl("BBBBBBBBBBBBBBBBBBBBBB"));
         assert!(validate_save_account_impl("alice@example.com"));

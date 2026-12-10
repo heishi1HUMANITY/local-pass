@@ -289,3 +289,329 @@ test("privileged commands require the popup and return only display fields for p
     qr_svg: "<svg/>", session_id: "session", expires_at: 1, listen_addr: "127.0.0.1:1",
   });
 });
+
+test("enforces single-flight mutex across concurrent content/popup fills and releases on settle", async () => {
+  let resolveNative!: (res: NativeResponse<unknown>) => void;
+  let nativeCalls = 0;
+  let delivered = 0;
+  const controller = new BackgroundController({
+    sendNativeMessage: async <T>(_h: string, msg: NativeCommand) => {
+      nativeCalls += 1;
+      return new Promise<NativeResponse<T>>((resolve) => {
+        resolveNative = resolve as (res: NativeResponse<unknown>) => void;
+        void msg;
+      });
+    },
+    queryActiveTab: async () => ({ id: 42, url: "https://example.com/login", active: true, windowId: 1 }),
+    getTab: async (tabId) => ({ id: tabId, url: "https://example.com/login", active: true, windowId: 1 }),
+    getWindow: async (windowId) => ({ id: windowId, focused: true }),
+    getFrame: async () => ({ url: "https://example.com/login", documentId: "doc-1" }),
+    sendTabMessage: async () => {
+      delivered += 1;
+      return { ok: true, filledFields: 2 };
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  const first = controller.handleMessage(
+    { type: "LOCALPASS_REQUEST_FILL", action: "login", requestToken: "tok-1" },
+    {
+      isPopupContext: false,
+      tab: { id: 42, url: "https://example.com/login", active: true, windowId: 1 },
+      frameId: 0,
+      documentId: "doc-1",
+      origin: "https://example.com",
+    }
+  );
+  assert.notEqual(controller.getActiveFillId(), 0);
+
+  const secondContent = await controller.handleMessage(
+    { type: "LOCALPASS_REQUEST_FILL", action: "login", requestToken: "tok-2" },
+    {
+      isPopupContext: false,
+      tab: { id: 42, url: "https://example.com/login", active: true, windowId: 1 },
+      frameId: 0,
+      documentId: "doc-1",
+      origin: "https://example.com",
+    }
+  );
+  assert.equal(secondContent.ok, false);
+  assert.equal(secondContent.errorCode, "FILL_IN_PROGRESS");
+
+  const secondPopup = await controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  assert.equal(secondPopup.ok, false);
+  assert.equal(secondPopup.errorCode, "FILL_IN_PROGRESS");
+  assert.equal(nativeCalls, 1);
+
+  resolveNative({
+    ok: true,
+    cmd: "fill",
+    data: {
+      status: "APPROVED",
+      username: "alice",
+      secret: "s3cr3t",
+      max_use_ttl_ms: 4000,
+      received_at_ms: 1_700_000_000_000,
+      origin: "https://example.com",
+    },
+    error: null,
+  });
+
+  const firstRes = await first;
+  assert.equal(firstRes.ok, true);
+  assert.equal(delivered, 1);
+  assert.equal(controller.getActiveFillId(), 0);
+});
+
+test("rejects inactive tab, unfocused window, moved window, and frame/documentId changes", async () => {
+  const cases: Array<{
+    name: string;
+    tabAfter?: TabInfo | null;
+    focused?: boolean;
+    frameAfter?: { url?: string; documentId?: string } | null;
+    sendTabThrows?: boolean;
+    expectedCode: string;
+  }> = [
+    { name: "tab inactive", tabAfter: { id: 10, url: "https://example.com", active: false, windowId: 2 }, expectedCode: "TAB_INACTIVE" },
+    { name: "window unfocused", focused: false, expectedCode: "WINDOW_UNFOCUSED" },
+    { name: "tab moved to another window", tabAfter: { id: 10, url: "https://example.com", active: true, windowId: 99 }, expectedCode: "TARGET_CHANGED" },
+    { name: "frame removed", frameAfter: null, expectedCode: "FRAME_CHANGED" },
+    { name: "documentId changed", frameAfter: { url: "https://example.com", documentId: "doc-new" }, expectedCode: "FRAME_CHANGED" },
+    { name: "sendTabMessage throws on navigated frame", sendTabThrows: true, expectedCode: "FRAME_CHANGED" },
+  ];
+
+  for (const tc of cases) {
+    let sent = 0;
+    const controller = new BackgroundController({
+      sendNativeMessage: (async (_h: string, msg: NativeCommand) => ({
+        ok: true,
+        cmd: msg.cmd,
+        data: {
+          status: "APPROVED",
+          username: "alice",
+          secret: "s3cr3t",
+          max_use_ttl_ms: 4000,
+          origin: "https://example.com",
+        },
+        error: null,
+      })) as unknown as BackgroundController extends never ? never : <T>(h: string, m: NativeCommand) => Promise<NativeResponse<T>>,
+      queryActiveTab: async () => ({ id: 10, url: "https://example.com", active: true, windowId: 2 }),
+      getTab: async () => tc.tabAfter ?? { id: 10, url: "https://example.com", active: true, windowId: 2 },
+      getWindow: async (id) => ({ id, focused: tc.focused ?? true }),
+      getFrame: async () => tc.frameAfter !== undefined ? tc.frameAfter : { url: "https://example.com", documentId: "doc-1" },
+      sendTabMessage: async () => {
+        sent += 1;
+        if (tc.sendTabThrows) throw new Error("Frame navigated");
+        return { ok: true, filledFields: 2 };
+      },
+      now: () => 1_700_000_000_000,
+    });
+
+    const res = await controller.handleMessage(
+      { type: "LOCALPASS_REQUEST_FILL", action: "login" },
+      {
+        isPopupContext: false,
+        tab: { id: 10, url: "https://example.com", active: true, windowId: 2 },
+        frameId: 0,
+        documentId: "doc-1",
+        origin: "https://example.com",
+      }
+    );
+    assert.equal(res.ok, false, tc.name);
+    assert.equal(res.errorCode, tc.expectedCode, tc.name);
+    if (!tc.sendTabThrows) assert.equal(sent, 0, tc.name);
+  }
+});
+
+test("cancellation discards and scrubs late native response without blocking next fill", async () => {
+  let resolveFirst!: (res: NativeResponse<unknown>) => void;
+  let callIndex = 0;
+  let delivered = 0;
+
+  const controller = new BackgroundController({
+    sendNativeMessage: async <T>() => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return new Promise<NativeResponse<T>>((resolve) => {
+          resolveFirst = resolve as (res: NativeResponse<unknown>) => void;
+        });
+      }
+      return {
+        ok: true,
+        cmd: "fill",
+        data: {
+          status: "APPROVED",
+          username: "alice",
+          secret: "fresh-secret",
+          max_use_ttl_ms: 4000,
+          origin: "https://example.com",
+        } as unknown as T,
+        error: null,
+      };
+    },
+    queryActiveTab: async () => ({ id: 10, url: "https://example.com", active: true, windowId: 1 }),
+    getTab: async (tabId) => ({ id: tabId, url: "https://example.com", active: true, windowId: 1 }),
+    sendTabMessage: async () => {
+      delivered += 1;
+      return { ok: true, filledFields: 2 };
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  const first = controller.handleMessage(
+    { type: "LOCALPASS_REQUEST_FILL", action: "login" },
+    { isPopupContext: false, tab: { id: 10, url: "https://example.com", active: true, windowId: 1 }, frameId: 0, origin: "https://example.com" }
+  );
+
+  // Cross-tab/frame cancel is forbidden
+  const badCancel = await controller.handleMessage(
+    { type: "LOCALPASS_CANCEL_FILL" },
+    { isPopupContext: false, tab: { id: 99, url: "https://other.example" }, frameId: 0 }
+  );
+  assert.equal(badCancel.ok, false);
+  assert.equal(badCancel.errorCode, "FORBIDDEN_SENDER");
+
+  // Same-frame cancel succeeds
+  const goodCancel = await controller.handleMessage(
+    { type: "LOCALPASS_CANCEL_FILL" },
+    { isPopupContext: false, tab: { id: 10, url: "https://example.com" }, frameId: 0 }
+  );
+  assert.equal(goodCancel.ok, true);
+  const firstRes = await first;
+  assert.equal(firstRes.ok, false);
+  assert.equal(firstRes.errorCode, "CANCELLED");
+  assert.equal(controller.getActiveFillId(), 0);
+
+  // Second fill succeeds while first native call is still pending, then late first response is scrubbed
+  const secondRes = await controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  assert.equal(secondRes.ok, true);
+  assert.equal(delivered, 1);
+
+  const lateData: Record<string, unknown> = {
+    status: "APPROVED",
+    username: "late-user",
+    secret: "late-secret",
+    max_use_ttl_ms: 4000,
+    origin: "https://example.com",
+  };
+  resolveFirst({ ok: true, cmd: "fill", data: lateData, error: null });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(lateData.secret, "");
+  assert.equal(lateData.username, "");
+  assert.equal(delivered, 1);
+});
+
+test("ignores unrelated child subframe navigation and tab title noise, but cancels on target frame navigation", async () => {
+  let resolveNative!: (res: NativeResponse<unknown>) => void;
+  const controller = new BackgroundController({
+    sendNativeMessage: async <T>() =>
+      new Promise<NativeResponse<T>>((resolve) => {
+        resolveNative = resolve as (res: NativeResponse<unknown>) => void;
+      }),
+    queryActiveTab: async () => ({ id: 10, url: "https://example.com", active: true, windowId: 1 }),
+    getTab: async (tabId) => ({ id: tabId, url: "https://example.com", active: true, windowId: 1 }),
+    sendTabMessage: async () => ({ ok: true, filledFields: 2 }),
+    now: () => 1_700_000_000_000,
+  });
+
+  const fill = controller.handleMessage(
+    { type: "LOCALPASS_REQUEST_FILL", action: "login" },
+    { isPopupContext: false, tab: { id: 10, url: "https://example.com", active: true, windowId: 1 }, frameId: 0, origin: "https://example.com" }
+  );
+  assert.notEqual(controller.getActiveFillId(), 0);
+  await Promise.resolve();
+
+  // Unrelated child subframe and title noise must not cancel top-level fill
+  controller.onFrameNavigated(10, 5);
+  controller.onTabUpdated(10, { status: "complete" });
+  controller.onTabUpdated(10, {});
+  assert.notEqual(controller.getActiveFillId(), 0);
+
+  // Top-level frame navigation cancels
+  controller.onFrameNavigated(10, 0);
+  const res = await fill;
+  assert.equal(res.ok, false);
+  assert.equal(res.errorCode, "TARGET_CHANGED");
+  resolveNative?.({ ok: true, cmd: "fill", data: { status: "DENIED" }, error: null });
+});
+
+test("validates helper received_at_ms against TTL, Windows skew tolerance, and OS clock rollback", async () => {
+  const baseNow = 1_700_000_000_000;
+  const makeCtrl = (receivedAtMs: unknown) =>
+    new BackgroundController({
+      sendNativeMessage: (async () => ({
+        ok: true,
+        cmd: "fill",
+        data: {
+          status: "APPROVED",
+          username: "alice",
+          secret: "s3cr3t",
+          max_use_ttl_ms: 4000,
+          received_at_ms: receivedAtMs,
+          origin: "https://example.com",
+        },
+        error: null,
+      })) as unknown as <T>(h: string, m: NativeCommand) => Promise<NativeResponse<T>>,
+      queryActiveTab: async () => ({ id: 1, url: "https://example.com", active: true, windowId: 1 }),
+      getTab: async () => ({ id: 1, url: "https://example.com", active: true, windowId: 1 }),
+      sendTabMessage: async (_tabId, msg) => {
+        assert.ok(msg.issuedAtMs <= baseNow);
+        return { ok: true, filledFields: 2 };
+      },
+      now: () => baseNow,
+    });
+
+  // 4500ms old at helper receipt -> exceeds 4000ms TTL
+  const aged = await makeCtrl(baseNow - 4500).handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB" }, { isPopupContext: true });
+  assert.equal(aged.ok, false);
+  assert.equal(aged.errorCode, "EXPIRED");
+
+  // +20ms ahead (Windows timer tick skew) -> clamped to baseNow and succeeds
+  const skewOk = await makeCtrl(baseNow + 20).handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB" }, { isPopupContext: true });
+  assert.equal(skewOk.ok, true);
+
+  // +500ms ahead (rollback/forged future) -> rejected
+  const rollback = await makeCtrl(baseNow + 500).handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB" }, { isPopupContext: true });
+  assert.equal(rollback.ok, false);
+  assert.equal(rollback.errorCode, "EXPIRED");
+
+  // Non-integer received_at_ms -> INVALID_TTL
+  const badTs = await makeCtrl(baseNow + 0.5).handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB" }, { isPopupContext: true });
+  assert.equal(badTs.ok, false);
+  assert.equal(badTs.errorCode, "INVALID_TTL");
+});
+
+test("onWindowFocusChanged(-1) cancels active fill even when targetWindowId is undefined", async () => {
+  let resolveNative!: (res: NativeResponse<unknown>) => void;
+  const controller = new BackgroundController({
+    sendNativeMessage: async <T>() =>
+      new Promise<NativeResponse<T>>((resolve) => {
+        resolveNative = resolve as (res: NativeResponse<unknown>) => void;
+      }),
+    queryActiveTab: async () => ({ id: 10, url: "https://example.com", active: true }),
+    getTab: async (tabId) => ({ id: tabId, url: "https://example.com", active: true }),
+    sendTabMessage: async () => ({ ok: true, filledFields: 2 }),
+    now: () => 1_700_000_000_000,
+  });
+
+  const fill = controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.notEqual(controller.getActiveFillId(), 0);
+
+  controller.onWindowFocusChanged(-1);
+  const res = await fill;
+  assert.equal(res.ok, false);
+  assert.equal(res.errorCode, "TARGET_CHANGED");
+  resolveNative?.({ ok: true, cmd: "fill", data: { status: "DENIED" }, error: null });
+});
