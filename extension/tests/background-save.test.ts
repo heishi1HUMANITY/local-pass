@@ -161,7 +161,7 @@ test("reserves the one opening slot before awaiting permission", async () => {
   assert.equal(second.ok, false);
   grant(true);
   assert.equal((await first as { ok: boolean }).ok, true);
-  broker.invalidate(true);
+  await broker.invalidate(true);
 });
 
 test("port loss marks the armed document unavailable without reading a candidate", async () => {
@@ -203,7 +203,7 @@ test("webNavigation permission denial refuses prepare before opening native port
   const enabled = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup) as { ok: boolean };
   assert.equal(enabled.ok, true);
   assert.equal(env.ports.length, 1);
-  broker.invalidate(true);
+  await broker.invalidate(true);
 });
 
 test("create vs replace prep enforces account rules and rejects http origins", async () => {
@@ -243,7 +243,7 @@ test("create vs replace prep enforces account rules and rejects http origins", a
     account: "",
     expiresAt: (env.messages.at(-1) as { expiresAt: number }).expiresAt,
   });
-  broker.invalidate(true);
+  await broker.invalidate(true);
 
   // Valid replace prep arms with mode "replace" and exact popup account
   const okReplace = await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "replace", account: "alice@example.com" }, env.popup) as { ok: boolean };
@@ -252,7 +252,7 @@ test("create vs replace prep enforces account rules and rejects http origins", a
   assert.equal(armMsg.type, "LOCALPASS_SAVE_ARM");
   assert.equal(armMsg.mode, "replace");
   assert.equal(armMsg.account, "alice@example.com");
-  broker.invalidate(true);
+  await broker.invalidate(true);
 });
 
 test("mismatched account on replace candidate is rejected and cleared before native handoff", async () => {
@@ -410,4 +410,240 @@ test("FEAT-08 conformance: SaveBroker aligns with LocalPassPasswordSaveIngress a
   } finally {
     Date.now = realNow;
   }
+});
+
+test("pre-handoff cancel awaits save_cancel acknowledgement before disconnecting port and falls back on bounded timeout", async () => {
+  // 1. Deferred save_cancel ack: port stays open until save_cancel reply arrives.
+  const env1 = environment();
+  let releaseCancelAck!: () => void;
+  env1.api.runtime.connectNative = () => {
+    const port = new Port(false);
+    const basePost = port.postMessage.bind(port);
+    port.postMessage = (value: Record<string, unknown>) => {
+      if (value.cmd === "save_cancel") {
+        port.commands.push(structuredClone(value));
+        releaseCancelAck = () => port.onMessage.emit({ ok: true, cmd: "save_cancel", data: { status: "NOT_SAVED" } });
+        return;
+      }
+      basePost(value);
+    };
+    env1.ports.push(port);
+    return port;
+  };
+  const broker1 = new SaveBroker();
+  await broker1.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env1.popup);
+  const cancelPromise = broker1.handle({ type: "LOCALPASS_SAVE_CANCEL" }, env1.popup);
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  assert.equal(env1.ports[0]?.commands[1]?.cmd, "save_cancel");
+  assert.equal(env1.ports[0]?.closed, false, "port must stay open until save_cancel is acknowledged");
+  releaseCancelAck();
+  await cancelPromise;
+  assert.equal(env1.ports[0]?.closed, true);
+
+  // 2. Unresponsive host: bounded timeout disconnects port cleanly without hanging.
+  const realSetTimeout = globalThis.setTimeout;
+  const scheduledDelays: number[] = [];
+  Object.defineProperty(globalThis, "setTimeout", {
+    value: (fn: (...args: unknown[]) => void, delay?: number) => {
+      scheduledDelays.push(delay ?? 0);
+      if ((delay ?? 0) > 0 && (delay ?? 0) <= 2000) {
+        return realSetTimeout(fn, 1);
+      }
+      return realSetTimeout(() => undefined, 0);
+    },
+    configurable: true,
+  });
+  try {
+    const env2 = environment();
+    env2.api.runtime.connectNative = () => {
+      const port = new Port(false);
+      const basePost = port.postMessage.bind(port);
+      port.postMessage = (value: Record<string, unknown>) => {
+        if (value.cmd === "save_cancel") {
+          port.commands.push(structuredClone(value));
+          return; // Never reply to save_cancel
+        }
+        basePost(value);
+      };
+      env2.ports.push(port);
+      return port;
+    };
+    const broker2 = new SaveBroker();
+    await broker2.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env2.popup);
+    await broker2.handle({ type: "LOCALPASS_SAVE_CANCEL" }, env2.popup);
+    assert.equal(env2.ports[0]?.commands[1]?.cmd, "save_cancel");
+    assert.equal(env2.ports[0]?.closed, true);
+    assert.ok(scheduledDelays.some((d) => d > 0 && d <= 2000));
+  } finally {
+    Object.defineProperty(globalThis, "setTimeout", { value: realSetTimeout, configurable: true });
+  }
+});
+
+test("post-quote sendMessage rejection and Page changed send save_cancel before disconnecting port", async () => {
+  const env1 = environment();
+  env1.api.tabs.sendMessage = async () => { throw new Error("Receiving end does not exist"); };
+  const broker1 = new SaveBroker();
+  const res1 = await broker1.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env1.popup) as { ok: boolean; error?: string };
+  assert.equal(res1.ok, false);
+  assert.equal(res1.error, "No supported form was found.");
+  assert.deepEqual(env1.ports[0]?.commands.map((c) => c.cmd), ["save_quote", "save_cancel"]);
+  assert.equal(env1.ports[0]?.closed, true);
+
+  const env2 = environment();
+  env2.api.tabs.get = async () => ({ ...env2.tab, active: false });
+  const broker2 = new SaveBroker();
+  const res2 = await broker2.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env2.popup) as { ok: boolean; error?: string };
+  assert.equal(res2.ok, false);
+  assert.equal(res2.error, "Page changed.");
+  assert.deepEqual(env2.ports[0]?.commands.map((c) => c.cmd), ["save_quote", "save_cancel"]);
+  assert.equal(env2.ports[0]?.closed, true);
+});
+
+test("chrome.storage.session persists non-secret receipt across SaveBroker restarts, handles lost ack, monotonic status, corrupt data, and cold SW navigation", async () => {
+  const sessionStore = new Map<string, unknown>();
+  const env = environment();
+  (env.api as Record<string, unknown>).storage = {
+    session: {
+      get: async (key: string) => ({ [key]: sessionStore.get(key) }),
+      set: async (items: Record<string, unknown>) => {
+        for (const [k, v] of Object.entries(items)) sessionStore.set(k, structuredClone(v));
+      },
+      remove: async (key: string) => { sessionStore.delete(key); },
+    },
+  };
+
+  // 1. Hand off candidate and verify only { phoneId, operationId, status } is persisted.
+  const broker1 = new SaveBroker();
+  await broker1.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup);
+  await broker1.handle({
+    type: "LOCALPASS_SAVE_CANDIDATE",
+    operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+    username: "alice",
+    password: "super-secret-password",
+    destination: "https://example.com/finish",
+    deadlineMs: Date.now() + 4500,
+  }, env.content);
+
+  const persisted = sessionStore.get("localpass_save_receipt_v1") as Record<string, unknown>;
+  assert.deepEqual(Object.keys(persisted).sort(), ["operationId", "phoneId", "status"]);
+  assert.equal(persisted.phoneId, "phone");
+  assert.equal(persisted.operationId, "AAAAAAAAAAAAAAAAAAAAAA");
+  assert.equal(persisted.status, "PENDING");
+  assert.equal(JSON.stringify(persisted).includes("super-secret-password"), false);
+  assert.equal(JSON.stringify(persisted).includes("alice"), false);
+
+  // 2. Fresh SaveBroker (simulating MV3 SW restart) hydrates receipt, ignores cold navigation, and supports view/status/cancel/dismiss.
+  const broker2 = new SaveBroker();
+  broker2.beforeNavigate(99, "https://other.example/page");
+  broker2.committed(99, "doc-other", "https://other.example/page");
+  const view2 = await broker2.handle({ type: "LOCALPASS_SAVE_VIEW" }, env.popup) as { data: { status: string } };
+  assert.equal(view2.data.status, "PENDING");
+  assert.equal(env.ports.length, 1, "cold SW navigation must not cancel persisted PENDING receipt");
+
+  // 3. Monotonic terminal status: DONE never regresses to UNKNOWN/PENDING.
+  env.ports.length = 0;
+  const origConnect = env.api.runtime.connectNative;
+  let nextStatus = "DONE";
+  env.api.runtime.connectNative = () => {
+    const port = new Port(false);
+    port.postMessage = (value: Record<string, unknown>) => {
+      port.commands.push(structuredClone(value));
+      queueMicrotask(() => port.onMessage.emit({ ok: true, cmd: value.cmd, data: { status: nextStatus } }));
+    };
+    env.ports.push(port);
+    return port;
+  };
+  const statusDone = await broker2.handle({ type: "LOCALPASS_SAVE_STATUS" }, env.popup) as { data: { status: string } };
+  assert.equal(statusDone.data.status, "DONE");
+  nextStatus = "UNKNOWN";
+  await broker2.invalidate(true);
+  const viewAfterDone = await broker2.handle({ type: "LOCALPASS_SAVE_VIEW" }, env.popup) as { data: { status: string } };
+  assert.equal(viewAfterDone.data.status, "DONE");
+
+  // 4. Dismiss removes persisted receipt.
+  const dismissed = await broker2.handle({ type: "LOCALPASS_SAVE_DISMISS" }, env.popup) as { ok: boolean };
+  assert.equal(dismissed.ok, true);
+  assert.equal(sessionStore.has("localpass_save_receipt_v1"), false);
+
+  // 5. Corrupt/extra-key session entry is rejected and purged.
+  sessionStore.set("localpass_save_receipt_v1", { phoneId: "phone", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "PENDING", extra: "bad" });
+  const broker3 = new SaveBroker();
+  const viewCorrupt = await broker3.handle({ type: "LOCALPASS_SAVE_VIEW" }, env.popup) as { data: { status: string } };
+  assert.equal(viewCorrupt.data.status, "UNAVAILABLE");
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  assert.equal(sessionStore.has("localpass_save_receipt_v1"), false);
+
+  // 6. Lost initial ack flushes UNKNOWN receipt so a restarted SaveBroker can still recover.
+  env.api.runtime.connectNative = origConnect;
+  const envLost = environment(true);
+  (envLost.api as Record<string, unknown>).storage = (env.api as Record<string, unknown>).storage;
+  const broker4 = new SaveBroker();
+  await broker4.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, envLost.popup);
+  const lostRes = await broker4.handle({
+    type: "LOCALPASS_SAVE_CANDIDATE",
+    operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+    username: "alice",
+    password: "secret",
+    destination: "https://example.com/finish",
+    deadlineMs: Date.now() + 4500,
+  }, envLost.content) as { ok: boolean };
+  assert.equal(lostRes.ok, false);
+  const flushed = sessionStore.get("localpass_save_receipt_v1") as Record<string, unknown>;
+  assert.equal(flushed.status, "UNKNOWN");
+  assert.equal(flushed.operationId, "AAAAAAAAAAAAAAAAAAAAAA");
+});
+
+test("post-quote opening invalidate sends save_cancel and subsequent prepare awaits pending cancel", async () => {
+  const env = environment();
+  let releaseCancel!: () => void;
+  env.api.runtime.connectNative = () => {
+    const port = new Port(false);
+    const basePost = port.postMessage.bind(port);
+    port.postMessage = (value: Record<string, unknown>) => {
+      if (value.cmd === "save_cancel") {
+        port.commands.push(structuredClone(value));
+        releaseCancel = () => port.onMessage.emit({ ok: true, cmd: "save_cancel", data: { status: "NOT_SAVED" } });
+        return;
+      }
+      basePost(value);
+    };
+    env.ports.push(port);
+    return port;
+  };
+  let resumeGet!: () => void;
+  let notifyEnteredGet!: () => void;
+  const enteredGet = new Promise<void>((resolve) => { notifyEnteredGet = resolve; });
+  let tabsGetCount = 0;
+  env.api.tabs.get = () => {
+    tabsGetCount += 1;
+    if (tabsGetCount === 1) {
+      notifyEnteredGet();
+      return new Promise((resolve) => { resumeGet = () => resolve(env.tab); });
+    }
+    return Promise.resolve(env.tab);
+  };
+
+  const broker = new SaveBroker();
+  const firstPrep = broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup);
+  await enteredGet;
+  // Now save_quote has returned READY (openingQuoteReady=true) and prepare() is awaiting tabs.get.
+  const invPromise = broker.invalidate(true);
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  assert.equal(env.ports[0]?.commands[1]?.cmd, "save_cancel");
+  assert.equal(env.ports[0]?.closed, false);
+
+  // Concurrent prepare must wait until pending save_cancel settles before opening a new port.
+  const secondPrep = broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" }, env.popup);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(env.ports.length, 1, "new save_quote must not open while save_cancel is in flight");
+
+  releaseCancel();
+  resumeGet();
+  await invPromise;
+  const firstRes = await firstPrep as { ok: boolean };
+  const secondRes = await secondPrep as { ok: boolean };
+  assert.equal(firstRes.ok, false);
+  assert.equal(secondRes.ok, true);
+  assert.equal(env.ports.length, 2);
+  await broker.invalidate(true);
 });

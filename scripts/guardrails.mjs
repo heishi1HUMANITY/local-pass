@@ -513,7 +513,7 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
   const manifestPath = path.join(root, "extension", "manifest.json");
   if (fs.existsSync(manifestPath)) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    const allowed = new Set(["nativeMessaging", "activeTab", "tabs"]);
+    const allowed = new Set(["nativeMessaging", "activeTab", "tabs", "storage"]);
     for (const perm of manifest.permissions ?? []) {
       if (!allowed.has(perm)) {
         addViolation(
@@ -521,7 +521,7 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
           manifestPath,
           1,
           `Forbidden extension permission '${perm}' requested in manifest.json.`,
-          "Restrict permissions strictly to ['nativeMessaging', 'activeTab', 'tabs'] (no clipboard or storage)."
+          "Restrict permissions strictly to ['nativeMessaging', 'activeTab', 'tabs', 'storage'] (no clipboard or unlimitedStorage)."
         );
       }
     }
@@ -586,7 +586,6 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
   const secPatterns = [
     { regex: /\bnavigator\.clipboard\b/, message: "Clipboard access is prohibited; inject credentials directly into DOM inputs." },
     { regex: /\bexecCommand\b/, message: "document.execCommand is prohibited; use native HTMLInputElement value setter." },
-    { regex: /\bchrome\.storage\b/, message: "chrome.storage is prohibited to prevent credential or secret persistence." },
     { regex: /\blocalStorage\b/, message: "localStorage is prohibited in extension code." },
     { regex: /\bsessionStorage\b/, message: "sessionStorage is prohibited in extension code." },
     { regex: /\bindexedDB\b/, message: "indexedDB is prohibited in extension code." },
@@ -595,9 +594,23 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
     { regex: /\beval\s*\(/, message: "eval() is prohibited in MV3 extension code." },
     { regex: /\bnew\s+Function\b/, message: "Dynamic code evaluation via new Function is prohibited." },
   ];
+  const storageBanAllPatterns = [
+    { regex: /\bstorage\s*\??\.\s*(?:local|sync|managed|onChanged)\b/g, message: "Persistent/sync chrome.storage areas (local/sync/managed/onChanged) are prohibited." },
+    { regex: /\bbrowser\s*\??\.\s*storage\b/g, message: "browser.storage is prohibited in extension code." },
+    { regex: /\[\s*["'`]storage["'`]\s*\]/g, message: "Bracket access to chrome['storage'] is prohibited." },
+    { regex: /\bstorage\s*\[/g, message: "Bracket access on storage object is prohibited." },
+    { regex: /\bsession\s*\[/g, message: "Bracket access on session storage object is prohibited." },
+    { regex: /\{[^}]*\bstorage\b[^}]*\}\s*=\s*(?:(?:globalThis|self|window)\s*\??\.\s*)?chrome\b/g, message: "Destructuring chrome.storage is prohibited." },
+    { regex: /\bReflect\s*\.\s*get\s*\([^)]*["'`]storage["'`]/g, message: "Reflect.get(..., 'storage') is prohibited." },
+    { regex: /\bsetAccessLevel\b/g, message: "chrome.storage.session.setAccessLevel is prohibited; keep TRUSTED_CONTEXTS isolation." },
+    { regex: /\bnavigator\s*\??\.\s*storage\b/g, message: "navigator.storage (OPFS) is prohibited in extension code." },
+  ];
+  const storageBanNonSaveRegex = /\bchrome\s*\??\.\s*storage\b/g;
+  const storageSaveSessionOnlyRegex = /\bchrome\s*\??\.\s*storage(?!\s*\??\.\s*session\b)/g;
 
   for (const file of extFiles) {
     const text = fs.readFileSync(file, "utf8");
+    const cleaned = stripTsComments(text);
     const rel = path.relative(root, file).replace(/\\/g, "/");
 
     scanLines(
@@ -608,6 +621,39 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
       "LP-SEC-001",
       "Use direct DOM native value setter, chrome.runtime messaging, and createElement/textContent."
     );
+
+    for (const rule of storageBanAllPatterns) {
+      for (const m of cleaned.matchAll(rule.regex)) {
+        addViolation(
+          "LP-SEC-001",
+          file,
+          lineNumberAt(cleaned, m.index ?? 0),
+          rule.message,
+          "Only extension/src/background-save.ts may access chrome.storage.session for non-secret receipt metadata."
+        );
+      }
+    }
+    if (rel === "extension/src/background-save.ts") {
+      for (const m of cleaned.matchAll(storageSaveSessionOnlyRegex)) {
+        addViolation(
+          "LP-SEC-001",
+          file,
+          lineNumberAt(cleaned, m.index ?? 0),
+          "background-save.ts may only access chrome.storage.session (never alias chrome.storage or access other areas).",
+          "Use chrome.storage?.session or chrome.storage.session directly."
+        );
+      }
+    } else {
+      for (const m of cleaned.matchAll(storageBanNonSaveRegex)) {
+        addViolation(
+          "LP-SEC-001",
+          file,
+          lineNumberAt(cleaned, m.index ?? 0),
+          "chrome.storage is prohibited outside extension/src/background-save.ts.",
+          "Keep chrome.storage.session scoped strictly to background-save.ts non-secret receipt metadata."
+        );
+      }
+    }
 
     if (rel.startsWith("extension/src/content")) {
       scanLines(
@@ -2484,7 +2530,7 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
           );
         }
       }
-      // Also inspect array-built CargoArgs in install-native-host.ps1
+      // Also inspect array-built CargoArgs and security invariants in install-native-host.ps1 / uninstall-native-host.ps1
       if (entry.toLowerCase() === "install-native-host.ps1") {
         const cargoArgsMatch = /\$CargoArgs\s*=\s*@\(([^)]*)\)/.exec(content);
         if (cargoArgsMatch && !/--locked/.test(cargoArgsMatch[1])) {
@@ -2539,6 +2585,88 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
   return violations;
 }
 
+export function checkInstallerGuardrails(root = DEFAULT_ROOT, violations = []) {
+  const addViolation = createReporter(root, violations);
+  const stripPsComments = (src) =>
+    src
+      .replace(/<#[\s\S]*?#>/g, (m) => m.replace(/[^\r\n]/g, " "))
+      .split(/\r?\n/)
+      .map((l) => stripHashCommentsPerLine(l))
+      .join("\n");
+
+  const installPath = path.join(root, "scripts", "install-native-host.ps1");
+  if (fs.existsSync(installPath)) {
+    const raw = fs.readFileSync(installPath, "utf8");
+    const content = stripPsComments(raw);
+    if (/\bHKLM:/i.test(content)) {
+      addViolation(
+        "LP-SEC-001",
+        installPath,
+        1,
+        "install-native-host.ps1 must not touch HKLM:.",
+        "Register Native Messaging manifests under HKCU: only."
+      );
+    }
+    if (!/-cnotmatch\b/.test(content) || /(?:^|[^c])-(?:i?not|i)?match\s+['"]\^\[a-p\]\{32\}\$['"]/i.test(content)) {
+      addViolation(
+        "LP-SEC-001",
+        installPath,
+        1,
+        "install-native-host.ps1 must use case-sensitive -cnotmatch for extension ID validation.",
+        "Replace case-insensitive -notmatch/-match/-inotmatch/-imatch with -cnotmatch '^[a-p]{32}$'."
+      );
+    }
+    if (!content.includes("com.localpass.helper.chrome.json") || !content.includes("com.localpass.helper.edge.json")) {
+      addViolation(
+        "LP-SEC-001",
+        installPath,
+        1,
+        "install-native-host.ps1 must write separate Chrome and Edge manifests.",
+        "Use com.localpass.helper.chrome.json and com.localpass.helper.edge.json."
+      );
+    }
+    const iLines = content.split(/\r?\n/);
+    for (let i = 0; i < iLines.length; i++) {
+      if (/\b(?:Test-Path|Get-Item|Resolve-Path|Set-ItemProperty)\b/.test(iLines[i]) && !/-LiteralPath\b/.test(iLines[i])) {
+        addViolation(
+          "LP-SEC-001",
+          installPath,
+          i + 1,
+          `Path cmdlet without -LiteralPath in install-native-host.ps1: ${iLines[i].trim()}`,
+          "Pass -LiteralPath to Test-Path, Get-Item, Resolve-Path, and Set-ItemProperty."
+        );
+      }
+    }
+  }
+
+  const uninstallPath = path.join(root, "scripts", "uninstall-native-host.ps1");
+  if (fs.existsSync(uninstallPath)) {
+    const uContent = stripPsComments(fs.readFileSync(uninstallPath, "utf8"));
+    if (/\bHKLM:/i.test(uContent)) {
+      addViolation(
+        "LP-SEC-001",
+        uninstallPath,
+        1,
+        "uninstall-native-host.ps1 must not touch HKLM:.",
+        "Remove Native Messaging keys from HKCU: only."
+      );
+    }
+    const uLines = uContent.split(/\r?\n/);
+    for (let i = 0; i < uLines.length; i++) {
+      if (/\b(?:Test-Path|Get-ItemProperty|Remove-Item)\b/.test(uLines[i]) && !/-LiteralPath\b/.test(uLines[i])) {
+        addViolation(
+          "LP-SEC-001",
+          uninstallPath,
+          i + 1,
+          `Test-Path / Get-ItemProperty / Remove-Item without -LiteralPath in uninstall-native-host.ps1: ${uLines[i].trim()}`,
+          "Pass -LiteralPath to all Test-Path, Get-ItemProperty, and Remove-Item calls."
+        );
+      }
+    }
+  }
+  return violations;
+}
+
 export function runGuardrails(root = DEFAULT_ROOT) {
   const violations = [];
   checkRustCrateBoundaries(root, violations);
@@ -2552,6 +2680,7 @@ export function runGuardrails(root = DEFAULT_ROOT) {
   checkDocAndModelIntegrity(root, violations);
   checkEnglishOnlyDocs(root, violations);
   checkSupplyChainGuardrails(root, violations);
+  checkInstallerGuardrails(root, violations);
   return violations;
 }
 

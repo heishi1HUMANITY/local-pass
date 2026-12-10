@@ -1,7 +1,7 @@
 # LocalPass Verification Report
 
-- **Generated (UTC)**: `2026-12-10T04:03:28.827Z`
-- **Overall Gate**: **PASS** (307.8s)
+- **Generated (UTC)**: `2026-12-10T05:58:24.128Z`
+- **Overall Gate**: **PASS** (310.39s)
 - **State Machine Artifact**: [docs/verification/state-chart.md](state-chart.md)
 - **TLA+ Coverage Report**: [docs/verification/tla-coverage-report.md](tla-coverage-report.md)
 - **Formal TLA+ Spec**: [formal/LocalPassProtocol.tla](../../formal/LocalPassProtocol.tla)
@@ -16,7 +16,7 @@
 | **Layer 3 (Rust Tests)** | `cargo test --locked --workspace` | **PASS** | 159 passed, 0 failed across unit, property, state-machine, and binary E2E suites |
 | **Layer 1 (TS Strict)** | `npm.cmd run typecheck` | **PASS** | `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters` |
 | **Layer 1 (Ext Bundle)** | `npm.cmd run build` | **PASS** | Bundled MV3 extension in `extension/dist/` |
-| **Layer 3 (Ext Tests)** | `npm.cmd test` | **PASS** | 97 passed, 0 failed across unit, property, and conformance suites |
+| **Layer 3 (Ext Tests)** | `npm.cmd test` | **PASS** | 102 passed, 0 failed across unit, property, and conformance suites |
 | **Formal TLA+ Model Checks** | `tlc2.TLC` (14 specs, v1.7.4) | **PASS** | 14/14 TLA+ models + 59 generation matrix checks + counting oracle passed with TLC v1.7.4 ([tla-coverage-report.md](tla-coverage-report.md)) |
 | **Implementation Conformance** | Bidirectional TLA+ Conformance | **PASS** | self-test.mjs (15 fixtures, 4 bundles) + Rust scenario runner + Extension conformance; Android (18 traces validated) |
 

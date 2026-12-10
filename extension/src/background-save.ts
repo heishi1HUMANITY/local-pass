@@ -2,7 +2,7 @@ import { extractCanonicalOrigin, validateOriginString } from "./shared/origin.js
 import { generatePassword, validatePasswordPolicy } from "./shared/password-generator.js";
 import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
 import { NATIVE_HOST_NAME } from "./shared/protocol.js";
-import { getWasmBindings, isWasmReady } from "./shared/wasm-runtime.js";
+import { ensureWasmReady, getWasmBindings, isWasmReady } from "./shared/wasm-runtime.js";
 import {
   utf8Length,
   type GenDisarmMessage,
@@ -23,6 +23,78 @@ type Arm = { tabId: number; windowId: number; documentId: string; origin: string
   handoff: boolean; receiving: boolean; expectedDestination: string | null;
   navigationUrl: string | null; navigationTimer: TimerHandle | null; isGeneration: boolean };
 type Receipt = { phoneId: string; operationId: string; status: SaveStatus; cancelRequested: boolean };
+type PersistedReceipt = { phoneId: string; operationId: string; status: SaveStatus };
+
+export const SAVE_CANCEL_ACK_TIMEOUT_MS = 2000;
+export const SAVE_RECEIPT_STORAGE_KEY = "localpass_save_receipt_v1";
+
+type SessionStorageArea = {
+  get(keys: string): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+  remove(keys: string): Promise<void>;
+};
+
+function isTerminalSaveStatus(status: SaveStatus): boolean {
+  return status === "DONE" || status === "NOT_SAVED";
+}
+
+function parsePersistedReceipt(raw: unknown): Receipt | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== 3 || !keys.every((k) => k === "phoneId" || k === "operationId" || k === "status")) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const phoneId = obj.phoneId;
+  const operationId = obj.operationId;
+  const status = obj.status;
+  if (typeof phoneId !== "string" || phoneId.length === 0 || phoneId.length > 256 || /[\u0000-\u001f\u007f]/.test(phoneId)) {
+    return null;
+  }
+  if (typeof operationId !== "string" || !getWasmBindings().validate_save_operation_id(operationId)) {
+    return null;
+  }
+  if (!validStatus(status)) {
+    return null;
+  }
+  return { phoneId, operationId, status, cancelRequested: false };
+}
+
+const portCancelInFlight = new WeakMap<chrome.runtime.Port, Promise<void>>();
+
+function cancelAndDisconnectPort(
+  port: chrome.runtime.Port,
+  timeoutMs = SAVE_CANCEL_ACK_TIMEOUT_MS
+): Promise<void> {
+  const existing = portCancelInFlight.get(port);
+  if (existing) return existing;
+  const pending = new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: TimerHandle | null = null;
+    const onMessage = () => finish();
+    const onDisconnect = () => finish();
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      timer?.cancel();
+      timer = null;
+      port.onMessage.removeListener(onMessage);
+      port.onDisconnect.removeListener(onDisconnect);
+      try { port.disconnect(); } catch { /* already closed */ }
+      resolve();
+    };
+    port.onMessage.addListener(onMessage);
+    port.onDisconnect.addListener(onDisconnect);
+    timer = scheduleDeadline(finish, Date.now() + Math.max(0, timeoutMs));
+    try {
+      port.postMessage({ cmd: "save_cancel" });
+    } catch {
+      finish();
+    }
+  });
+  portCancelInFlight.set(port, pending);
+  return pending;
+}
 
 export type GenerationState = "READY" | "FILLED" | "PARTIALLY_FILLED";
 
@@ -79,7 +151,13 @@ export class SaveBroker {
   private genBinding: GenerationBinding | null = null;
   private genOutcome: "PARTIALLY_FILLED" | null = null;
   private receipt: Receipt | null = null;
+  private receiptHydrated = false;
+  private receiptHydrationPromise: Promise<void> | null = null;
+  private receiptEpoch = 0;
+  private storageQueue: Promise<void> = Promise.resolve();
+  private pendingPortCancel: Promise<void> = Promise.resolve();
   private opening: chrome.runtime.Port | null = null;
+  private openingQuoteReady = false;
   private openingToken: object | null = null;
   private openingTab: number | null = null;
   private openingWindow: number | null = null;
@@ -99,6 +177,103 @@ export class SaveBroker {
     return next;
   }
 
+  private trackPortCancel(cancelPromise: Promise<void>): Promise<void> {
+    const tracked = cancelPromise.catch(() => undefined);
+    this.pendingPortCancel = this.pendingPortCancel.then(() => tracked, () => tracked);
+    return tracked;
+  }
+
+  private getSessionStorage(): SessionStorageArea | null {
+    return typeof chrome !== "undefined" ? (chrome.storage?.session ?? null) as SessionStorageArea | null : null;
+  }
+
+  private enqueueStorageWrite(
+    epoch: number,
+    op: (sessionArea: SessionStorageArea) => Promise<void>
+  ): Promise<void> {
+    const next = this.storageQueue.then(async () => {
+      if (this.receiptEpoch !== epoch) return;
+      const sessionArea = this.getSessionStorage();
+      if (!sessionArea) return;
+      await op(sessionArea);
+    }).catch(() => undefined);
+    this.storageQueue = next;
+    return next;
+  }
+
+  private ensureReceiptHydrated(): Promise<void> {
+    if (this.receiptHydrated) return Promise.resolve();
+    if (this.receiptHydrationPromise) return this.receiptHydrationPromise;
+    const sessionArea = this.getSessionStorage();
+    if (!sessionArea) {
+      this.receiptHydrated = true;
+      return Promise.resolve();
+    }
+    const startEpoch = this.receiptEpoch;
+    const hydration = (async () => {
+      try {
+        if (!isWasmReady()) await ensureWasmReady();
+        const stored = await sessionArea.get(SAVE_RECEIPT_STORAGE_KEY);
+        if (this.receiptEpoch !== startEpoch) {
+          this.receiptHydrated = true;
+          return;
+        }
+        const raw = stored?.[SAVE_RECEIPT_STORAGE_KEY];
+        if (raw === undefined) {
+          this.receiptHydrated = true;
+          return;
+        }
+        const parsed = parsePersistedReceipt(raw);
+        if (parsed) {
+          this.receipt = parsed;
+        } else if (this.receiptEpoch === startEpoch) {
+          void this.enqueueStorageWrite(startEpoch, (s) => s.remove(SAVE_RECEIPT_STORAGE_KEY));
+        }
+        this.receiptHydrated = true;
+      } catch {
+        // Transient WASM or session storage error: preserve stored receipt and allow retry.
+        this.receiptHydrationPromise = null;
+      }
+    })();
+    this.receiptHydrationPromise = hydration;
+    return hydration;
+  }
+
+  private setReceipt(receipt: Receipt): Promise<void> {
+    const epoch = ++this.receiptEpoch;
+    this.receiptHydrated = true;
+    this.receipt = receipt;
+    const persisted: PersistedReceipt = {
+      phoneId: receipt.phoneId,
+      operationId: receipt.operationId,
+      status: receipt.status,
+    };
+    return this.enqueueStorageWrite(epoch, (s) => s.set({ [SAVE_RECEIPT_STORAGE_KEY]: persisted }));
+  }
+
+  private updateReceiptStatus(receipt: Receipt, nextStatus: SaveStatus): Promise<void> {
+    if (this.receipt !== receipt) return Promise.resolve();
+    if (isTerminalSaveStatus(receipt.status) && !isTerminalSaveStatus(nextStatus)) {
+      return Promise.resolve();
+    }
+    if (receipt.status === nextStatus) return Promise.resolve();
+    receipt.status = nextStatus;
+    const epoch = ++this.receiptEpoch;
+    const persisted: PersistedReceipt = {
+      phoneId: receipt.phoneId,
+      operationId: receipt.operationId,
+      status: receipt.status,
+    };
+    return this.enqueueStorageWrite(epoch, (s) => s.set({ [SAVE_RECEIPT_STORAGE_KEY]: persisted }));
+  }
+
+  private clearReceipt(): Promise<void> {
+    const epoch = ++this.receiptEpoch;
+    this.receiptHydrated = true;
+    this.receipt = null;
+    return this.enqueueStorageWrite(epoch, (s) => s.remove(SAVE_RECEIPT_STORAGE_KEY));
+  }
+
   async handle(message: SaveMessage, sender: chrome.runtime.MessageSender): Promise<object> {
     const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL("popup.html");
     if (message.type === "LOCALPASS_SAVE_CANDIDATE") return this.candidate(message, sender);
@@ -106,11 +281,15 @@ export class SaveBroker {
       const arm = this.arm;
       if (arm && sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id === arm.tabId &&
           sender.documentId === arm.documentId && message.operationId === arm.operationId) {
-        this.invalidate(true); return { ok: true };
+        await this.invalidate(true); return { ok: true };
       }
       return { ok: false };
     }
     if (!popup) return { ok: false, error: "Save unavailable." };
+    if (!this.receiptHydrated) {
+      if (this.getSessionStorage()) await this.ensureReceiptHydrated();
+      else this.receiptHydrated = true;
+    }
     if (message.type === "LOCALPASS_SAVE_PREPARE") return this.prepare(message.phoneId, message.mode, message.account);
     if (message.type === "LOCALPASS_GEN_PREPARE_AND_FILL") return this.prepareAndFill(message);
     if (message.type === "LOCALPASS_SAVE_VIEW") {
@@ -124,10 +303,10 @@ export class SaveBroker {
       if (this.genOutcome === "PARTIALLY_FILLED") return { ok: true, data: { status: "PARTIALLY_FILLED" } };
       return { ok: true, data: { status: "UNAVAILABLE" } };
     }
-    if (message.type === "LOCALPASS_SAVE_CANCEL") { this.invalidate(true); return { ok: true }; }
+    if (message.type === "LOCALPASS_SAVE_CANCEL") { await this.invalidate(true); return { ok: true }; }
     if (message.type === "LOCALPASS_SAVE_DISMISS") {
       if (this.arm || this.openingToken) return { ok: false, error: "Save still active." };
-      this.receipt = null;
+      await this.clearReceipt();
       this.genOutcome = null;
       return { ok: true };
     }
@@ -166,13 +345,19 @@ export class SaveBroker {
         this.openingToken = null; this.openingTab = null; this.openingWindow = null;
       }
     }
+    await this.pendingPortCancel;
+    if (this.openingToken !== token) {
+      return { ok: false, error: "Save unavailable." };
+    }
     let port: chrome.runtime.Port;
     try { port = chrome.runtime.connectNative(NATIVE_HOST_NAME); } catch {
       if (this.openingToken === token) { this.openingToken = null; this.openingTab = null; this.openingWindow = null; }
       return { ok: false, error: "Save quote unavailable." };
     }
     this.opening = port;
-    const openingDeadline = scheduleDeadline(() => { if (this.opening === port) this.invalidate(true); }, Date.now() + 120000);
+    this.openingQuoteReady = false;
+    const openingDeadline = scheduleDeadline(() => { if (this.opening === port) void this.invalidate(true); }, Date.now() + 120000);
+    let quoteReady = false;
     try {
       const reply = await exchange(port, { cmd: "save_quote", phone_id: phoneId });
       const data = reply.data;
@@ -183,38 +368,43 @@ export class SaveBroker {
           !getWasmBindings().validate_save_quote_ttl_ms(data.ttl_ms)) {
         port.disconnect(); return { ok: false, error: "Save quote unavailable." };
       }
+      quoteReady = true;
+      if (this.opening === port) this.openingQuoteReady = true;
       const currentTab = await chrome.tabs.get(tab.id);
       const currentFrame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
       const currentWindow = await chrome.windows.get(tab.windowId);
       if (this.opening !== port || !currentTab.active || !currentWindow.focused || canonicalHttpsOrigin(currentTab.url) !== origin ||
           currentFrame?.documentId !== frame.documentId || canonicalHttpsOrigin(currentFrame.url) !== origin) {
-        port.disconnect(); return { ok: false, error: "Page changed." };
+        await this.trackPortCancel(cancelAndDisconnectPort(port)); return { ok: false, error: "Page changed." };
       }
       const arm: Arm = { tabId: tab.id, windowId: tab.windowId, documentId: frame.documentId, origin, phoneId, mode, account,
         operationId: data.operation_id, expiresAt: Date.now() + data.ttl_ms, port, timer: null, handoff: false,
         receiving: false, expectedDestination: null, navigationUrl: null, navigationTimer: null, isGeneration: false };
       this.opening = null;
+      this.openingQuoteReady = false;
       this.openingToken = null;
       this.openingTab = null;
       this.openingWindow = null;
       this.arm = arm;
-      port.onDisconnect.addListener(() => { if (this.arm === arm) this.closeArm(arm); });
-      arm.timer = scheduleDeadline(() => { if (this.arm === arm) this.invalidate(true); }, arm.expiresAt);
+      port.onDisconnect.addListener(() => { if (this.arm === arm) void this.closeArm(arm, false); });
+      arm.timer = scheduleDeadline(() => { if (this.arm === arm) void this.invalidate(true); }, arm.expiresAt);
       const request: SaveArm = { type: "LOCALPASS_SAVE_ARM", operationId: arm.operationId, origin, mode, account,
         expiresAt: arm.expiresAt };
-      const accepted = await chrome.tabs.sendMessage(arm.tabId, request, { documentId: arm.documentId }) as { ok?: boolean } | undefined;
+      const accepted = await chrome.tabs.sendMessage(arm.tabId, request, { documentId: arm.documentId })
+        .catch(() => undefined) as { ok?: boolean } | undefined;
       if (this.arm !== arm || !accepted?.ok || Date.now() >= arm.expiresAt) {
-        if (this.arm === arm) this.invalidate(true);
+        if (this.arm === arm) await this.invalidate(true);
         return { ok: false, error: "No supported form was found." };
       }
       return { ok: true, data: { expiresAt: arm.expiresAt, operationId: arm.operationId } };
     } catch {
-      try { port.disconnect(); } catch { /* already closed */ }
-      if (this.arm?.port === port) this.invalidate(false);
+      if (this.arm?.port === port) await this.closeArm(this.arm, true);
+      else if (quoteReady) await this.trackPortCancel(cancelAndDisconnectPort(port));
+      else try { port.disconnect(); } catch { /* already closed */ }
       return { ok: false, error: "Save quote unavailable." };
     } finally {
       openingDeadline.cancel();
-      if (this.opening === port) this.opening = null;
+      if (this.opening === port) { this.opening = null; this.openingQuoteReady = false; }
       if (this.openingToken === token) { this.openingToken = null; this.openingTab = null; this.openingWindow = null; }
     }
   }
@@ -274,13 +464,19 @@ export class SaveBroker {
       }
     }
 
+    await this.pendingPortCancel;
+    if (this.openingToken !== token) {
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation unavailable." };
+    }
     let port: chrome.runtime.Port;
     try { port = chrome.runtime.connectNative(NATIVE_HOST_NAME); } catch {
       if (this.openingToken === token) { this.openingToken = null; this.openingTab = null; this.openingWindow = null; }
       return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save quote unavailable." };
     }
     this.opening = port;
-    const openingDeadline = scheduleDeadline(() => { if (this.opening === port) this.invalidate(true); }, Date.now() + 120000);
+    this.openingQuoteReady = false;
+    const openingDeadline = scheduleDeadline(() => { if (this.opening === port) void this.invalidate(true); }, Date.now() + 120000);
+    let quoteReady = false;
     try {
       const reply = await exchange(port, { cmd: "save_quote", phone_id: message.phoneId });
       const data = reply.data;
@@ -292,6 +488,8 @@ export class SaveBroker {
         port.disconnect();
         return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save quote unavailable." };
       }
+      quoteReady = true;
+      if (this.opening === port) this.openingQuoteReady = true;
       const currentTab = await chrome.tabs.get(tab.id);
       const currentFrame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
       const currentWindow = await chrome.windows.get(tab.windowId);
@@ -299,7 +497,7 @@ export class SaveBroker {
           !currentTab.active || currentTab.windowId === noneWindowId || !currentWindow.focused ||
           canonicalHttpsOrigin(currentTab.url) !== origin || currentFrame?.documentId !== frame.documentId ||
           canonicalHttpsOrigin(currentFrame.url) !== origin) {
-        port.disconnect();
+        await this.trackPortCancel(cancelAndDisconnectPort(port));
         return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
       }
 
@@ -326,14 +524,15 @@ export class SaveBroker {
       });
 
       this.opening = null;
+      this.openingQuoteReady = false;
       this.openingToken = null;
       this.openingTab = null;
       this.openingWindow = null;
       this.arm = arm;
       this.genBinding = binding;
 
-      port.onDisconnect.addListener(() => { if (this.arm === arm) this.closeArm(arm); });
-      arm.timer = scheduleDeadline(() => { if (this.arm === arm) this.invalidate(true); }, arm.expiresAt);
+      port.onDisconnect.addListener(() => { if (this.arm === arm) void this.closeArm(arm, false); });
+      arm.timer = scheduleDeadline(() => { if (this.arm === arm) void this.invalidate(true); }, arm.expiresAt);
 
       const fillDeadlineMs = Math.min(arm.expiresAt, Date.now() + 5000);
       const preflightRequest: GenPreflightMessage = {
@@ -351,18 +550,17 @@ export class SaveBroker {
         arm.tabId,
         preflightRequest,
         { documentId: arm.documentId }
-      ) as GenFillAck | undefined;
+      ).catch(() => undefined) as GenFillAck | undefined;
 
       if (this.arm !== arm || this.genBinding !== binding ||
           this.getNavigationGeneration(arm.tabId) !== navGen || Date.now() >= arm.expiresAt ||
           Date.now() >= fillDeadlineMs) {
-        if (this.arm === arm) this.invalidate(true);
+        if (this.arm === arm) await this.invalidate(true);
         return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
       }
 
       if (!preflightAck?.ok) {
-        try { void exchange(arm.port, { cmd: "save_cancel" }).catch(() => undefined); } catch { /* ignore */ }
-        this.closeArm(arm);
+        await this.closeArm(arm, true);
         return {
           ok: false,
           errorCode: preflightAck?.errorCode ?? "NO_ELIGIBLE_FORM",
@@ -386,7 +584,7 @@ export class SaveBroker {
           recheckFrame?.documentId !== arm.documentId ||
           canonicalHttpsOrigin(recheckFrame.url) !== arm.origin ||
           Date.now() >= arm.expiresAt || Date.now() >= fillDeadlineMs) {
-        if (this.arm === arm) this.invalidate(true);
+        if (this.arm === arm) await this.invalidate(true);
         return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
       }
 
@@ -395,8 +593,7 @@ export class SaveBroker {
         generated = generatePassword(policyCheck.policy, { deadlineMs: fillDeadlineMs });
       } catch (err) {
         generated = "";
-        try { void exchange(arm.port, { cmd: "save_cancel" }).catch(() => undefined); } catch { /* ignore */ }
-        this.closeArm(arm);
+        await this.closeArm(arm, true);
         return {
           ok: false,
           errorCode: "GENERATION_FAILED",
@@ -421,7 +618,7 @@ export class SaveBroker {
           arm.tabId,
           placeRequest,
           { documentId: arm.documentId }
-        ) as Promise<GenFillAck | undefined>;
+        ).catch(() => undefined) as Promise<GenFillAck | undefined>;
       } finally {
         placeRequest.password = "";
         generated = "";
@@ -430,7 +627,7 @@ export class SaveBroker {
 
       if (this.arm !== arm || this.genBinding !== binding ||
           this.getNavigationGeneration(arm.tabId) !== navGen || Date.now() >= arm.expiresAt) {
-        if (this.arm === arm) this.invalidate(true);
+        if (this.arm === arm) await this.invalidate(true);
         return { ok: false, errorCode: "INVALID_CONTEXT", error: "Page changed." };
       }
 
@@ -438,8 +635,7 @@ export class SaveBroker {
         if (ack?.partiallyFilled) {
           this.genOutcome = "PARTIALLY_FILLED";
           this.genBinding = Object.freeze({ ...binding, state: "PARTIALLY_FILLED" });
-          try { void exchange(arm.port, { cmd: "save_cancel" }).catch(() => undefined); } catch { /* ignore */ }
-          this.closeArm(arm);
+          await this.closeArm(arm, true);
           return {
             ok: false,
             partiallyFilled: true,
@@ -447,8 +643,7 @@ export class SaveBroker {
             error: ack.error ?? "Password partially filled. Clear the password fields on the page before retrying.",
           };
         }
-        try { void exchange(arm.port, { cmd: "save_cancel" }).catch(() => undefined); } catch { /* ignore */ }
-        this.closeArm(arm);
+        await this.closeArm(arm, true);
         return {
           ok: false,
           errorCode: ack?.errorCode ?? "NO_ELIGIBLE_FORM",
@@ -461,12 +656,13 @@ export class SaveBroker {
       void chrome.runtime.sendMessage({ type: "LOCALPASS_SAVE_EVENT" }).catch(() => undefined);
       return { ok: true, data: { status: "FILLED", expiresAt: arm.expiresAt, operationId: arm.operationId } };
     } catch {
-      try { port.disconnect(); } catch { /* already closed */ }
-      if (this.arm?.port === port) this.invalidate(false);
+      if (this.arm?.port === port) await this.closeArm(this.arm, true);
+      else if (quoteReady) await this.trackPortCancel(cancelAndDisconnectPort(port));
+      else try { port.disconnect(); } catch { /* already closed */ }
       return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save quote unavailable." };
     } finally {
       openingDeadline.cancel();
-      if (this.opening === port) this.opening = null;
+      if (this.opening === port) { this.opening = null; this.openingQuoteReady = false; }
       if (this.openingToken === token) { this.openingToken = null; this.openingTab = null; this.openingWindow = null; }
     }
   }
@@ -488,7 +684,7 @@ export class SaveBroker {
     }
     if (gen && (gen.operationId !== arm.operationId || gen.state !== "FILLED" || message.username !== gen.confirmedAccount)) {
       secret = "";
-      this.invalidate(true);
+      await this.invalidate(true);
       return { ok: false, error: "Save unavailable." };
     }
     if (Date.now() >= arm.expiresAt || typeof message.username !== "string" || !validAccount(message.username) ||
@@ -496,7 +692,7 @@ export class SaveBroker {
         !validPassword(secret) || typeof message.destination !== "string" ||
         canonicalHttpsOrigin(message.destination) !== arm.origin ||
         !Number.isSafeInteger(message.deadlineMs) || message.deadlineMs <= Date.now() || message.deadlineMs > Date.now() + 5000) {
-      if (arm) this.invalidate(true);
+      if (arm) await this.invalidate(true);
       return { ok: false, error: "Save unavailable." };
     }
     let destination: string;
@@ -506,7 +702,7 @@ export class SaveBroker {
           (arm.navigationUrl !== null && arm.navigationUrl !== parsed.href)) throw new Error();
       destination = parsed.href;
     } catch {
-      secret = ""; this.invalidate(true); return { ok: false, error: "Save unavailable." };
+      secret = ""; await this.invalidate(true); return { ok: false, error: "Save unavailable." };
     }
     arm.receiving = true;
     arm.expectedDestination = destination;
@@ -523,11 +719,12 @@ export class SaveBroker {
         Date.now() >= message.deadlineMs || !secret) {
       secret = "";
       secretExpiry.cancel();
-      if (this.arm === arm) this.invalidate(true);
+      if (this.arm === arm) await this.invalidate(true);
       return { ok: false, error: "Save unavailable." };
     }
     arm.handoff = true;
-    this.receipt = { phoneId: arm.phoneId, operationId: arm.operationId, status: "UNKNOWN", cancelRequested: false };
+    const receipt: Receipt = { phoneId: arm.phoneId, operationId: arm.operationId, status: "UNKNOWN", cancelRequested: false };
+    const persistInitial = this.setReceipt(receipt);
     try {
       const request = { cmd: "save_password", origin: arm.origin, top_level_origin: arm.origin,
         mode: arm.mode, username: message.username, new_password: secret, deadline_ms: message.deadlineMs };
@@ -537,78 +734,82 @@ export class SaveBroker {
       secretExpiry.cancel();
       const reply = await response;
       if (!reply.ok || !validStatus(reply.data?.status) || reply.data?.operation_id !== arm.operationId) throw new Error();
-      if (this.receipt?.operationId === arm.operationId) this.receipt.status = reply.data.status;
-      if (this.arm === arm) this.closeArm(arm);
-      return { ok: true, data: { status: reply.data.status } };
+      await persistInitial;
+      await this.updateReceiptStatus(receipt, reply.data.status);
+      if (this.arm === arm) void this.closeArm(arm, false);
+      return { ok: true, data: { status: receipt.status } };
     } catch {
       secret = "";
       secretExpiry.cancel();
-      if (this.arm === arm) this.closeArm(arm);
+      if (this.arm === arm) void this.closeArm(arm, false);
+      await persistInitial;
       return { ok: false, error: "Save status unknown." };
     }
   }
 
   beforeNavigate(tabId: number, url: string): void {
     this.bumpNavigationGeneration(tabId);
-    if (!isWasmReady()) { this.invalidate(true); return; }
-    if (this.openingTab === tabId) { this.invalidate(true); return; }
-    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { this.invalidate(true); return; }
+    if (!this.arm && !this.openingToken && !this.genBinding) return;
+    if (!isWasmReady()) { void this.invalidate(true); return; }
+    if (this.openingTab === tabId) { void this.invalidate(true); return; }
+    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { void this.invalidate(true); return; }
     const arm = this.arm;
     if (!arm || arm.tabId !== tabId) return;
-    if (canonicalHttpsOrigin(url) !== arm.origin) { this.invalidate(true); return; }
+    if (canonicalHttpsOrigin(url) !== arm.origin) { void this.invalidate(true); return; }
     if (arm.receiving || arm.handoff) {
-      if (arm.expectedDestination !== url) this.invalidate(true);
+      if (arm.expectedDestination !== url) void this.invalidate(true);
       else arm.navigationUrl = url;
       return;
     }
     arm.navigationTimer?.cancel();
     arm.navigationUrl = url;
     arm.navigationTimer = scheduleDeadline(() => {
-      if (this.arm === arm && !arm.receiving && !arm.handoff) this.invalidate(true);
+      if (this.arm === arm && !arm.receiving && !arm.handoff) void this.invalidate(true);
     }, Date.now() + 250);
   }
   sameDocumentNavigation(tabId: number): void {
     this.bumpNavigationGeneration(tabId);
-    if (this.openingTab === tabId) { this.invalidate(true); return; }
-    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { this.invalidate(true); return; }
+    if (this.openingTab === tabId) { void this.invalidate(true); return; }
+    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { void this.invalidate(true); return; }
     const arm = this.arm;
     if (!arm || arm.tabId !== tabId || arm.receiving || arm.handoff) return;
     arm.navigationTimer?.cancel();
     arm.navigationTimer = scheduleDeadline(() => {
-      if (this.arm === arm && !arm.receiving && !arm.handoff) this.invalidate(true);
+      if (this.arm === arm && !arm.receiving && !arm.handoff) void this.invalidate(true);
     }, Date.now() + 250);
   }
   committed(tabId: number, documentId: string | undefined, url: string): void {
     this.bumpNavigationGeneration(tabId);
-    if (!isWasmReady()) { this.invalidate(true); return; }
-    if (this.openingTab === tabId) { this.invalidate(true); return; }
-    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { this.invalidate(true); return; }
+    if (!this.arm && !this.openingToken && !this.genBinding) return;
+    if (!isWasmReady()) { void this.invalidate(true); return; }
+    if (this.openingTab === tabId) { void this.invalidate(true); return; }
+    if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { void this.invalidate(true); return; }
     const arm = this.arm;
     if (!arm || arm.tabId !== tabId || documentId === arm.documentId) return;
-    if (!(arm.handoff && arm.expectedDestination === url)) this.invalidate(true);
+    if (!(arm.handoff && arm.expectedDestination === url)) void this.invalidate(true);
   }
 
   invalidateTab(tabId: number): void {
-    if (this.arm?.tabId === tabId || this.openingTab === tabId || this.genBinding?.tabId === tabId) this.invalidate(true);
+    if (this.arm?.tabId === tabId || this.openingTab === tabId || this.genBinding?.tabId === tabId) void this.invalidate(true);
   }
   activateTab(tabId: number): void {
     if ((this.arm && this.arm.tabId !== tabId) ||
         (this.openingTab !== null && this.openingTab !== tabId) ||
-        (this.genBinding && this.genBinding.tabId !== tabId)) this.invalidate(true);
+        (this.genBinding && this.genBinding.tabId !== tabId)) void this.invalidate(true);
   }
 
   focusWindow(windowId: number): void {
     const noneWindowId = chrome.windows?.WINDOW_ID_NONE ?? -1;
     if (windowId === noneWindowId) {
-      if (this.arm || this.openingToken || this.genBinding) this.invalidate(true);
+      if (this.arm || this.openingToken || this.genBinding) void this.invalidate(true);
       return;
     }
     if ((this.arm && this.arm.windowId !== windowId) ||
         (this.openingWindow !== null && this.openingWindow !== windowId) ||
-        (this.genBinding && this.genBinding.windowId !== windowId)) this.invalidate(true);
+        (this.genBinding && this.genBinding.windowId !== windowId)) void this.invalidate(true);
   }
 
-  private closeArm(arm: Arm): void {
+  private async closeArm(arm: Arm, sendCancel = false): Promise<void> {
     if (this.arm === arm) this.arm = null;
     if (this.genBinding?.operationId === arm.operationId) this.genBinding = null;
     void chrome.runtime.sendMessage({ type: "LOCALPASS_SAVE_EVENT" }).catch(() => undefined);
@@ -620,24 +821,42 @@ export class SaveBroker {
       const disarmGen: GenDisarmMessage = { type: "LOCALPASS_GEN_DISARM", operationId: arm.operationId };
       void chrome.tabs.sendMessage(arm.tabId, disarmGen, { documentId: arm.documentId }).catch(() => undefined);
     }
-    try { arm.port.disconnect(); } catch { /* already closed */ }
+    if (sendCancel && !arm.handoff) {
+      await this.trackPortCancel(cancelAndDisconnectPort(arm.port));
+      void chrome.runtime.sendMessage({ type: "LOCALPASS_SAVE_EVENT" }).catch(() => undefined);
+    } else {
+      try { arm.port.disconnect(); } catch { /* already closed */ }
+    }
   }
-  invalidate(requestCancel: boolean): void {
+  async invalidate(requestCancel: boolean): Promise<void> {
     this.openingToken = null;
     this.openingTab = null;
     this.openingWindow = null;
     this.genBinding = null;
-    if (this.opening) { const port = this.opening; this.opening = null; try { port.disconnect(); } catch { /* closed */ } }
+    let openingClose: Promise<void> | null = null;
+    if (this.opening) {
+      const port = this.opening;
+      const wasQuoteReady = this.openingQuoteReady;
+      this.opening = null;
+      this.openingQuoteReady = false;
+      if (requestCancel && wasQuoteReady) {
+        openingClose = this.trackPortCancel(cancelAndDisconnectPort(port));
+      } else {
+        try { port.disconnect(); } catch { /* closed */ }
+      }
+    }
     const arm = this.arm;
-    if (arm) this.closeArm(arm);
+    const armClose = arm ? this.closeArm(arm, requestCancel && !arm.handoff) : null;
+    if (openingClose) await openingClose;
+    if (armClose) await armClose;
+    if (requestCancel && !this.receiptHydrated) await this.ensureReceiptHydrated();
     const receipt = this.receipt;
     if (requestCancel && receipt && (receipt.status === "PENDING" || receipt.status === "UNKNOWN") && !receipt.cancelRequested) {
       receipt.cancelRequested = true;
-      void this.control("save_cancel", receipt.phoneId, receipt.operationId).then((status) => {
-        if (this.receipt !== receipt) return;
-        if (status === "NOT_SAVED" || status === "DONE") receipt.status = status;
-        else receipt.cancelRequested = false;
-      });
+      const status = await this.control("save_cancel", receipt.phoneId, receipt.operationId);
+      if (this.receipt !== receipt) return;
+      if (status === "NOT_SAVED" || status === "DONE") await this.updateReceiptStatus(receipt, status);
+      else receipt.cancelRequested = false;
     }
   }
   private async control(cmd: "save_cancel" | "save_status", phoneId: string, operationId: string): Promise<SaveStatus> {
@@ -663,7 +882,7 @@ export class SaveBroker {
     if (!receipt) return { ok: true, data: { status: "UNKNOWN" } };
     if (receipt.status === "DONE" || receipt.status === "NOT_SAVED") return { ok: true, data: { status: receipt.status } };
     const status = await this.control("save_status", receipt.phoneId, receipt.operationId);
-    if (this.receipt === receipt) receipt.status = status;
-    return { ok: true, data: { status } };
+    await this.updateReceiptStatus(receipt, status);
+    return { ok: true, data: { status: this.receipt === receipt ? receipt.status : status } };
   }
 }

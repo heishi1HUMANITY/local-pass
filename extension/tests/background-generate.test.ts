@@ -352,4 +352,45 @@ test("maxLength decline forwards structured maxLength error data", async () => {
   assert.equal(res.errorCode, "MAX_LENGTH_EXCEEDED");
   assert.equal(res.maxLength, 16);
   assert.equal(env.sentSnapshots.some((m) => (m as { type?: string }).type === "LOCALPASS_GEN_PLACE"), false);
+  assert.deepEqual(env.ports[0]?.commands.map((c) => c.cmd), ["save_quote", "save_cancel"]);
+  assert.equal(env.ports[0]?.closed, true);
+});
+
+test("preflight and placement throws or declines await save_cancel before closing port", async () => {
+  const env1 = setupEnv({
+    sendMessageHandler: async () => { throw new Error("No receiver"); },
+  });
+  const broker1 = new SaveBroker();
+  const res1 = await broker1.handle({
+    type: "LOCALPASS_GEN_PREPARE_AND_FILL",
+    phoneId: "phone-1",
+    mode: "create",
+    account: "alice",
+    policy: createDefaultPasswordPolicy(),
+    targetModeConfirmed: true,
+    recoveryConfirmed: true,
+  }, env1.popup) as { ok: boolean };
+  assert.equal(res1.ok, false);
+  assert.deepEqual(env1.ports[0]?.commands.map((c) => c.cmd), ["save_quote", "save_cancel"]);
+  assert.equal(env1.ports[0]?.closed, true);
+
+  const env2 = setupEnv({
+    sendMessageHandler: async (msg) => {
+      if ((msg as { type?: string }).type === "LOCALPASS_GEN_PREFLIGHT") return { ok: true };
+      throw new Error("Frame unloaded");
+    },
+  });
+  const broker2 = new SaveBroker();
+  const res2 = await broker2.handle({
+    type: "LOCALPASS_GEN_PREPARE_AND_FILL",
+    phoneId: "phone-1",
+    mode: "create",
+    account: "alice",
+    policy: createDefaultPasswordPolicy(),
+    targetModeConfirmed: true,
+    recoveryConfirmed: true,
+  }, env2.popup) as { ok: boolean };
+  assert.equal(res2.ok, false);
+  assert.deepEqual(env2.ports[0]?.commands.map((c) => c.cmd), ["save_quote", "save_cancel"]);
+  assert.equal(env2.ports[0]?.closed, true);
 });
