@@ -837,7 +837,7 @@ async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerSte
           const revoke = params.revoke !== undefined ? Boolean(params.revoke) : true;
           if (revoke) permission = false;
           else sourceOK = false;
-          broker.invalidate(true);
+          await broker.invalidate(true);
           if (phase === "quoted" || phase === "pc") phase = "closed";
           steps.push({ step: i, action: ev.action, decision: "cancel", state: { phase } });
           break;
@@ -847,7 +847,7 @@ async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerSte
       }
     }
   } finally {
-    broker.invalidate(false);
+    await broker.invalidate(false);
     env.restore();
     Date.now = realNow;
   }
@@ -966,7 +966,7 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
         }
         case "FailOrExpire": {
           phoneStatus = "NOT_SAVED";
-          broker.invalidate(true);
+          await broker.invalidate(true);
           phase = "failed";
           steps.push({ step: i, action: ev.action, decision: "timeout", state: { phase } });
           break;
@@ -976,7 +976,7 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
       }
     }
   } finally {
-    broker.invalidate(false);
+    await broker.invalidate(false);
     env.restore();
   }
 

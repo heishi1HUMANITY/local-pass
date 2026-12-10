@@ -138,9 +138,12 @@ test("background webNavigation optional permission enable, denial, and revocatio
   assert.equal(ports.length, 1);
   assert.equal(ports[0]?.closed, false);
 
-  // 3) Revoke webNavigation while armed: disconnects quote port, disarms tab, removes nav listeners.
+  // 3) Revoke webNavigation while armed: sends save_cancel, disconnects quote port, disarms tab, removes nav listeners.
   hasWebNav = false;
   onPermRemoved.emit({ permissions: ["webNavigation"] });
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  assert.equal(ports[0]?.commands[1]?.cmd, "save_cancel");
   assert.equal(ports[0]?.closed, true);
   assert.ok(tabMessages.some((m) => (m as { type?: string }).type === "LOCALPASS_SAVE_DISARM"));
   assert.equal(navSignals.onBeforeNavigate.listeners.size, 0);

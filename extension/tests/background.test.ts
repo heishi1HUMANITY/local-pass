@@ -83,7 +83,7 @@ function createHarness(overrides?: {
   return { controller, nativeCalls, deliveredMessages };
 }
 
-test("manifest.json permissions are strictly nativeMessaging, activeTab, tabs", () => {
+test("manifest.json permissions are strictly nativeMessaging, activeTab, tabs, storage", () => {
   const manifestPath = path.resolve(process.cwd(), "manifest.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
     manifest_version: number;
@@ -95,7 +95,7 @@ test("manifest.json permissions are strictly nativeMessaging, activeTab, tabs", 
     content_security_policy?: { extension_pages?: string };
   };
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ["nativeMessaging", "activeTab", "tabs"]);
+  assert.deepEqual(manifest.permissions, ["nativeMessaging", "activeTab", "tabs", "storage"]);
   assert.deepEqual(manifest.optional_permissions, ["webNavigation"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.optional_host_permissions, undefined);
@@ -123,6 +123,10 @@ test("extension source code never references navigator.clipboard or chrome.stora
     assert.equal(src.includes("clipboard"), false, `${rel} must not touch clipboard`);
     assert.equal(src.includes("chrome.storage"), false, `${rel} must not use chrome.storage`);
   }
+  const bgSaveSrc = readFileSync(path.resolve(process.cwd(), "src/background-save.ts"), "utf8");
+  assert.equal(bgSaveSrc.includes("clipboard"), false, "src/background-save.ts must not touch clipboard");
+  assert.equal(/\bchrome\s*\??\.\s*storage(?!\s*\??\.\s*session\b)/.test(bgSaveSrc), false, "src/background-save.ts may only use chrome.storage.session");
+  assert.equal(/\bsetAccessLevel\b/.test(bgSaveSrc), false, "src/background-save.ts must not call setAccessLevel");
 });
 
 test("derives trusted origin from sender.tab.url & sender.origin, ignoring forged message fields", async () => {

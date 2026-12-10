@@ -113,7 +113,7 @@ function removeNavigationListener(): void {
   fragmentNavigation = null;
 }
 chrome.permissions.onRemoved.addListener((permissions) => {
-  if (permissions.permissions?.includes("webNavigation")) { saveBroker.invalidate(true); removeNavigationListener(); }
+  if (permissions.permissions?.includes("webNavigation")) { void saveBroker.invalidate(true); removeNavigationListener(); }
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   saveBroker.invalidateTab(tabId);

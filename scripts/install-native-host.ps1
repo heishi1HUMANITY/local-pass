@@ -10,7 +10,7 @@
 .PARAMETER Browser
     Target browser registry: All, Chrome, or Edge. Default: All.
 .PARAMETER ManifestDir
-    Directory where com.localpass.helper.json will be written. Defaults to $env:LOCALAPPDATA\LocalPass.
+    Directory where com.localpass.helper.chrome.json and com.localpass.helper.edge.json will be written. Defaults to $env:LOCALAPPDATA\LocalPass.
 #>
 [CmdletBinding()]
 param(
@@ -35,11 +35,115 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
-if ($ExtensionId -notmatch '^[a-p]{32}$' -or @($AdditionalExtensionIds | Where-Object { $_ -notmatch '^[a-p]{32}$' }).Count -gt 0) {
+function Assert-LocalPathNoAdsOrUnc {
+    param(
+        [string]$RawPath,
+        [string]$ParamName
+    )
+    if ([string]::IsNullOrWhiteSpace($RawPath)) {
+        throw "$ParamName must not be empty."
+    }
+    $trimmed = $RawPath.Trim()
+    if ($trimmed -match '^(?:[\\/]{2}|\\\?\?\\)') {
+        throw "$ParamName must be a local path, not a UNC or network path."
+    }
+    if (($trimmed.Contains(':') -and $trimmed -notmatch '^[A-Za-z]:[\\/]') -or
+        ($trimmed.Length -gt 2 -and $trimmed.IndexOf(':', 2) -ge 0)) {
+        throw "$ParamName must not contain NTFS alternate data streams or invalid drive syntax."
+    }
+}
+
+function Assert-LocalDriveAndAncestors {
+    param(
+        [string]$FullPath,
+        [string]$ParamName,
+        [bool]$RejectLeafReparse,
+        [int]$Depth = 0
+    )
+    if ($Depth -gt 16) {
+        throw "$ParamName exceeds maximum reparse-point resolution depth."
+    }
+    if ($FullPath -notmatch '^[A-Za-z]:\\' -or ($FullPath.Length -gt 2 -and $FullPath.IndexOf(':', 2) -ge 0)) {
+        throw "$ParamName must resolve to a local drive path."
+    }
+    $rootPath = [System.IO.Path]::GetPathRoot($FullPath)
+    $driveInfo = New-Object System.IO.DriveInfo($rootPath)
+    if ($driveInfo.DriveType -in @(
+        [System.IO.DriveType]::Network,
+        [System.IO.DriveType]::NoRootDirectory,
+        [System.IO.DriveType]::Unknown
+    )) {
+        throw "$ParamName must reside on a local fixed/removable drive, not a network or unknown drive."
+    }
+
+    if ($RejectLeafReparse -and (Test-Path -LiteralPath $FullPath)) {
+        $leaf = Get-Item -LiteralPath $FullPath -Force
+        if (($leaf.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "$ParamName must not be a symlink or reparse point."
+        }
+    }
+
+    $current = if ($RejectLeafReparse) { Split-Path -Parent $FullPath } else { $FullPath }
+    while (-not [string]::IsNullOrEmpty($current) -and $current -ne $rootPath) {
+        if (Test-Path -LiteralPath $current) {
+            $dirItem = Get-Item -LiteralPath $current -Force
+            if (($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $targets = @($dirItem.Target)
+                if ($targets.Count -ne 1) {
+                    throw "$ParamName contains a reparse-point directory with an unresolvable target."
+                }
+                $targetStr = ([string]$targets[0]).Trim()
+                if ($targetStr -match '^(?:\\\?\?\\|\\\\\?\\)([A-Za-z]:[\\/].*)$') {
+                    $targetStr = $Matches[1]
+                }
+                if ([string]::IsNullOrWhiteSpace($targetStr) -or
+                    $targetStr -match '^(?:[\\/]{2}|\\\?\?\\|UNC[\\/]|Volume\{)' -or
+                    ($targetStr.Contains(':') -and $targetStr -notmatch '^[A-Za-z]:[\\/]') -or
+                    ($targetStr.Length -gt 2 -and $targetStr.IndexOf(':', 2) -ge 0)) {
+                    throw "$ParamName contains a reparse-point directory pointing to a network or non-local path."
+                }
+                $resolvedTarget = if ($targetStr -match '^[A-Za-z]:[\\/]') {
+                    [System.IO.Path]::GetFullPath($targetStr)
+                } else {
+                    [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $current) $targetStr))
+                }
+                Assert-LocalDriveAndAncestors -FullPath $resolvedTarget -ParamName $ParamName -RejectLeafReparse $false -Depth ($Depth + 1)
+            }
+        }
+        $parent = Split-Path -Parent $current
+        if ($parent -eq $current) { break }
+        $current = $parent
+    }
+}
+
+if ([string]::IsNullOrEmpty($ExtensionId) -or $ExtensionId -cnotmatch '^[a-p]{32}$') {
     throw "Extension IDs must be 32 lowercase characters from a to p."
 }
-if ($BinaryPath) {
-    $ExePath = (Resolve-Path -LiteralPath $BinaryPath).Path
+foreach ($ExtraId in $AdditionalExtensionIds) {
+    if ([string]::IsNullOrEmpty($ExtraId) -or $ExtraId -cnotmatch '^[a-p]{32}$') {
+        throw "Extension IDs must be 32 lowercase characters from a to p."
+    }
+}
+
+if ($PSBoundParameters.ContainsKey("BinaryPath")) {
+    Assert-LocalPathNoAdsOrUnc -RawPath $BinaryPath -ParamName "BinaryPath"
+    if ($BinaryPath -match '[*?]') {
+        throw "BinaryPath must not contain wildcard characters."
+    }
+    $CandidateBinary = [System.IO.Path]::GetFullPath($BinaryPath)
+    Assert-LocalDriveAndAncestors -FullPath $CandidateBinary -ParamName "BinaryPath" -RejectLeafReparse $true
+    if (-not (Test-Path -LiteralPath $CandidateBinary -PathType Leaf)) {
+        throw "BinaryPath does not exist or is not a file: $BinaryPath"
+    }
+    $ResolvedBinary = Resolve-Path -LiteralPath $CandidateBinary
+    if ($ResolvedBinary.Provider.Name -ne "FileSystem") {
+        throw "BinaryPath must resolve to a local FileSystem path."
+    }
+    $ExePath = $ResolvedBinary.ProviderPath
+    Assert-LocalDriveAndAncestors -FullPath $ExePath -ParamName "BinaryPath" -RejectLeafReparse $true
+    if ([System.IO.Path]::GetExtension($ExePath) -ine ".exe") {
+        throw "BinaryPath must point to a local .exe file."
+    }
 } else {
     $ProfileDir = if ($Release) { "release" } else { "debug" }
     $CargoArgs = @("build", "--locked", "-p", "localpass-pc-helper")
@@ -49,17 +153,37 @@ if ($BinaryPath) {
         & cargo @CargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
     } finally { Pop-Location }
-    $ExePath = (Resolve-Path (Join-Path $RepoRoot "target\$ProfileDir\localpass-pc-helper.exe")).Path
+    $ExePath = (Resolve-Path -LiteralPath (Join-Path $RepoRoot "target\$ProfileDir\localpass-pc-helper.exe")).ProviderPath
 }
 
-New-Item -ItemType Directory -Path $ManifestDir -Force | Out-Null
-$ManifestPath = Join-Path $ManifestDir "com.localpass.helper.json"
+Assert-LocalPathNoAdsOrUnc -RawPath $ManifestDir -ParamName "ManifestDir"
+if ($ManifestDir -match '[*?]') {
+    throw "ManifestDir must not contain wildcard characters."
+}
+$ResolvedManifestDir = [System.IO.Path]::GetFullPath($ManifestDir)
+Assert-LocalDriveAndAncestors -FullPath $ResolvedManifestDir -ParamName "ManifestDir" -RejectLeafReparse $false
+[System.IO.Directory]::CreateDirectory($ResolvedManifestDir) | Out-Null
 
 $Origins = New-Object System.Collections.Generic.List[string]
-$Origins.Add("chrome-extension://$ExtensionId/")
-foreach ($ExtraId in $AdditionalExtensionIds) {
-    if (-not [string]::IsNullOrWhiteSpace($ExtraId)) {
-        $Origins.Add("chrome-extension://$ExtraId/")
+$SeenOrigins = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+foreach ($OriginId in @($ExtensionId) + @($AdditionalExtensionIds)) {
+    $OriginUri = "chrome-extension://$OriginId/"
+    if ($SeenOrigins.Add($OriginUri)) {
+        $Origins.Add($OriginUri)
+    }
+}
+
+$Targets = @()
+if ($Browser -eq "All" -or $Browser -eq "Chrome") {
+    $Targets += [ordered]@{
+        ManifestPath = Join-Path $ResolvedManifestDir "com.localpass.helper.chrome.json"
+        RegKey       = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.localpass.helper"
+    }
+}
+if ($Browser -eq "All" -or $Browser -eq "Edge") {
+    $Targets += [ordered]@{
+        ManifestPath = Join-Path $ResolvedManifestDir "com.localpass.helper.edge.json"
+        RegKey       = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.localpass.helper"
     }
 }
 
@@ -70,25 +194,18 @@ $ManifestObj = [ordered]@{
     type            = "stdio"
     allowed_origins = $Origins
 }
-
 $ManifestJson = $ManifestObj | ConvertTo-Json -Depth 4
-[System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "Wrote Native Messaging manifest: $ManifestPath" -ForegroundColor Green
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
-$RegTargets = @()
-if ($Browser -eq "All" -or $Browser -eq "Chrome") {
-    $RegTargets += "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.localpass.helper"
-}
-if ($Browser -eq "All" -or $Browser -eq "Edge") {
-    $RegTargets += "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.localpass.helper"
-}
+foreach ($Target in $Targets) {
+    [System.IO.File]::WriteAllText($Target.ManifestPath, $ManifestJson, $Utf8NoBom)
+    Write-Host "Wrote Native Messaging manifest: $($Target.ManifestPath)" -ForegroundColor Green
 
-foreach ($RegKey in $RegTargets) {
-    if (-not (Test-Path $RegKey)) {
-        New-Item -Path $RegKey -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $Target.RegKey)) {
+        New-Item -Path $Target.RegKey -Force | Out-Null
     }
-    Set-ItemProperty -Path $RegKey -Name "(Default)" -Value $ManifestPath
-    Write-Host "Registered: $RegKey -> $ManifestPath" -ForegroundColor Green
+    Set-ItemProperty -LiteralPath $Target.RegKey -Name "(Default)" -Value $Target.ManifestPath
+    Write-Host "Registered: $($Target.RegKey) -> $($Target.ManifestPath)" -ForegroundColor Green
 }
 
 Write-Host "LocalPass Native Messaging host installed successfully." -ForegroundColor Cyan

@@ -15,6 +15,7 @@ import {
   checkSupplyChainGuardrails,
   checkDocAndModelIntegrity,
   checkEnglishOnlyDocs,
+  checkInstallerGuardrails,
   checkSpecSync,
   parseManifestActivities,
   stripRustComments,
@@ -1716,4 +1717,99 @@ test("LP-ARCH-001 enforces transport NoiseSession, typed library errors, and no 
 
   // Real repository must pass LP-ARCH-001 with zero violations.
   assert.deepEqual(checkRustCrateBoundaries(REPO_ROOT), []);
+});
+
+test("LP-SEC-001 allows chrome.storage.session only in background-save.ts and blocks all storage bypasses & unsafe installer patterns", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "extension/manifest.json",
+        JSON.stringify({
+          manifest_version: 3,
+          permissions: ["nativeMessaging", "activeTab", "tabs", "storage"],
+          content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+        })
+      );
+      writeFixtureFile(
+        root,
+        "extension/src/background-save.ts",
+        `// chrome.storage.local in comment is ignored\nconst s = chrome.storage?.session;\nexport { s };\n`
+      );
+      writeFixtureFile(
+        root,
+        "extension/src/background-core.ts",
+        `const a = chrome.storage.session;\nconst b = chrome\n  .storage.local;\nconst c = chrome["storage"];\nconst { storage } = chrome;\nconst d = Reflect.get(chrome, "storage");\nconst e = navigator.storage;\nconst g = browser.storage;\nconst h = api.storage.local;\nexport { a, b, c, storage, d, e, g, h };\n`
+      );
+      writeFixtureFile(
+        root,
+        "extension/src/content.ts",
+        `const f = chrome.storage.session;\nexport { f };\n`
+      );
+      writeFixtureFile(
+        root,
+        "extension/src/background-save-bad.ts",
+        `export {};\n`
+      );
+    },
+    (root) => {
+      const ext = checkExtensionGuardrails(root);
+      assert.equal(ext.some((v) => v.rel === "extension/manifest.json"), false);
+      assert.equal(ext.some((v) => v.rel === "extension/src/background-save.ts"), false);
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-core.ts" && /outside extension\/src\/background-save\.ts/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-core.ts" && /local\/sync\/managed/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-core.ts" && /browser\.storage/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-core.ts" && /Bracket access/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-core.ts" && /Destructuring/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-core.ts" && /Reflect\.get/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-core.ts" && /navigator\.storage/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/content.ts" && /outside extension\/src\/background-save\.ts/.test(v.message)));
+    }
+  );
+
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "extension/manifest.json",
+        JSON.stringify({
+          manifest_version: 3,
+          permissions: ["nativeMessaging", "activeTab", "tabs", "unlimitedStorage"],
+          content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+        })
+      );
+      writeFixtureFile(
+        root,
+        "extension/src/background-save.ts",
+        `const x = chrome.storage;\nconst y = chrome.storage.local;\nconst z = chrome.storage.session.setAccessLevel;\nconst w = chrome.storage.session["setAccessLevel"];\nexport { x, y, z, w };\n`
+      );
+      writeFixtureFile(
+        root,
+        "scripts/install-native-host.ps1",
+        `<#\ncom.localpass.helper.chrome.json com.localpass.helper.edge.json\n#>\nif ($ExtensionId -inotmatch '^[a-p]{32}$') { throw "bad" }\nif (Test-Path $x) {}\n$p = "HKLM:\\Software\\Test"\n`
+      );
+      writeFixtureFile(
+        root,
+        "scripts/uninstall-native-host.ps1",
+        `if (Test-Path $RegKey) { Remove-Item -Path $RegKey -Force }\n`
+      );
+    },
+    (root) => {
+      const ext = checkExtensionGuardrails(root);
+      assert.ok(ext.some((v) => v.rel === "extension/manifest.json" && /unlimitedStorage/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-save.ts" && /only access chrome\.storage\.session/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-save.ts" && /local\/sync\/managed/.test(v.message)));
+      assert.ok(ext.some((v) => v.rel === "extension/src/background-save.ts" && /setAccessLevel/.test(v.message)));
+
+      const inst = checkInstallerGuardrails(root);
+      assert.ok(inst.some((v) => v.rel === "scripts/install-native-host.ps1" && /HKLM:/.test(v.message)));
+      assert.ok(inst.some((v) => v.rel === "scripts/install-native-host.ps1" && /-cnotmatch/.test(v.message)));
+      assert.ok(inst.some((v) => v.rel === "scripts/install-native-host.ps1" && /separate Chrome and Edge/.test(v.message)));
+      assert.ok(inst.some((v) => v.rel === "scripts/install-native-host.ps1" && /-LiteralPath/.test(v.message)));
+      assert.ok(inst.some((v) => v.rel === "scripts/uninstall-native-host.ps1" && /-LiteralPath/.test(v.message)));
+    }
+  );
+
+  assert.deepEqual(checkExtensionGuardrails(REPO_ROOT), []);
+  assert.deepEqual(checkInstallerGuardrails(REPO_ROOT), []);
 });

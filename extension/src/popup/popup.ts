@@ -981,8 +981,10 @@ saveEnable.addEventListener("click", (event) => {
 saveDisable.addEventListener("click", (event) => {
   if (!event.isTrusted) return;
   void (async () => {
-    await sendSave({ type: "LOCALPASS_SAVE_CANCEL" });
-    await chrome.permissions.remove({ permissions: ["webNavigation"] });
+    await Promise.all([
+      chrome.permissions.remove({ permissions: ["webNavigation"] }),
+      sendSave({ type: "LOCALPASS_SAVE_CANCEL" }),
+    ]);
     setSaveFeedback("Save disabled.");
     await updateSavePermission();
   })();
