@@ -27,7 +27,7 @@ export type ListDevicesData = { devices: Array<DeviceInfo>, };
 
 export type RemoveDeviceData = { removed: boolean, phone_id: string, };
 
-export type FillData = { status: FillStatus, username?: string, secret?: string, max_use_ttl_ms?: number, origin: string, };
+export type FillData = { status: FillStatus, username?: string, secret?: string, max_use_ttl_ms?: number, received_at_ms?: number, origin: string, };
 
 export type NativeCommand = { "cmd": "status" } | { "cmd": "set_preferences", allow_dev_localhost: boolean, } | { "cmd": "start_pair", pc_name?: string, bind_addr?: string, } | { "cmd": "wait_pair", timeout_ms?: number, } | { "cmd": "get_pair_status" } | { "cmd": "confirm_pair", session_id: string, confirmed: boolean, } | { "cmd": "list_devices" } | { "cmd": "remove_device", phone_id: string, } | { "cmd": "fill", origin: string, top_level_origin: string, action: FillAction, phone_id?: string, endpoint?: string, timeout_ms?: number, };
 

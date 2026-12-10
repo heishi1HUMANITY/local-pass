@@ -27,13 +27,32 @@ const controller = new BackgroundController({
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const active = tabs[0];
     if (!active) return null;
-    return { id: active.id, url: active.url };
+    return { id: active.id, url: active.url, active: active.active, windowId: active.windowId };
   },
 
   getTab: async (tabId: number) => {
     try {
       const tab = await chrome.tabs.get(tabId);
-      return { id: tab.id, url: tab.url };
+      return { id: tab.id, url: tab.url, active: tab.active, windowId: tab.windowId };
+    } catch {
+      return null;
+    }
+  },
+
+  getWindow: async (windowId: number) => {
+    try {
+      const browserWin = await chrome.windows.get(windowId);
+      return { id: browserWin.id, focused: browserWin.focused };
+    } catch {
+      return null;
+    }
+  },
+
+  getFrame: async (tabId: number, frameId: number) => {
+    if (!chrome.webNavigation?.getFrame) return undefined;
+    try {
+      const frame = await chrome.webNavigation.getFrame({ tabId, frameId });
+      return frame ? { url: frame.url, documentId: frame.documentId } : null;
     } catch {
       return null;
     }
@@ -42,7 +61,7 @@ const controller = new BackgroundController({
   sendTabMessage: (
     tabId: number,
     message: InjectCredentialsMessage,
-    options: { frameId: number }
+    options: { frameId: number; documentId?: string }
   ) =>
     new Promise<InjectCredentialsAck | undefined>((resolve, reject) => {
       chrome.tabs.sendMessage(tabId, message, options, (response) => {
@@ -63,9 +82,11 @@ let historyNavigation: typeof chrome.webNavigation.onHistoryStateUpdated | null 
 let fragmentNavigation: typeof chrome.webNavigation.onReferenceFragmentUpdated | null = null;
 const onBeforeNavigate = ({ tabId, frameId, url }: chrome.webNavigation.WebNavigationFramedCallbackDetails) => {
   if (frameId === 0) saveBroker.beforeNavigate(tabId, url);
+  controller.onFrameNavigated(tabId, frameId);
 };
 const onCommitted = ({ tabId, frameId, documentId, url }: chrome.webNavigation.WebNavigationTransitionCallbackDetails) => {
   if (frameId === 0) saveBroker.committed(tabId, documentId, url);
+  controller.onFrameNavigated(tabId, frameId);
 };
 const onSameDocumentNavigation = ({ tabId, frameId }: chrome.webNavigation.WebNavigationTransitionCallbackDetails) => {
   if (frameId === 0) saveBroker.sameDocumentNavigation(tabId);
@@ -94,9 +115,21 @@ function removeNavigationListener(): void {
 chrome.permissions.onRemoved.addListener((permissions) => {
   if (permissions.permissions?.includes("webNavigation")) { saveBroker.invalidate(true); removeNavigationListener(); }
 });
-chrome.tabs.onRemoved.addListener((tabId) => saveBroker.invalidateTab(tabId));
-chrome.tabs.onActivated.addListener(({ tabId }) => saveBroker.activateTab(tabId));
-chrome.windows.onFocusChanged.addListener((windowId) => saveBroker.focusWindow(windowId));
+chrome.tabs.onRemoved.addListener((tabId) => {
+  saveBroker.invalidateTab(tabId);
+  controller.onTabRemoved(tabId);
+});
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  saveBroker.activateTab(tabId);
+  controller.onTabActivated(tabId);
+});
+chrome.tabs.onUpdated?.addListener((tabId, changeInfo) => {
+  controller.onTabUpdated(tabId, changeInfo);
+});
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  saveBroker.focusWindow(windowId);
+  controller.onWindowFocusChanged(windowId);
+});
 chrome.permissions.onAdded.addListener((permissions) => {
   if (permissions.permissions?.includes("webNavigation")) installNavigationListener();
 });
@@ -131,8 +164,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sender.id === chrome.runtime.id &&
           sender.tab === undefined &&
           sender.url === chrome.runtime.getURL("popup.html"),
-        tab: sender.tab ? { id: sender.tab.id, url: sender.tab.url } : undefined,
+        tab: sender.tab
+          ? {
+              id: sender.tab.id,
+              url: sender.tab.url,
+              active: sender.tab.active,
+              windowId: sender.tab.windowId,
+            }
+          : undefined,
         frameId: sender.frameId,
+        documentId: sender.documentId,
         origin: sender.origin,
         url: sender.url,
       })

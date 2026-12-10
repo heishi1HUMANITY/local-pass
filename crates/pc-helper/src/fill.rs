@@ -32,6 +32,10 @@ pub struct FillOutcome {
     #[zeroize(skip)]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub max_use_ttl_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
+    pub received_at_ms: Option<u64>,
     #[zeroize(skip)]
     pub origin: String,
     #[serde(skip)]
@@ -47,6 +51,7 @@ impl std::fmt::Debug for FillOutcome {
             .field("username", &self.username)
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
             .field("max_use_ttl_ms", &self.max_use_ttl_ms)
+            .field("received_at_ms", &self.received_at_ms)
             .field("origin", &self.origin)
             .field("diagnostic", &self.diagnostic)
             .finish()
@@ -134,6 +139,8 @@ pub async fn execute_fill_with_resolver<B: PhoneEndpointBrowser>(
     )
     .await
     .map_err(|_| HelperError::FillTimeout)??;
+    let received_instant = std::time::Instant::now();
+    let received_at_ms = ReplayGuard::now_ms();
     let endpoint = session.endpoint();
     let _ = session.close().await;
 
@@ -154,31 +161,127 @@ pub async fn execute_fill_with_resolver<B: PhoneEndpointBrowser>(
                 .credential
                 .as_mut()
                 .ok_or(HelperError::MissingApprovedCredential)?;
-            if cred.max_use_ttl_ms > MAX_CREDENTIAL_TTL_MS {
-                return Err(HelperError::CredentialTtlExceeded {
-                    actual: cred.max_use_ttl_ms,
-                    limit: MAX_CREDENTIAL_TTL_MS,
-                });
-            }
-            let username = std::mem::take(&mut cred.username);
-            let secret = std::mem::take(&mut cred.secret);
-            let ttl = cred.max_use_ttl_ms;
-            Ok(FillOutcome {
-                status: FillStatus::Approved,
-                username: Some(username),
-                secret: Some(secret),
-                max_use_ttl_ms: Some(ttl),
-                origin: canon.canonical,
-                diagnostic: None,
-            })
+            finalize_approved_outcome(
+                cred,
+                canon.canonical,
+                received_instant.elapsed().as_millis(),
+                received_at_ms,
+                ReplayGuard::now_ms(),
+            )
         }
         other_status => Ok(FillOutcome {
             status: other_status,
             username: None,
             secret: None,
             max_use_ttl_ms: None,
+            received_at_ms: None,
             origin: canon.canonical,
             diagnostic: resp.error.clone(),
         }),
+    }
+}
+
+fn finalize_approved_outcome(
+    cred: &mut localpass_core::Credential,
+    origin: String,
+    elapsed_ms: u128,
+    received_at_ms: u64,
+    emitted_at_ms: u64,
+) -> Result<FillOutcome, HelperError> {
+    if !(1..=MAX_CREDENTIAL_TTL_MS).contains(&cred.max_use_ttl_ms) {
+        return Err(HelperError::CredentialTtlExceeded {
+            actual: cred.max_use_ttl_ms,
+            limit: MAX_CREDENTIAL_TTL_MS,
+        });
+    }
+    if elapsed_ms >= u128::from(cred.max_use_ttl_ms) {
+        return Ok(FillOutcome {
+            status: FillStatus::Expired,
+            username: None,
+            secret: None,
+            max_use_ttl_ms: None,
+            received_at_ms: None,
+            origin,
+            diagnostic: Some("credential TTL elapsed before helper handoff".into()),
+        });
+    }
+    let elapsed_u64 = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
+    let effective_received_at_ms = received_at_ms.min(emitted_at_ms.saturating_sub(elapsed_u64));
+    let username = std::mem::take(&mut cred.username);
+    let secret = std::mem::take(&mut cred.secret);
+    let ttl = cred.max_use_ttl_ms;
+    Ok(FillOutcome {
+        status: FillStatus::Approved,
+        username: Some(username),
+        secret: Some(secret),
+        max_use_ttl_ms: Some(ttl),
+        received_at_ms: Some(effective_received_at_ms),
+        origin,
+        diagnostic: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localpass_core::Credential;
+
+    #[test]
+    fn finalize_approved_outcome_enforces_ttl_bounds_and_monotonic_expiry() {
+        for bad_ttl in [0, MAX_CREDENTIAL_TTL_MS + 1] {
+            let mut cred = Credential {
+                username: "alice".into(),
+                secret: "s3cr3t".into(),
+                max_use_ttl_ms: bad_ttl,
+            };
+            let err = finalize_approved_outcome(
+                &mut cred,
+                "https://example.com".into(),
+                10,
+                1_700_000_000_000,
+                1_700_000_000_010,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, HelperError::CredentialTtlExceeded { actual, .. } if actual == bad_ttl)
+            );
+        }
+
+        let mut expired_cred = Credential {
+            username: "alice".into(),
+            secret: "s3cr3t".into(),
+            max_use_ttl_ms: 4_000,
+        };
+        let expired = finalize_approved_outcome(
+            &mut expired_cred,
+            "https://example.com".into(),
+            4_000,
+            1_700_000_000_000,
+            1_700_000_004_000,
+        )
+        .unwrap();
+        assert_eq!(expired.status, FillStatus::Expired);
+        assert!(expired.secret.is_none());
+        assert!(expired.username.is_none());
+        assert!(expired.max_use_ttl_ms.is_none());
+        assert!(expired.received_at_ms.is_none());
+
+        // Wall-clock rollback between receipt and emit clamps effective_received_at_ms.
+        let mut rolled_back_cred = Credential {
+            username: "alice".into(),
+            secret: "s3cr3t".into(),
+            max_use_ttl_ms: 5_000,
+        };
+        let clamped = finalize_approved_outcome(
+            &mut rolled_back_cred,
+            "https://example.com".into(),
+            100,
+            1_700_000_001_000,
+            1_700_000_000_500,
+        )
+        .unwrap();
+        assert_eq!(clamped.status, FillStatus::Approved);
+        assert_eq!(clamped.received_at_ms, Some(1_700_000_000_400));
+        assert_eq!(clamped.max_use_ttl_ms, Some(5_000));
     }
 }

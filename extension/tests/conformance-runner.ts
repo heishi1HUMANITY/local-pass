@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { BackgroundController, type TabInfo } from "../src/background-core.js";
 import { SaveBroker } from "../src/background-save.js";
 import { injectCredentialsIntoDom } from "../src/content-core.js";
@@ -274,6 +275,7 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
         ctx: { EventCtor },
       }),
     now: () => clock,
+    fillTimeoutMs: 5000,
   });
 
   for (let i = 0; i < scenario.trace.events.length; i++) {
@@ -454,6 +456,7 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         ctx: { EventCtor },
       }),
     now: () => clock,
+    fillTimeoutMs: 5000,
   });
 
   for (let i = 0; i < scenario.trace.events.length; i++) {
@@ -511,18 +514,12 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         break;
       }
       case "ExpireRequest": {
-        if (pending.nativeResolve && inFlightFill) {
-          const resolveFn = pending.nativeResolve;
-          pending.nativeResolve = null;
-          resolveFn({
-            ok: true,
-            cmd: "fill",
-            data: { status: "EXPIRED" },
-            error: "Fill timed out",
-          });
+        if (inFlightFill) {
+          controller.expireActiveFillIfDue();
           await inFlightFill;
           inFlightFill = null;
         }
+        assert.equal(controller.getActiveFillId(), 0);
         phase = "timedOut";
         activeReqId = 0;
         hasPcResponse = false;
@@ -535,18 +532,13 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         break;
       }
       case "CancelRequest": {
-        if (pending.nativeResolve && inFlightFill) {
-          const resolveFn = pending.nativeResolve;
+        if (inFlightFill) {
           pending.nativeResolve = null;
-          resolveFn({
-            ok: true,
-            cmd: "fill",
-            data: { status: "CANCELLED" },
-            error: "Fill cancelled",
-          });
+          controller.cancelActiveFill("Fill cancelled", "CANCELLED");
           await inFlightFill;
           inFlightFill = null;
         }
+        assert.equal(controller.getActiveFillId(), 0);
         phase = "cancelled";
         activeReqId = 0;
         hasPcResponse = false;
@@ -584,6 +576,25 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
             state: { phase, activeReqId, phonePendingStatus, hasPcResponse, deliveredCount },
           });
         } else {
+          if (pending.nativeResolve) {
+            const resolveFn = pending.nativeResolve;
+            pending.nativeResolve = null;
+            const lateData: Record<string, unknown> = {
+              status: "APPROVED",
+              username: "acct-user",
+              secret: "synthetic-late-value",
+              max_use_ttl_ms: 4000,
+              origin: boundOrigin,
+            };
+            resolveFn({
+              ok: true,
+              cmd: "fill",
+              data: lateData,
+              error: null,
+            });
+            await flushMicrotasks();
+            assert.equal(lateData.secret, "");
+          }
           hasPcResponse = false;
           steps.push({
             step: i,

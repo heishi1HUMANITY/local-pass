@@ -205,7 +205,7 @@ Always:
 - `start_pair` data: `{ "qr_svg": string, "session_id": string, "expires_at": number, "listen_addr": string }`.
 - `list_devices` data: `{ "devices": [{ "phone_id": string, "phone_name": string, "last_endpoint": string | null, "paired_at": number }] }`
 - `remove_device` data: `{ "removed": boolean, "phone_id": string }`
-- `fill` data: `{ "status": string, "username"?: string, "secret"?: string, "max_use_ttl_ms"?: number, "origin": string }` (on non-APPROVED status, `ok: false` or `data.status != "APPROVED"` with no `secret`).
+- `fill` data: `{ "status": string, "username"?: string, "secret"?: string, "max_use_ttl_ms"?: number, "received_at_ms"?: number, "origin": string }` (on non-APPROVED status, `ok: false` or `data.status != "APPROVED"` with no `secret`; `received_at_ms` is the UTC Unix ms timestamp when the native helper received the approved credential).
 
 ---
 

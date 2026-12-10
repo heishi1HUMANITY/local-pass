@@ -1267,7 +1267,7 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
     const requiredProtoTokens = [
       "status", "set_preferences", "start_pair", "bind_addr", "wait_pair", "timeout_ms",
       "get_pair_status", "confirm_pair", "list_devices", "remove_device", "fill", "endpoint",
-      "save_quote", "save_status", "save_cancel", "save_password",
+      "received_at_ms", "save_quote", "save_status", "save_cancel", "save_password",
     ];
     for (const tok of requiredProtoTokens) {
       if (!new RegExp(`"${tok}"|\\b${tok}\\b`).test(genText)) {

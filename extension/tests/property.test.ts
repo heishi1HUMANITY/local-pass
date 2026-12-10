@@ -127,3 +127,74 @@ test("property: BackgroundController strictly enforces max_use_ttl_ms <= 5000 ac
     assert.equal(deliveredCount, expectedValid ? 1 : 0);
   }
 });
+
+test("property: BackgroundController single-flight mutex and received_at_ms skew/rollback invariants across 80 trials", async () => {
+  const rng = makeRng(0x62f11101);
+
+  for (let i = 0; i < 80; i++) {
+    const baseNow = 1_700_000_000_000 + i * 1000;
+    const ttl = 1 + Math.floor(rng() * MAX_USE_TTL_MS);
+    const skew = Math.floor(rng() * 10_000) - 5_500; // -5500ms (aged) .. +4499ms (future)
+    const receivedAtMs = baseNow + skew;
+    let deliveredCount = 0;
+
+    let resolveFirst!: (res: unknown) => void;
+    const controller = new BackgroundController({
+      sendNativeMessage: async <T>(_host: string, msg: { cmd: string }) => {
+        if (msg.cmd === "status") {
+          return { ok: true, cmd: "status", data: { allow_dev_localhost: false } as T, error: null };
+        }
+        return new Promise<unknown>((resolve) => {
+          resolveFirst = resolve;
+        }) as unknown as Promise<never>;
+      },
+      queryActiveTab: async () => ({ id: 1, url: "https://example.com/login", active: true, windowId: 1 }),
+      getTab: async () => ({ id: 1, url: "https://example.com/login", active: true, windowId: 1 }),
+      sendTabMessage: async () => {
+        deliveredCount += 1;
+        return { ok: true, filledFields: 2 };
+      },
+      now: () => baseNow,
+    });
+
+    const first = controller.handleMessage(
+      { type: "LOCALPASS_REQUEST_FILL", action: "login" },
+      { isPopupContext: false, tab: { id: 1, url: "https://example.com/login", active: true, windowId: 1 }, frameId: 0, origin: "https://example.com" }
+    );
+    const concurrent = await controller.handleMessage(
+      { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+      { isPopupContext: true }
+    );
+    assert.equal(concurrent.ok, false);
+    assert.equal(concurrent.errorCode, "FILL_IN_PROGRESS");
+
+    const doCancel = rng() < 0.25;
+    const payload = {
+      status: "APPROVED",
+      username: `u_${i}`,
+      secret: `s_${i}`,
+      max_use_ttl_ms: ttl,
+      received_at_ms: receivedAtMs,
+      origin: "https://example.com",
+    };
+
+    if (doCancel) {
+      controller.cancelActiveFill("cancelled", "CANCELLED");
+      const res = await first;
+      assert.equal(res.ok, false);
+      resolveFirst({ ok: true, cmd: "fill", data: payload, error: null });
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(payload.secret, "");
+      assert.equal(deliveredCount, 0);
+    } else {
+      resolveFirst({ ok: true, cmd: "fill", data: payload, error: null });
+      const res = await first;
+      const withinTtl = receivedAtMs <= baseNow ? baseNow - receivedAtMs <= ttl : receivedAtMs - baseNow <= 50;
+      assert.equal(res.ok, withinTtl, `trial ${i}: skew=${skew}, ttl=${ttl}`);
+      assert.equal(deliveredCount, withinTtl ? 1 : 0);
+      assert.equal(payload.secret, "");
+    }
+    assert.equal(controller.getActiveFillId(), 0);
+  }
+});

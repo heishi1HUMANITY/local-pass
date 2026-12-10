@@ -1,7 +1,11 @@
 import { handleSaveContentMessage } from "./content-save.js";
 import {
+  findAssociatedUsernameInput,
   findPasswordInputs,
   injectCredentialsIntoDom,
+  prepareInlineFillTarget,
+  resolveContentInjectOptions,
+  type PendingContentFillState,
 } from "./content-core.js";
 import type {
   BackgroundResponse,
@@ -12,6 +16,7 @@ import { clearTimer, scheduleUiTimeout, type TimerHandle } from "./shared/timers
 const OVERLAY_HOST_ID = "localpass-overlay-host";
 
 let activePasswordInput: HTMLInputElement | null = null;
+let pendingFill: PendingContentFillState | null = null;
 let overlayHost: HTMLDivElement | null = null;
 let shadowRoot: ShadowRoot | null = null;
 const triggers = new Map<HTMLInputElement, HTMLButtonElement>();
@@ -178,14 +183,62 @@ function createTriggerButton(input: HTMLInputElement): HTMLButtonElement {
 
   btn.addEventListener("click", () => {
     activePasswordInput = input;
-    void requestFill(btn);
+    void requestFill(btn, input);
   });
 
   return btn;
 }
 
-async function requestFill(btn: HTMLButtonElement): Promise<void> {
+function createRequestToken(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sendCancelFill(): void {
+  try {
+    void chrome.runtime
+      .sendMessage({ type: "LOCALPASS_CANCEL_FILL" })
+      ?.catch?.(() => undefined);
+  } catch {
+    // Ignore invalidated extension context during page teardown.
+  }
+}
+
+const NON_FIELD_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "hidden",
+  "file",
+  "image",
+]);
+
+async function requestFill(
+  btn: HTMLButtonElement,
+  input: HTMLInputElement
+): Promise<void> {
+  if (pendingFill !== null) {
+    if (pendingFill.input === input) return;
+    pendingFill.invalidated = true;
+    sendCancelFill();
+    showToast("Previous fill request cancelled.", "info");
+    return;
+  }
   if (btn.dataset.loading === "true") return;
+
+  const targetReady = prepareInlineFillTarget(document, input, (target) => {
+    HTMLElement.prototype.focus.call(target, { preventScroll: true });
+  });
+  if (!targetReady) {
+    showToast("Target password field is no longer active.", "error");
+    return;
+  }
+
+  const token = createRequestToken();
+  pendingFill = { token, input, invalidated: false };
   btn.dataset.loading = "true";
   showToast("Waiting for LocalPass approval on phone...", "info");
 
@@ -193,6 +246,7 @@ async function requestFill(btn: HTMLButtonElement): Promise<void> {
     const response = (await chrome.runtime.sendMessage({
       type: "LOCALPASS_REQUEST_FILL",
       action: "login",
+      requestToken: token,
     })) as BackgroundResponse<{ filledFields: number; origin: string }> | undefined;
 
     if (!response || !response.ok) {
@@ -211,6 +265,9 @@ async function requestFill(btn: HTMLButtonElement): Promise<void> {
     );
   } finally {
     delete btn.dataset.loading;
+    if (pendingFill?.token === token) {
+      pendingFill = null;
+    }
   }
 }
 
@@ -262,6 +319,15 @@ function syncPasswordTriggers(): void {
     }
   }
 
+  if (
+    pendingFill &&
+    !pendingFill.invalidated &&
+    (!currentSet.has(pendingFill.input) || !pendingFill.input.isConnected)
+  ) {
+    pendingFill.invalidated = true;
+    sendCancelFill();
+  }
+
   if (passwordInputs.length === 0) return;
   const shadow = ensureOverlay();
   if (!shadow) return;
@@ -287,16 +353,38 @@ document.addEventListener(
   "focusin",
   (event) => {
     const target = event.target;
-    if (
-      target instanceof HTMLInputElement &&
-      (target.getAttribute("type") ?? target.type).toLowerCase() === "password"
-    ) {
-      activePasswordInput = target;
+    if (target instanceof HTMLInputElement) {
+      const targetType = (target.getAttribute("type") ?? target.type ?? "text").toLowerCase();
+      if (targetType === "password") {
+        activePasswordInput = target;
+      }
+      if (
+        pendingFill &&
+        !pendingFill.invalidated &&
+        target !== pendingFill.input &&
+        !NON_FIELD_INPUT_TYPES.has(targetType)
+      ) {
+        const associatedUser = findAssociatedUsernameInput(pendingFill.input);
+        if (targetType === "password" || target !== associatedUser) {
+          pendingFill.invalidated = true;
+          sendCancelFill();
+        }
+      }
     }
     scheduleSync();
   },
   true
 );
+
+function cancelPendingFillOnUnload(): void {
+  if (pendingFill && !pendingFill.invalidated) {
+    pendingFill.invalidated = true;
+    sendCancelFill();
+  }
+}
+
+window.addEventListener("pagehide", cancelPendingFillOnUnload);
+window.addEventListener("beforeunload", cancelPendingFillOnUnload);
 
 window.addEventListener("scroll", scheduleSync, true);
 window.addEventListener("resize", scheduleSync, true);
@@ -331,12 +419,25 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   const injectMsg = message as InjectCredentialsMessage;
-  const ack = injectCredentialsIntoDom({
-    doc: document,
-    currentOrigin: window.location.origin,
-    message: injectMsg,
-    preferredPasswordInput: activePasswordInput,
+  const injectOpts = resolveContentInjectOptions({
+    requestToken: injectMsg.requestToken,
+    pendingFill,
+    activePasswordInput,
   });
+  let ack;
+  try {
+    ack = injectCredentialsIntoDom({
+      doc: document,
+      currentOrigin: window.location.origin,
+      message: injectMsg,
+      preferredPasswordInput: injectOpts.preferredPasswordInput,
+      strictTargetBinding: injectOpts.strictTargetBinding,
+    });
+  } finally {
+    if (injectOpts.clearPendingFill) {
+      pendingFill = null;
+    }
+  }
 
   if (ack.ok) {
     showToast("Credentials filled via LocalPass.", "success");

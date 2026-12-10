@@ -34,7 +34,8 @@ export interface ActiveTabOriginInfo {
 
 /** Messages sent from content script or popup to the background service worker. */
 export type BackgroundRequest =
-  | { type: "LOCALPASS_REQUEST_FILL"; action?: FillAction; phoneId?: string }
+  | { type: "LOCALPASS_REQUEST_FILL"; action?: FillAction; phoneId?: string; requestToken?: string }
+  | { type: "LOCALPASS_CANCEL_FILL" }
   | { type: "LOCALPASS_FILL_ACTIVE_TAB"; action?: FillAction; phoneId?: string }
   | { type: "LOCALPASS_GET_STATUS" }
   | { type: "LOCALPASS_START_PAIR"; pcName?: string }
@@ -63,6 +64,7 @@ export interface InjectCredentialsMessage {
   maxUseTtlMs: number;
   issuedAtMs: number;
   expectedOrigin: string;
+  requestToken?: string;
 }
 
 export interface InjectCredentialsAck {

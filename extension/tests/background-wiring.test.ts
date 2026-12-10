@@ -178,4 +178,25 @@ test("background webNavigation optional permission enable, denial, and revocatio
   assert.equal(ports[2]?.commands[0]?.operation_id, "BBBBBBBBBBBBBBBBBBBBBA");
   assert.equal(ports[2]?.closed, true);
   assert.equal(navSignals.onBeforeNavigate.listeners.size, 0);
+
+  // 5) Fill wiring: forwards tab/window/documentId metadata and cancels active fill on tab activation change.
+  const fillWaiters: Array<(v: unknown) => void> = [];
+  (chromeMock.runtime as { sendNativeMessage: unknown }).sendNativeMessage = (
+    _host: string,
+    _msg: unknown,
+    cb: (res: unknown) => void
+  ) => {
+    fillWaiters.push(cb);
+  };
+  const fillPromise = dispatch(
+    { type: "LOCALPASS_REQUEST_FILL", action: "login" },
+    { ...content, tab: { ...tab, active: true }, documentId: "doc-wire-1" } as chrome.runtime.MessageSender
+  );
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  onTabActivated.emit({ tabId: 999 });
+  const fillRes = await fillPromise;
+  assert.equal(fillRes.ok, false);
+  assert.equal(fillRes.errorCode, "TARGET_CHANGED");
+  fillWaiters[0]?.({ ok: true, cmd: "fill", data: { status: "DENIED" }, error: null });
 });
