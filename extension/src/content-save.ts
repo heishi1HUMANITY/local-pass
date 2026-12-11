@@ -1,3 +1,4 @@
+import { createNativeDomAccess, getFormInputs, getInputForm, isTrulyVisible, type DomAccessAdapter } from "./content/dom-safe.js";
 import { domHttpsOrigin, permitsGesture, resolveGenerationSubmission, resolveSaveSubmission } from "./content-save-policy.js";
 import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
 import {
@@ -10,8 +11,9 @@ import {
 } from "./shared/save-protocol.js";
 
 type FormFields = { form: HTMLFormElement; passwords: HTMLInputElement[]; account: HTMLInputElement | null };
-type Armed = { request: SaveArm; fields: FormFields; expired: boolean; used: boolean; generatedMode: boolean; timer: TimerHandle };
+type Armed = { dom: DomAccessAdapter; request: SaveArm; fields: FormFields; expired: boolean; used: boolean; generatedMode: boolean; timer: TimerHandle };
 let armed: Armed | null = null;
+let listenerDom: DomAccessAdapter | null = null;
 const consumedGenOperations = new Set<string>();
 let gesture: { form: HTMLFormElement; submitter: HTMLElement | null; at: number } | null = null;
 let indicator: HTMLDivElement | null = null;
@@ -30,15 +32,6 @@ function showIndicator(input: HTMLInputElement, text: string): void {
 }
 
 const attr = (element: Element, name: string): string | null => Element.prototype.getAttribute.call(element, name);
-const inputForm = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "form")?.get;
-const buttonForm = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "form")?.get;
-const buttonType = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "type")?.get;
-const inputValueDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-const inputValue = inputValueDesc?.get;
-const inputValueSetter = inputValueDesc?.set;
-const inputType = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "type")?.get;
-const inputDisabled = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "disabled")?.get;
-const inputReadOnly = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "readOnly")?.get;
 const inputRequired = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "required")?.get;
 const inputMaxLength = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "maxLength")?.get;
 const inputValidity = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "validity")?.get;
@@ -48,21 +41,14 @@ const validityValueMissing = typeof ValidityState !== "undefined"
 const documentUrl = Object.getOwnPropertyDescriptor(Document.prototype, "URL")?.get;
 const visibility = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState")?.get;
 const baseUri = Object.getOwnPropertyDescriptor(Node.prototype, "baseURI")?.get;
-const connected = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected")?.get;
 const submitterGetter = Object.getOwnPropertyDescriptor(SubmitEvent.prototype, "submitter")?.get;
-const formOf = (input: HTMLInputElement): HTMLFormElement | null => inputForm?.call(input) as HTMLFormElement | null ?? null;
-const valueOf = (input: HTMLInputElement): string => String(inputValue?.call(input) ?? "");
-const typeOf = (input: HTMLInputElement): string => String(inputType?.call(input) ?? "").toLowerCase();
+const formOf = (input: HTMLInputElement, dom: DomAccessAdapter): HTMLFormElement | null => getInputForm(input, dom);
+const valueOf = (input: HTMLInputElement, dom: DomAccessAdapter): string => dom.value(input);
+const typeOf = (input: HTMLInputElement, dom: DomAccessAdapter): string => dom.type(input).toLowerCase();
 const autocomplete = (input: HTMLInputElement): string[] => (attr(input, "autocomplete") ?? "").toLowerCase().split(/\s+/u);
-function shown(input: HTMLInputElement): boolean {
-  if (typeOf(input) === "hidden") return false;
-  const rect = Element.prototype.getBoundingClientRect.call(input);
-  const style = window.getComputedStyle(input);
-  return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility === "visible" && style.opacity !== "0";
-}
-function visible(input: HTMLInputElement): boolean {
-  if (!inputDisabled || !inputReadOnly || inputDisabled.call(input) || inputReadOnly.call(input)) return false;
-  return shown(input);
+function visible(input: HTMLInputElement, dom: DomAccessAdapter): boolean {
+  try { return !dom.disabled(input) && !dom.readOnly(input) && isTrulyVisible(input, dom); }
+  catch { return false; }
 }
 function isRequiredAndEmpty(input: HTMLInputElement): boolean {
   if (!inputRequired || inputRequired.call(input) !== true) return false;
@@ -82,20 +68,19 @@ function maxLengthOf(input: HTMLInputElement): number {
   }
   return -1;
 }
-function fieldsFor(form: HTMLFormElement): FormFields | null {
-  if (!inputForm || !inputValue || !inputType) return null;
-  const inputs = Array.from(Document.prototype.querySelectorAll.call(document, "input")) as HTMLInputElement[];
-  const ownShown = inputs.filter((input) => formOf(input) === form && shown(input));
-  const passwordFields = ownShown.filter((input) => typeOf(input) === "password");
+function fieldsFor(form: HTMLFormElement, dom: DomAccessAdapter): FormFields | null {
+  const inputs = getFormInputs(form, dom);
+  const ownShown = inputs.filter((input) => formOf(input, dom) === form && isTrulyVisible(input, dom));
+  const passwordFields = ownShown.filter((input) => typeOf(input, dom) === "password");
   const passwords = passwordFields.filter((input) => {
-    if (!visible(input)) return false;
+    if (!visible(input, dom)) return false;
     const tokens = autocomplete(input);
     return tokens[tokens.length - 1] === "new-password" && !tokens.includes("current-password") && !tokens.includes("one-time-code");
   });
   if (passwords.length < 1 || passwords.length > 2 || passwordFields.some((input) =>
     !passwords.includes(input) && !autocomplete(input).includes("current-password"))) return null;
-  const accounts = ownShown.filter((input) => ["text", "email"].includes(typeOf(input)) &&
-    (autocomplete(input).includes("username") || autocomplete(input).includes("email") || typeOf(input) === "email"));
+  const accounts = ownShown.filter((input) => ["text", "email"].includes(typeOf(input, dom)) &&
+    (autocomplete(input).includes("username") || autocomplete(input).includes("email") || typeOf(input, dom) === "email"));
   if (accounts.length > 1) return null;
   return { form, passwords, account: accounts[0] ?? null };
 }
@@ -103,9 +88,9 @@ function sameFields(a: FormFields, b: FormFields | null): boolean {
   return b !== null && a.form === b.form && a.account === b.account && a.passwords.length === b.passwords.length &&
     a.passwords.every((value, index) => b.passwords[index] === value);
 }
-function formFromSubmitter(element: HTMLElement): HTMLFormElement | null {
-  if (element instanceof HTMLButtonElement) return buttonForm?.call(element) as HTMLFormElement | null ?? null;
-  if (element instanceof HTMLInputElement && ["submit", "image"].includes(typeOf(element))) return formOf(element);
+function formFromSubmitter(element: HTMLElement, dom: DomAccessAdapter): HTMLFormElement | null {
+  if (element instanceof HTMLButtonElement) return dom.buttonForm(element);
+  if (element instanceof HTMLInputElement && ["submit", "image"].includes(typeOf(element, dom))) return formOf(element, dom);
   return null;
 }
 function showUnavailable(): void {
@@ -143,14 +128,10 @@ function submissionDestination(event: SubmitEvent, form: HTMLFormElement, submit
     ? resolveGenerationSubmission(attrs)
     : resolveSaveSubmission({ ...attrs, nativeDefaultPrevented: event.defaultPrevented });
 }
-function isSubmitCapableButton(button: HTMLButtonElement): boolean {
-  if (buttonType) {
-    return String(buttonType.call(button)).toLowerCase() === "submit";
-  }
-  const raw = (attr(button, "type") ?? "").trim().toLowerCase();
-  return raw !== "button" && raw !== "reset";
+function isSubmitCapableButton(button: HTMLButtonElement, dom: DomAccessAdapter): boolean {
+  return dom.buttonType(button).toLowerCase() === "submit";
 }
-function formSupportsGenerationSubmission(form: HTMLFormElement): boolean {
+function formSupportsGenerationSubmission(form: HTMLFormElement, dom: DomAccessAdapter): boolean {
   const base = Document.prototype.querySelector.call(document, "base[target]");
   const docUrlStr = String(documentUrl?.call(document) ?? "");
   const baseUrlStr = String(baseUri?.call(document) ?? "");
@@ -167,9 +148,9 @@ function formSupportsGenerationSubmission(form: HTMLFormElement): boolean {
   const controls = Array.from(Document.prototype.querySelectorAll.call(document, "input, button"));
   for (const el of controls) {
     if (el instanceof HTMLInputElement) {
-      if (!["submit", "image"].includes(typeOf(el)) || formOf(el) !== form) continue;
+      if (!["submit", "image"].includes(typeOf(el, dom)) || formOf(el, dom) !== form) continue;
     } else if (el instanceof HTMLButtonElement) {
-      if ((buttonForm?.call(el) as HTMLFormElement | null ?? null) !== form || !isSubmitCapableButton(el)) continue;
+      if (dom.buttonForm(el) !== form || !isSubmitCapableButton(el, dom)) continue;
     } else {
       continue;
     }
@@ -196,22 +177,22 @@ function currentCanonicalHttpsOrigin(): string | null {
 function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | null): void {
   if (armed !== snapshot || snapshot.used || snapshot.expired || Date.now() >= snapshot.request.expiresAt ||
       window.top !== window || visibility?.call(document) !== "visible" || !Document.prototype.hasFocus.call(document) ||
-      currentCanonicalHttpsOrigin() !== snapshot.request.origin || !connected?.call(snapshot.fields.form) ||
-      !sameFields(snapshot.fields, fieldsFor(snapshot.fields.form))) return;
+      currentCanonicalHttpsOrigin() !== snapshot.request.origin || !snapshot.dom.connected(snapshot.fields.form) ||
+      !sameFields(snapshot.fields, fieldsFor(snapshot.fields.form, snapshot.dom))) return;
   const destination = submissionDestination(event, snapshot.fields.form, submitter, snapshot.generatedMode);
   if (!destination) { abort(snapshot); return; }
   snapshot.used = true;
   snapshot.timer.cancel();
   showIndicator(snapshot.fields.passwords[0]!, "LocalPass: sending for phone review");
   const deadlineMs = Date.now() + 5000;
-  const account = snapshot.fields.account ? valueOf(snapshot.fields.account) : snapshot.request.account;
+  const account = snapshot.fields.account ? valueOf(snapshot.fields.account, snapshot.dom) : snapshot.request.account;
   const accountLength = utf8Length(account);
   if (!account || accountLength === null || accountLength > 512 || Date.now() >= deadlineMs ||
       (snapshot.request.mode === "replace" && account !== snapshot.request.account) ||
       (snapshot.request.mode === "create" && !snapshot.fields.account) ||
       (snapshot.generatedMode && account !== snapshot.request.account)) { abort(snapshot); return; }
-  let password = valueOf(snapshot.fields.passwords[0]!);
-  let confirmation = snapshot.fields.passwords[1] ? valueOf(snapshot.fields.passwords[1]) : password;
+  let password = valueOf(snapshot.fields.passwords[0]!, snapshot.dom);
+  let confirmation = snapshot.fields.passwords[1] ? valueOf(snapshot.fields.passwords[1], snapshot.dom) : password;
   const size = utf8Length(password);
   if (size === null || size < 1 || size > 1024 || password !== confirmation || Date.now() >= deadlineMs) { password = ""; confirmation = ""; abort(snapshot); return; }
   const message: SaveCandidate = { type: "LOCALPASS_SAVE_CANDIDATE", operationId: snapshot.request.operationId,
@@ -229,19 +210,19 @@ function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | n
   }).catch(() => showIndicator(snapshot.fields.passwords[0]!, "LocalPass save status unknown"));
 }
 
-document.addEventListener("click", (event) => {
-  if (!event.isTrusted || !(event.target instanceof Element)) return;
+const onSaveClick = (event: MouseEvent): void => {
+  if (!listenerDom || !event.isTrusted || !(event.target instanceof Element)) return;
   const target = Element.prototype.closest.call(event.target, "button, input[type=submit], input[type=image]");
   if (!(target instanceof HTMLElement)) return;
-  const form = formFromSubmitter(target);
+  const form = formFromSubmitter(target, listenerDom);
   if (form) rememberGesture({ form, submitter: target, at: Date.now() });
-}, true);
-document.addEventListener("keydown", (event) => {
-  if (!event.isTrusted || event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return;
-  const form = formOf(event.target);
+};
+const onSaveKeydown = (event: KeyboardEvent): void => {
+  if (!listenerDom || !event.isTrusted || event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return;
+  const form = formOf(event.target, listenerDom);
   if (form) rememberGesture({ form, submitter: null, at: Date.now() });
-}, true);
-document.addEventListener("submit", (event) => {
+};
+const onSaveSubmit = (event: SubmitEvent): void => {
   const snapshot = armed;
   const recent = gesture;
   gesture = null;
@@ -250,14 +231,33 @@ document.addEventListener("submit", (event) => {
   if (!permitsGesture({ trustedSubmit: event.isTrusted, active: navigator.userActivation.isActive,
       sameForm: event.target === snapshot.fields.form && recent.form === snapshot.fields.form,
       matchingSubmitter: (!recent.submitter || recent.submitter === submitter) &&
-        (!submitter || formFromSubmitter(submitter) === snapshot.fields.form),
+        (!submitter || formFromSubmitter(submitter, snapshot.dom) === snapshot.fields.form),
       gestureAt: recent.at, now: Date.now() })) return;
   if (snapshot.expired || Date.now() >= snapshot.request.expiresAt) {
     if (event.cancelable) { event.preventDefault(); showUnavailable(); }
     return;
   }
   capture(event, snapshot, submitter);
-}, false);
+};
+
+export function initSaveContentListeners(dom: DomAccessAdapter | null = createNativeDomAccess(document)): () => void {
+  if (!dom) return () => undefined;
+  listenerDom = dom;
+  document.addEventListener("click", onSaveClick, true);
+  document.addEventListener("keydown", onSaveKeydown, true);
+  document.addEventListener("submit", onSaveSubmit, false);
+  return () => {
+    document.removeEventListener("click", onSaveClick, true);
+    document.removeEventListener("keydown", onSaveKeydown, true);
+    document.removeEventListener("submit", onSaveSubmit, false);
+    armed?.timer.cancel();
+    armed = null;
+    gesture = null;
+    if (listenerDom === dom) listenerDom = null;
+    indicator?.remove();
+    indicator = null;
+  };
+}
 
 function validateGenContextAndForm(request: {
   origin: string;
@@ -266,7 +266,7 @@ function validateGenContextAndForm(request: {
   policyLength: number;
   expiresAt: number;
   fillDeadlineMs: number;
-}): { ok: true; fields: FormFields } | { ok: false; ack: GenFillAck } {
+}, dom: DomAccessAdapter): { ok: true; fields: FormFields } | { ok: false; ack: GenFillAck } {
   const docOrigin = currentCanonicalHttpsOrigin();
   if (window.top !== window || visibility?.call(document) !== "visible" ||
       docOrigin !== request.origin ||
@@ -279,25 +279,19 @@ function validateGenContextAndForm(request: {
       ack: { ok: false, errorCode: "INVALID_CONTEXT", error: "Page context is not eligible for generation." },
     };
   }
-  if (!inputValueSetter) {
-    return {
-      ok: false,
-      ack: { ok: false, errorCode: "GENERATION_FAILED", error: "Input value setter unavailable." },
-    };
-  }
 
   const forms = Array.from(Document.prototype.querySelectorAll.call(document, "form")) as HTMLFormElement[];
-  const eligible = forms.map(fieldsFor).filter((fields): fields is FormFields => {
-    if (fields === null || !connected?.call(fields.form)) return false;
+  const eligible = forms.map((form) => fieldsFor(form, dom)).filter((fields): fields is FormFields => {
+    if (fields === null || !dom.connected(fields.form)) return false;
     if (request.mode === "create") {
       if (fields.account === null) return false;
-      const raw = inputValue?.call(fields.account);
+      const raw = dom.value(fields.account);
       if (typeof raw !== "string" || raw !== request.account) return false;
     } else if (fields.account !== null) {
-      const raw = inputValue?.call(fields.account);
+      const raw = dom.value(fields.account);
       if (typeof raw !== "string" || raw !== request.account) return false;
     }
-    return formSupportsGenerationSubmission(fields.form);
+    return formSupportsGenerationSubmission(fields.form, dom);
   });
 
   if (eligible.length !== 1) {
@@ -341,15 +335,15 @@ function isVisibleAsciiPassword(pw: string, expectedLength: number): boolean {
   return true;
 }
 
-function handleGenPreflight(request: GenPreflightMessage): GenFillAck {
+function handleGenPreflight(request: GenPreflightMessage, dom: DomAccessAdapter): GenFillAck {
   if (typeof request.operationId !== "string" || !request.operationId || consumedGenOperations.has(request.operationId)) {
     return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
   }
-  const check = validateGenContextAndForm(request);
+  const check = validateGenContextAndForm(request, dom);
   return check.ok ? { ok: true } : check.ack;
 }
 
-function handleGenPlace(request: GenPlaceMessage): GenFillAck {
+function handleGenPlace(request: GenPlaceMessage, dom: DomAccessAdapter): GenFillAck {
   let pw = typeof request.password === "string" ? request.password : "";
   request.password = "";
   try {
@@ -358,7 +352,7 @@ function handleGenPlace(request: GenPlaceMessage): GenFillAck {
     }
     consumedGenOperations.add(request.operationId);
 
-    const check = validateGenContextAndForm(request);
+    const check = validateGenContextAndForm(request, dom);
     if (!check.ok) {
       return check.ack;
     }
@@ -369,27 +363,30 @@ function handleGenPlace(request: GenPlaceMessage): GenFillAck {
     const fields = check.fields;
     const target1 = fields.passwords[0]!;
     try {
-      inputValueSetter!.call(target1, pw);
+      dom.setValue(target1, pw);
     } catch {
       return { ok: false, errorCode: "GENERATION_FAILED", error: "Failed to write password field." };
     }
 
     if (fields.passwords.length === 2) {
       const target2 = fields.passwords[1]!;
-      const recheckOrigin = currentCanonicalHttpsOrigin();
-      const recheckFields = fieldsFor(fields.form);
-      const accountOk = recheckFields !== null && sameFields(fields, recheckFields) &&
-        (request.mode === "create"
-          ? (recheckFields.account !== null && typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)
-          : (recheckFields.account === null || (typeof inputValue?.call(recheckFields.account) === "string" && valueOf(recheckFields.account) === request.account)));
-      const ml2 = maxLengthOf(target2);
-      const contextOk = Date.now() < request.fillDeadlineMs && Date.now() < request.expiresAt &&
-        window.top === window && visibility?.call(document) === "visible" &&
-        recheckOrigin === request.origin &&
-        connected?.call(fields.form) === true && connected?.call(target2) === true &&
-        visible(target2) && isRequiredAndEmpty(target2) &&
-        (ml2 < 0 || ml2 >= request.policyLength) && accountOk &&
-        formSupportsGenerationSubmission(fields.form);
+      let contextOk = false;
+      try {
+        const recheckOrigin = currentCanonicalHttpsOrigin();
+        const recheckFields = fieldsFor(fields.form, dom);
+        const accountOk = recheckFields !== null && sameFields(fields, recheckFields) &&
+          (request.mode === "create"
+            ? (recheckFields.account !== null && typeof dom.value(recheckFields.account) === "string" && valueOf(recheckFields.account, dom) === request.account)
+            : (recheckFields.account === null || (typeof dom.value(recheckFields.account) === "string" && valueOf(recheckFields.account, dom) === request.account)));
+        const ml2 = maxLengthOf(target2);
+        contextOk = Date.now() < request.fillDeadlineMs && Date.now() < request.expiresAt &&
+          window.top === window && visibility?.call(document) === "visible" &&
+          recheckOrigin === request.origin &&
+          dom.connected(fields.form) && dom.connected(target2) &&
+          visible(target2, dom) && isRequiredAndEmpty(target2) &&
+          (ml2 < 0 || ml2 >= request.policyLength) && accountOk &&
+          formSupportsGenerationSubmission(fields.form, dom);
+      } catch { contextOk = false; }
 
       if (!contextOk) {
         armed?.timer.cancel();
@@ -403,7 +400,7 @@ function handleGenPlace(request: GenPlaceMessage): GenFillAck {
         };
       }
       try {
-        inputValueSetter!.call(target2, pw);
+        dom.setValue(target2, pw);
       } catch {
         armed?.timer.cancel();
         armed = null;
@@ -418,8 +415,8 @@ function handleGenPlace(request: GenPlaceMessage): GenFillAck {
     }
 
     for (const field of fields.passwords) {
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-      field.dispatchEvent(new Event("change", { bubbles: true }));
+      dom.dispatch(field, "input");
+      dom.dispatch(field, "change");
     }
 
     armed?.timer.cancel();
@@ -432,6 +429,7 @@ function handleGenPlace(request: GenPlaceMessage): GenFillAck {
       expiresAt: request.expiresAt,
     };
     const snapshot: Armed = {
+      dom,
       request: armRequest,
       fields,
       expired: false,
@@ -452,9 +450,14 @@ function handleGenPlace(request: GenPlaceMessage): GenFillAck {
   }
 }
 
-export function handleSaveContentMessage(message: unknown): { ok: boolean } | GenFillAck | null {
+export function handleSaveContentMessage(message: unknown, dom: DomAccessAdapter | null = createNativeDomAccess(document)): { ok: boolean } | GenFillAck | null {
   if (!message || typeof message !== "object") return null;
   const type = (message as { type?: unknown }).type;
+  if (!dom) {
+    if (type === "LOCALPASS_GEN_PLACE") (message as GenPlaceMessage).password = "";
+    return typeof type === "string" && (type.startsWith("LOCALPASS_SAVE_") || type.startsWith("LOCALPASS_GEN_"))
+      ? { ok: false } : null;
+  }
   if (type === "LOCALPASS_SAVE_DISARM" || type === "LOCALPASS_GEN_DISARM") {
     const opId = (message as { operationId?: unknown }).operationId;
     if (type === "LOCALPASS_GEN_DISARM" && typeof opId === "string" && opId) {
@@ -468,10 +471,10 @@ export function handleSaveContentMessage(message: unknown): { ok: boolean } | Ge
     return { ok: true };
   }
   if (type === "LOCALPASS_GEN_PREFLIGHT") {
-    return handleGenPreflight(message as GenPreflightMessage);
+    return handleGenPreflight(message as GenPreflightMessage, dom);
   }
   if (type === "LOCALPASS_GEN_PLACE") {
-    return handleGenPlace(message as GenPlaceMessage);
+    return handleGenPlace(message as GenPlaceMessage, dom);
   }
   if (type !== "LOCALPASS_SAVE_ARM") return null;
   const request = message as SaveArm;
@@ -479,11 +482,11 @@ export function handleSaveContentMessage(message: unknown): { ok: boolean } | Ge
       typeof request.operationId !== "string" || !["create", "replace"].includes(request.mode) ||
       typeof request.expiresAt !== "number" || request.expiresAt <= Date.now()) return { ok: false };
   const forms = Array.from(Document.prototype.querySelectorAll.call(document, "form")) as HTMLFormElement[];
-  const candidates = forms.map(fieldsFor).filter((fields): fields is FormFields => fields !== null &&
+  const candidates = forms.map((form) => fieldsFor(form, dom)).filter((fields): fields is FormFields => fields !== null &&
     (request.mode === "replace" || fields.account !== null));
   if (candidates.length !== 1) return { ok: false };
   armed?.timer.cancel();
-  const snapshot: Armed = { request, fields: candidates[0]!, expired: false, used: false, generatedMode: false,
+  const snapshot: Armed = { dom, request, fields: candidates[0]!, expired: false, used: false, generatedMode: false,
     timer: scheduleDeadline(() => {
       if (armed === snapshot) { snapshot.expired = true; showIndicator(snapshot.fields.passwords[0]!, "LocalPass save unavailable"); }
     }, request.expiresAt) };

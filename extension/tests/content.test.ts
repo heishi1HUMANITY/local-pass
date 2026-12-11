@@ -1,12 +1,18 @@
+import { mockDom } from "./dom-adapter.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  findAssociatedUsernameInput,
-  findPasswordInputs,
-  injectCredentialsIntoDom,
-  prepareInlineFillTarget,
+  findAssociatedUsernameInput as nativeFindAssociatedUsernameInput,
+  findPasswordInputs as nativeFindPasswordInputs,
+  injectCredentialsIntoDom as nativeInjectCredentialsIntoDom,
+  prepareInlineFillTarget as nativePrepareInlineFillTarget,
   resolveContentInjectOptions,
 } from "../src/content-core.js";
+
+const injectCredentialsIntoDom: typeof nativeInjectCredentialsIntoDom = (params) => nativeInjectCredentialsIntoDom({ ...params, dom: mockDom(params.doc, params.ctx) });
+const findPasswordInputs: typeof nativeFindPasswordInputs = (doc) => nativeFindPasswordInputs(doc, mockDom(doc));
+const findAssociatedUsernameInput: typeof nativeFindAssociatedUsernameInput = (input) => nativeFindAssociatedUsernameInput(input, mockDom(input.ownerDocument));
+const prepareInlineFillTarget: typeof nativePrepareInlineFillTarget = (doc, input, focus) => nativePrepareInlineFillTarget(doc, input, focus, mockDom(doc));
 import type { InjectCredentialsMessage } from "../src/shared/protocol.js";
 
 class MockEvent {
@@ -464,4 +470,67 @@ test("resolveContentInjectOptions preserves popup activePasswordInput so disabli
   assert.equal(ack.ok, false);
   assert.equal(lurePw.getMetrics().rawValue, "");
   assert.equal(msg.secret, "");
+});
+
+test("TOTP ignores focus on an unmarked field and excludes postal codes", () => {
+  const field = createMockInput({ type: "text" });
+  const originalGetAttribute = field.getAttribute;
+  field.getAttribute = (name: string) => name === "name" ? "postal-code" : originalGetAttribute(name);
+  const doc = createMockDoc([field]);
+  Object.assign(doc, { activeElement: field });
+  const message: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS", action: "totp", username: "", secret: "123456",
+    maxUseTtlMs: 5000, issuedAtMs: 1000, expectedOrigin: "https://example.com",
+  };
+  const result = injectCredentialsIntoDom({ doc, currentOrigin: "https://example.com", message, now: () => 1001 });
+  assert.equal(result.ok, false);
+  assert.equal(field.value, "");
+  assert.equal(message.secret, "");
+});
+
+test("password is not written when a username event disables it", () => {
+  const form = {};
+  const username = createMockInput({ type: "text", autocomplete: "username", form });
+  const password = createMockInput({ type: "password", form });
+  Object.assign(form, { querySelectorAll: () => [username, password] });
+  username.dispatchEvent = () => { password.disabled = true; return true; };
+  const message: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS", action: "login", username: "alice", secret: "secret",
+    maxUseTtlMs: 5000, issuedAtMs: 1000, expectedOrigin: "https://example.com",
+  };
+  const result = injectCredentialsIntoDom({
+    doc: createMockDoc([username, password]), currentOrigin: "https://example.com", message, now: () => 1001,
+    ctx: { EventCtor: MockEvent as unknown as typeof Event, valueSetter(value) { this.value = value; } },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(password.value, "");
+  assert.equal(message.secret, "");
+});
+
+test("missing native DOM access fails closed without an injected adapter", () => {
+  const field = createMockInput({ type: "password" });
+  const doc = createMockDoc([field]);
+  assert.deepEqual(nativeFindPasswordInputs(doc), []);
+  const message: InjectCredentialsMessage = {
+    type: "LOCALPASS_INJECT_CREDENTIALS", action: "login", username: "", secret: "secret",
+    maxUseTtlMs: 5000, issuedAtMs: 1000, expectedOrigin: "https://example.com",
+  };
+  const result = nativeInjectCredentialsIntoDom({ doc, currentOrigin: "https://example.com", message, now: () => 1001 });
+  assert.equal(result.ok, false);
+  assert.equal(field.value, "");
+  assert.equal(message.secret, "");
+});
+
+test("gesture proof requires the actual field to already be a password", async () => {
+  const { recordPasswordGesture, matchesPasswordGesture } = await import("../src/content-core.js");
+  const field = createMockInput({ type: "text" });
+  const dom = mockDom(createMockDoc([field]));
+  const target = field as unknown as HTMLInputElement;
+  const proof = recordPasswordGesture(target, true, 100, dom);
+  field.type = "password";
+  assert.equal(proof, null);
+  assert.equal(matchesPasswordGesture(proof, target, true, true, 110), false);
+  const valid = recordPasswordGesture(target, true, 200, dom);
+  assert.equal(matchesPasswordGesture(valid, target, true, true, 220), true);
+  assert.equal(matchesPasswordGesture(valid, target, true, true, 701), false);
 });

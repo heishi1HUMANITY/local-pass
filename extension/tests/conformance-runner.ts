@@ -1,7 +1,10 @@
+import { mockDom } from "./dom-adapter.js";
 import assert from "node:assert/strict";
 import { BackgroundController, type TabInfo } from "../src/background-core.js";
 import { SaveBroker } from "../src/background-save.js";
-import { injectCredentialsIntoDom } from "../src/content-core.js";
+import { injectCredentialsIntoDom as nativeInjectCredentialsIntoDom } from "../src/content-core.js";
+
+const injectCredentialsIntoDom: typeof nativeInjectCredentialsIntoDom = (params) => nativeInjectCredentialsIntoDom({ ...params, dom: mockDom(params.doc, params.ctx) });
 import { permitsGesture, resolveSaveSubmission } from "../src/content-save-policy.js";
 import type { InjectCredentialsAck, InjectCredentialsMessage, NativeCommand, NativeResponse } from "../src/shared/protocol.js";
 import type {

@@ -1,3 +1,4 @@
+import { mockDom } from "./dom-adapter.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SCHEMA_VERSION, runTraceChecker } from "./conformance-helpers.js";
@@ -234,7 +235,12 @@ Object.defineProperty(globalThis, "chrome", {
   configurable: true,
 });
 
-const { handleSaveContentMessage } = await import("../src/content-save.js");
+const saveDom = mockDom(mockDoc as unknown as Document);
+saveDom.inputs = (form) => Array.from(mockDoc.querySelectorAll("input")).filter((input) =>
+  (input as unknown as HTMLInputElement).form === form) as unknown as HTMLInputElement[];
+const { handleSaveContentMessage: handleNativeSaveContentMessage, initSaveContentListeners } = await import("../src/content-save.js");
+const handleSaveContentMessage: typeof handleNativeSaveContentMessage = (message) => handleNativeSaveContentMessage(message, saveDom);
+initSaveContentListeners(saveDom);
 
 function shadowTextOf(element: MockElement | null): string {
   if (!element) return "";
@@ -603,4 +609,41 @@ test("FEAT-08 conformance: content-save capture and delivery emit valid LocalPas
     ],
   });
   assert.equal(traceCheck.ok, true, traceCheck.summary);
+});
+
+test("save rejects hidden ancestors and ignores a clobbered form elements property", () => {
+  mockDoc.reset();
+  const form = new MockFormElement({ method: "post", action: "/update" });
+  const parent = new MockHTMLElement("div");
+  const pw = new MockInputElement({ form, type: "password", autocomplete: "new-password", value: "new-secret" });
+  form.append(parent); parent.append(pw);
+  mockDoc.forms = [form]; mockDoc.inputs = [pw];
+  Object.defineProperty(form, "elements", { get: () => { throw new Error("clobbered"); } });
+  const arm = () => handleSaveContentMessage({ type: "LOCALPASS_SAVE_ARM", operationId: "hidden-ancestor-save",
+    origin: "https://example.com", mode: "replace", account: "alice", expiresAt: Date.now() + 10000 });
+  for (const style of [{ opacity: "0.01" }, { clipPath: "inset(100%)" }, { overflowX: "hidden" }]) {
+    Object.assign(parent, { _style: style });
+    parent._rect = style.overflowX ? { left: 0, bottom: 0, width: 0, height: 0 } : { left: 10, bottom: 40, width: 140, height: 28 };
+    assert.deepEqual(arm(), { ok: false });
+  }
+  Object.assign(parent, { _style: {} });
+  parent._rect = { left: 10, bottom: 40, width: 140, height: 28 };
+  assert.deepEqual(arm(), { ok: true });
+  sentMessageSnapshots.length = 0;
+  Object.assign(parent, { _style: { opacity: "0.01" } });
+  const submitter = new MockButtonElement(form);
+  mockDoc.dispatch("click", { isTrusted: true, target: submitter });
+  mockDoc.dispatch("submit", new MockSubmitEvent({ target: form, submitter }));
+  assert.equal(sentMessageSnapshots.some((message) => message.type === "LOCALPASS_SAVE_CANDIDATE"), false);
+  handleSaveContentMessage({ type: "LOCALPASS_SAVE_DISARM", operationId: "hidden-ancestor-save" });
+});
+
+test("a visible disabled conflicting password prevents save arming", () => {
+  mockDoc.reset();
+  const form = new MockFormElement({ method: "post", action: "/update" });
+  const candidate = new MockInputElement({ form, type: "password", autocomplete: "new-password", value: "new-secret" });
+  const conflict = new MockInputElement({ form, type: "password", disabled: true });
+  mockDoc.forms = [form]; mockDoc.inputs = [candidate, conflict];
+  assert.deepEqual(handleSaveContentMessage({ type: "LOCALPASS_SAVE_ARM", operationId: "disabled-conflict",
+    origin: "https://example.com", mode: "replace", account: "alice", expiresAt: Date.now() + 10000 }), { ok: false });
 });

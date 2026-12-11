@@ -1,3 +1,4 @@
+import { createNativeDomAccess, getDeepActiveElement, getFormInputs, getInputForm, isTrulyVisible, type DomAccessAdapter } from "./content/dom-safe.js";
 import {
   MAX_USE_TTL_MS,
   type InjectCredentialsAck,
@@ -9,48 +10,34 @@ export interface InputSetterContext {
   valueSetter?: (this: HTMLInputElement, v: string) => void;
 }
 
-export function isInputVisible(input: HTMLInputElement): boolean {
-  const view = input.ownerDocument?.defaultView;
-  for (let node: HTMLElement | null = input; node; node = node.parentElement) {
-    if (node.hidden) return false;
-    const style = view?.getComputedStyle(node);
-    if (style && (style.display === "none" || style.visibility === "hidden" ||
-        style.visibility === "collapse" || Number(style.opacity || "1") === 0)) {
-      return false;
-    }
-  }
-  if (typeof input.getBoundingClientRect === "function") {
-    const { width, height } = input.getBoundingClientRect();
-    return width >= 20 && height >= 10;
-  }
-  return true;
+export type GestureProof = { target: HTMLInputElement; at: number } | null;
+
+export function recordPasswordGesture(target: HTMLInputElement | null, trusted: boolean, now: number, dom: DomAccessAdapter | null): GestureProof {
+  if (!trusted || !target || !dom || !Number.isFinite(now)) return null;
+  try { return dom.type(target).toLowerCase() === "password" ? { target, at: now } : null; }
+  catch { return null; }
 }
 
-function isFillableInput(el: HTMLInputElement): boolean {
-  if (el.disabled || el.readOnly || !isInputVisible(el)) return false;
-  const type = (el.getAttribute("type") ?? el.type ?? "text").toLowerCase();
-  if (
-    type === "hidden" ||
-    type === "submit" ||
-    type === "button" ||
-    type === "reset" ||
-    type === "checkbox" ||
-    type === "radio" ||
-    type === "file" ||
-    type === "image"
-  ) {
-    return false;
-  }
-  return true;
+export function matchesPasswordGesture(proof: GestureProof, target: HTMLInputElement, trusted: boolean, focused: boolean, now: number): boolean {
+  if (!trusted || !focused || !proof || proof.target !== target || !Number.isFinite(now)) return false;
+  const elapsed = now - proof.at;
+  return Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= 500;
 }
 
-function isUsernameCandidate(el: HTMLInputElement): boolean {
-  if (!isFillableInput(el)) return false;
-  const type = (el.getAttribute("type") ?? el.type ?? "text").toLowerCase();
+function isFillableInput(el: HTMLInputElement, dom: DomAccessAdapter): boolean {
+  try {
+    return !dom.disabled(el) && !dom.readOnly(el) && isTrulyVisible(el, dom) &&
+      !["hidden", "submit", "button", "reset", "checkbox", "radio", "file", "image"].includes(dom.type(el).toLowerCase());
+  } catch { return false; }
+}
+
+function isUsernameCandidate(el: HTMLInputElement, dom: DomAccessAdapter): boolean {
+  if (!isFillableInput(el, dom)) return false;
+  const type = dom.type(el).toLowerCase();
   if (type === "password" || type === "search" ||
-      el.getAttribute("role")?.toLowerCase() === "searchbox" ||
-      el.closest?.('header, [role="search"]')) return false;
-  const autocomplete = (el.getAttribute("autocomplete") ?? "").toLowerCase();
+      dom.attribute(el, "role")?.toLowerCase() === "searchbox" ||
+      dom.closest(el, 'header, [role="search"]')) return false;
+  const autocomplete = (dom.attribute(el, "autocomplete") ?? "").toLowerCase();
   if (
     autocomplete === "username" ||
     autocomplete === "email" ||
@@ -66,11 +53,11 @@ function isUsernameCandidate(el: HTMLInputElement): boolean {
 /**
  * Finds all password input fields in the document.
  */
-export function findPasswordInputs(doc: Document): HTMLInputElement[] {
-  const inputs = Array.from(doc.querySelectorAll("input"));
+export function findPasswordInputs(doc: Document, dom = createNativeDomAccess(doc)): HTMLInputElement[] {
+  if (!dom) return [];
+  const inputs = dom.queryInputs(doc);
   return inputs.filter((el): el is HTMLInputElement => {
-    const type = (el.getAttribute("type") ?? el.type ?? "").toLowerCase();
-    return type === "password" && isFillableInput(el);
+    return isFillableInput(el, dom) && dom.type(el).toLowerCase() === "password";
   });
 }
 
@@ -78,26 +65,30 @@ export function findPasswordInputs(doc: Document): HTMLInputElement[] {
  * Finds the best username/email input associated with a given password input.
  */
 export function findAssociatedUsernameInput(
-  passwordInput: HTMLInputElement
+  passwordInput: HTMLInputElement,
+  dom = createNativeDomAccess(passwordInput.ownerDocument)
 ): HTMLInputElement | null {
-  if (passwordInput.form) {
-    return findUsernameInScope(Array.from(passwordInput.form.elements ?? passwordInput.form.querySelectorAll("input"))
-      .filter((element): element is HTMLInputElement => element.tagName?.toLowerCase() === "input" || !element.tagName), passwordInput);
-  }
-  let node = passwordInput.parentElement;
-  for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
-    const semantic = node.matches('[role="dialog"], [role="form"], main, section, article');
-    if (!semantic && node.tagName !== "DIV") continue;
-    const inputs = Array.from(node.querySelectorAll("input")).filter((input) => input.form === null);
-    const candidate = findUsernameInScope(inputs, passwordInput);
-    if (candidate || semantic) return candidate;
-  }
-  return null;
+  if (!dom) return null;
+  try {
+    const form = getInputForm(passwordInput, dom);
+    if (form) return findUsernameInScope([...getFormInputs(form, dom)], passwordInput, dom);
+    let node = dom.parent(passwordInput);
+    for (let depth = 0; node && depth < 4; depth++, node = dom.parent(node)) {
+      if (!dom.isElement(node)) continue;
+      const semantic = dom.matches(node, '[role="dialog"], [role="form"], main, section, article');
+      if (!semantic && !dom.matches(node, "div")) continue;
+      const inputs = dom.queryInputs(node).filter((input) => getInputForm(input, dom) === null);
+      const candidate = findUsernameInScope(inputs, passwordInput, dom);
+      if (candidate || semantic) return candidate;
+    }
+    return null;
+  } catch { return null; }
 }
 
 function findUsernameInScope(
   allInputs: HTMLInputElement[],
-  passwordInput: HTMLInputElement
+  passwordInput: HTMLInputElement,
+  dom: DomAccessAdapter
 ): HTMLInputElement | null {
   const pwIdx = allInputs.indexOf(passwordInput);
   if (pwIdx < 0) return null;
@@ -107,15 +98,15 @@ function findUsernameInScope(
   for (let i = preceding.length - 1; i >= 0; i--) {
     const candidate = preceding[i];
     if (!candidate) continue;
-    const ac = (candidate.getAttribute("autocomplete") ?? "").toLowerCase();
-    if ((ac === "username" || ac === "email") && isUsernameCandidate(candidate)) {
+    const ac = (dom.attribute(candidate, "autocomplete") ?? "").toLowerCase();
+    if ((ac === "username" || ac === "email") && isUsernameCandidate(candidate, dom)) {
       return candidate;
     }
   }
 
   for (let i = preceding.length - 1; i >= 0; i--) {
     const candidate = preceding[i];
-    if (candidate && isUsernameCandidate(candidate)) {
+    if (candidate && isUsernameCandidate(candidate, dom)) {
       return candidate;
     }
   }
@@ -123,20 +114,22 @@ function findUsernameInScope(
   return null;
 }
 
-function findOtpInput(doc: Document): HTMLInputElement | null {
-  const inputs = Array.from(doc.querySelectorAll("input")).filter((input) =>
-    isFillableInput(input) && ["text", "tel", "number", "password"].includes(input.type)
+export function findOtpInput(doc: Document, dom: DomAccessAdapter): HTMLInputElement | null {
+  const inputs = dom.queryInputs(doc).filter((input) =>
+    isFillableInput(input, dom) && ["text", "tel", "number"].includes(dom.type(input).toLowerCase()) &&
+    dom.attribute(input, "role")?.toLowerCase() !== "searchbox"
   );
   const autocomplete = inputs.filter((input) =>
-    input.getAttribute("autocomplete")?.toLowerCase().split(/\s+/).includes("one-time-code")
+    dom.attribute(input, "autocomplete")?.toLowerCase().split(/\s+/).includes("one-time-code")
   );
-  if (autocomplete.length === 1) return autocomplete[0] ?? null;
-  const focused = inputs.find((input) => input === doc.activeElement);
-  if (focused && focused.type !== "password") return focused;
-  if (autocomplete.length > 1) return null;
-  const candidates = inputs.filter((input) =>
-    ["name", "id", "placeholder"].some((attr) => /otp|code|2fa|token/i.test(input.getAttribute(attr) ?? ""))
-  );
+  if (autocomplete.length > 0) return autocomplete.length === 1 ? autocomplete[0] ?? null : null;
+  const candidates = inputs.filter((input) => {
+    const identity = ["name", "id", "placeholder"].map((attr) => dom.attribute(input, attr) ?? "").join(" ");
+    const tokens = (dom.attribute(input, "autocomplete") ?? "").toLowerCase().trim();
+    return !dom.closest(input, 'header, [role="search"]') &&
+      !/postal|zip|promo|coupon|discount|country|referral|search/i.test(identity) &&
+      (tokens === "" || tokens === "off" || tokens === "on") && /otp|code|2fa/i.test(identity);
+  });
   return candidates.length === 1 ? candidates[0] ?? null : null;
 }
 
@@ -144,33 +137,11 @@ function findOtpInput(doc: Document): HTMLInputElement | null {
  * Sets an input value using HTMLInputElement.prototype.value native setter and
  * fires `input` + `change` events so React, Vue, and vanilla listeners sync properly.
  */
-export function setNativeInputValue(
-  input: HTMLInputElement,
-  value: string,
-  ctx?: InputSetterContext
-): void {
-  const win = input.ownerDocument?.defaultView;
-  const EventCtor = ctx?.EventCtor ?? win?.Event ?? Event;
-  let nativeSetter = ctx?.valueSetter;
-  if (!nativeSetter) {
-    const proto =
-      win?.HTMLInputElement?.prototype ??
-      (typeof HTMLInputElement !== "undefined"
-        ? HTMLInputElement.prototype
-        : undefined);
-    nativeSetter = proto
-      ? Object.getOwnPropertyDescriptor(proto, "value")?.set
-      : undefined;
-  }
-
-  if (nativeSetter) {
-    nativeSetter.call(input, value);
-  } else {
-    input.value = value;
-  }
-
-  input.dispatchEvent(new EventCtor("input", { bubbles: true, composed: true }));
-  input.dispatchEvent(new EventCtor("change", { bubbles: true, composed: true }));
+export function setNativeInputValue(input: HTMLInputElement, value: string, dom = createNativeDomAccess(input.ownerDocument)): void {
+  if (!dom) throw new Error("Native DOM access unavailable.");
+  dom.setValue(input, value);
+  dom.dispatch(input, "input");
+  dom.dispatch(input, "change");
 }
 
 export interface InjectParams {
@@ -181,6 +152,7 @@ export interface InjectParams {
   strictTargetBinding?: boolean;
   now?: () => number;
   ctx?: InputSetterContext;
+  dom?: DomAccessAdapter;
 }
 
 /**
@@ -235,26 +207,28 @@ export function injectCredentialsIntoDom(
       };
     }
 
+    const dom = params.dom ?? createNativeDomAccess(params.doc);
+    if (!dom) return { ok: false, filledFields: 0, error: "Native DOM access unavailable." };
     if (message.action === "totp") {
-      const input = findOtpInput(params.doc);
+      const input = findOtpInput(params.doc, dom);
       if (!input || !/^\d{6}$/.test(message.secret)) {
         return { ok: false, filledFields: 0, error: "No unambiguous OTP input or valid code." };
       }
-      setNativeInputValue(input, message.secret, params.ctx);
+      setNativeInputValue(input, message.secret, dom);
       return { ok: true, filledFields: 1 };
     }
 
-    const passwordInputs = findPasswordInputs(params.doc);
+    const passwordInputs = findPasswordInputs(params.doc, dom);
     let targetPassword: HTMLInputElement | null = null;
     if (params.preferredPasswordInput != null) {
       const bound = params.preferredPasswordInput;
-      const activeEl = params.doc.activeElement;
+      const activeEl = getDeepActiveElement(params.doc, dom);
       const focusedOtherPassword =
         activeEl != null &&
         activeEl !== bound &&
         passwordInputs.includes(activeEl as HTMLInputElement);
       if (
-        bound.isConnected === false ||
+        !dom.connected(bound) ||
         !passwordInputs.includes(bound) ||
         focusedOtherPassword
       ) {
@@ -286,14 +260,21 @@ export function injectCredentialsIntoDom(
     let filledFields = 0;
 
     if (message.username) {
-      const usernameInput = findAssociatedUsernameInput(targetPassword);
+      const usernameInput = findAssociatedUsernameInput(targetPassword, dom);
       if (usernameInput) {
-        setNativeInputValue(usernameInput, message.username, params.ctx);
+        setNativeInputValue(usernameInput, message.username, dom);
         filledFields += 1;
       }
     }
 
-    setNativeInputValue(targetPassword, message.secret, params.ctx);
+    const currentPasswords = findPasswordInputs(params.doc, dom);
+    const activeElement = getDeepActiveElement(params.doc, dom);
+    if (!dom.connected(targetPassword) || !currentPasswords.includes(targetPassword) ||
+        (activeElement != null && activeElement !== targetPassword &&
+         currentPasswords.includes(activeElement as HTMLInputElement))) {
+      return { ok: false, filledFields, error: "Password input changed before injection." };
+    }
+    setNativeInputValue(targetPassword, message.secret, dom);
     filledFields += 1;
 
     return { ok: true, filledFields };
@@ -312,16 +293,18 @@ export interface PendingContentFillState {
 export function prepareInlineFillTarget(
   doc: Document,
   input: HTMLInputElement,
-  focusInput: (target: HTMLInputElement) => void
+  focusInput: (target: HTMLInputElement) => void,
+  dom = createNativeDomAccess(doc)
 ): boolean {
-  if (doc.activeElement !== input) {
+  if (!dom) return false;
+  if (getDeepActiveElement(doc, dom) !== input) {
     focusInput(input);
   }
-  const passwordInputs = findPasswordInputs(doc);
-  if (input.isConnected === false || !passwordInputs.includes(input)) {
+  const passwordInputs = findPasswordInputs(doc, dom);
+  if (!dom.connected(input) || !passwordInputs.includes(input)) {
     return false;
   }
-  const activeEl = doc.activeElement;
+  const activeEl = getDeepActiveElement(doc, dom);
   if (
     activeEl != null &&
     activeEl !== input &&

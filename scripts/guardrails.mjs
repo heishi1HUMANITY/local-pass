@@ -513,7 +513,7 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
   const manifestPath = path.join(root, "extension", "manifest.json");
   if (fs.existsSync(manifestPath)) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    const allowed = new Set(["nativeMessaging", "activeTab", "tabs", "storage"]);
+    const allowed = new Set(["nativeMessaging", "activeTab", "tabs", "storage", "scripting"]);
     for (const perm of manifest.permissions ?? []) {
       if (!allowed.has(perm)) {
         addViolation(
@@ -521,7 +521,7 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
           manifestPath,
           1,
           `Forbidden extension permission '${perm}' requested in manifest.json.`,
-          "Restrict permissions strictly to ['nativeMessaging', 'activeTab', 'tabs', 'storage'] (no clipboard or unlimitedStorage)."
+          "Restrict permissions strictly to ['nativeMessaging', 'activeTab', 'tabs', 'storage', 'scripting'] (no clipboard or unlimitedStorage)."
         );
       }
     }
@@ -536,16 +536,18 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
         );
       }
     }
-    for (const key of ["host_permissions", "optional_host_permissions"]) {
-      if (Object.hasOwn(manifest, key)) {
-        addViolation(
-          "LP-SEC-001",
-          manifestPath,
-          1,
-          `Forbidden host permission declaration '${key}' in manifest.json.`,
-          `Remove ${key}; keep URL access scoped to the existing content script matches.`
-        );
-      }
+    const hosts = manifest.host_permissions;
+    const expectedHosts = ["http://localhost/*", "http://127.0.0.1/*"];
+    if (!Array.isArray(hosts) || hosts.length !== 2 || expectedHosts.some((host) => !hosts.includes(host))) {
+      addViolation("LP-SEC-001", manifestPath, 1, "Host permissions must contain exactly the two loopback patterns.", "Restrict host_permissions to localhost and 127.0.0.1.");
+    }
+    if (Object.hasOwn(manifest, "optional_host_permissions")) {
+      addViolation("LP-SEC-001", manifestPath, 1, "optional_host_permissions is prohibited.", "Remove optional_host_permissions.");
+    }
+    if (!Array.isArray(manifest.content_scripts) || manifest.content_scripts.length === 0 ||
+        manifest.content_scripts.some((entry) => !Array.isArray(entry.matches) || entry.matches.length !== 1 ||
+          entry.matches[0] !== "https://*/*" || entry.world === "MAIN")) {
+      addViolation("LP-SEC-001", manifestPath, 1, "Static content scripts must be HTTPS-only and isolated.", "Use only https://*/* in every static content script.");
     }
     const cspPages = manifest.content_security_policy?.extension_pages ?? "";
     if (!cspPages.includes("script-src 'self' 'wasm-unsafe-eval'") || !cspPages.includes("object-src 'self'")) {
@@ -579,6 +581,23 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
   }
 
   const extFiles = walkFiles(path.join(root, "extension", "src"), [".ts"]);
+  const localhostDefinitionPath = path.join(root, "extension", "src", "background-localhost.ts");
+  if (fs.existsSync(localhostDefinitionPath)) {
+    const definition = stripTsComments(fs.readFileSync(localhostDefinitionPath, "utf8"));
+    const declaration = /\bLOCALHOST_REGISTRATION\s*:\s*chrome\.scripting\.RegisteredContentScript\s*=\s*\{([^}]*)\}/s.exec(definition)?.[1] ?? "";
+    const persistence = [...declaration.matchAll(/\bpersistAcrossSessions\s*:\s*([^,}]+)/g)];
+    const matchProperties = [...declaration.matchAll(/\bmatches\s*:/g)];
+    const matches = /\bmatches\s*:\s*\[([^\]]*)\]/s.exec(declaration)?.[1] ?? "";
+    const worlds = [...declaration.matchAll(/\bworld\s*:\s*([^,}]+)/g)];
+    const hostTokens = [...matches.matchAll(/["']([^"']+)["']/g)].map((item) => item[1]);
+    const residue = matches.replace(/["'][^"']+["']/g, "").replace(/[\s,]/g, "");
+    if (persistence.length !== 1 || persistence[0]?.[1]?.trim() !== "false" || /\.\.\./.test(declaration) ||
+        matchProperties.length !== 1 || hostTokens.length !== 2 || !hostTokens.includes("http://localhost/*") ||
+        !hostTokens.includes("http://127.0.0.1/*") || residue || worlds.length > 1 ||
+        (worlds.length === 1 && !/^["']ISOLATED["']$/.test(worlds[0]?.[1]?.trim() ?? ""))) {
+      addViolation("LP-SEC-001", localhostDefinitionPath, 1, "Invalid localhost registration declaration.", "Use isolated loopback-only registration with persistAcrossSessions: false.");
+    }
+  }
   const nativeMessagingPattern = {
     regex: /\b(?:sendNativeMessage|connectNative)\b/,
     message: "Only the extension background worker may communicate with the native host.",
@@ -612,6 +631,29 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
     const text = fs.readFileSync(file, "utf8");
     const cleaned = stripTsComments(text);
     const rel = path.relative(root, file).replace(/\\/g, "/");
+
+    if (rel !== "extension/src/content/dom-safe.ts" &&
+        ((/^extension\/src\/content(?:[/.\-]|$)/.test(rel) && /(?:\?\.|\.)\s*elements\b/.test(cleaned)) ||
+         /\b(?:isInputVisible|isElementVisible)\s*\(|\bfunction\s+shown\s*\(/.test(cleaned))) {
+      addViolation("LP-SEC-001", file, 1, "Unsafe form access or duplicate visibility helper.", "Use the shared DOM safety module.");
+    }
+    if (/\b(?:executeScript|updateContentScripts|insertCSS|removeCSS)\b|\bscripting\s*(?:\?\.)?\s*\[/.test(cleaned)) {
+      addViolation("LP-SEC-001", file, 1, "Forbidden scripting API access.", "Use the approved localhost registration only.");
+    }
+    const registrations = cleaned.match(/\bregisterContentScripts\b/g) ?? [];
+    const allowedCalls = cleaned.match(/\.registerContentScripts\s*\(\s*\[\s*LOCALHOST_REGISTRATION\s*\]\s*\)/g) ?? [];
+    if (registrations.length !== allowedCalls.length) {
+      addViolation("LP-SEC-001", file, 1, "Dynamic registrations must use the approved declaration.", "Register only LOCALHOST_REGISTRATION.");
+    }
+    if (registrations.length) {
+      const definitionPath = path.join(root, "extension", "src", "background-localhost.ts");
+      const definition = fs.existsSync(definitionPath) ? stripTsComments(fs.readFileSync(definitionPath, "utf8")) : "";
+      const declaration = /\bLOCALHOST_REGISTRATION\s*:\s*chrome\.scripting\.RegisteredContentScript\s*=\s*\{([^}]*)\}/s.exec(definition)?.[1] ?? "";
+      const persistence = [...declaration.matchAll(/\bpersistAcrossSessions\s*:\s*([^,}]+)/g)];
+      if (persistence.length !== 1 || persistence[0]?.[1]?.trim() !== "false" || /\.\.\./.test(declaration)) {
+        addViolation("LP-SEC-001", file, 1, "Dynamic registration must explicitly disable session persistence.", "Set persistAcrossSessions: false in LOCALHOST_REGISTRATION.");
+      }
+    }
 
     scanLines(
       addViolation,

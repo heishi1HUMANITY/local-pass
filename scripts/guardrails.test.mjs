@@ -1775,6 +1775,8 @@ test("LP-SEC-001 allows chrome.storage.session only in background-save.ts and bl
         JSON.stringify({
           manifest_version: 3,
           permissions: ["nativeMessaging", "activeTab", "tabs", "storage"],
+          host_permissions: ["http://localhost/*", "http://127.0.0.1/*"],
+          content_scripts: [{ matches: ["https://*/*"], js: ["content.js"] }],
           content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
         })
       );
@@ -1997,4 +1999,80 @@ test("LP-SEC-002 scopes clipboard cleanup to balanced effect blocks", () => {
     if (message === null) assert.deepEqual(violations, []);
     else assert.ok(violations.some(v => v.message.includes(message)), message);
   });
+});
+
+test("LP-SEC-001 enforces localhost manifest and dynamic registration boundaries", () => {
+  const valid = {
+    manifest_version: 3,
+    permissions: ["nativeMessaging", "scripting"],
+    host_permissions: ["http://localhost/*", "http://127.0.0.1/*"],
+    content_scripts: [{ matches: ["https://*/*"], js: ["content.js"] }],
+    content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  };
+  const checks = [
+    ["allowed subset", valid, false],
+    ["alarms", { ...valid, permissions: [...valid.permissions, "alarms"] }, true],
+    ["foreign host", { ...valid, host_permissions: ["http://localhost/*", "http://example.com/*"] }, true],
+    ["optional hosts", { ...valid, optional_host_permissions: ["https://example.com/*"] }, true],
+    ["HTTP static", { ...valid, content_scripts: [{ matches: ["http://localhost/*"] }] }, true],
+    ["main world", { ...valid, content_scripts: [{ matches: ["https://*/*"], world: "MAIN" }] }, true],
+    ["no scripts", { ...valid, content_scripts: [] }, true],
+  ];
+  for (const [label, manifest, rejected] of checks) {
+    withTempFixture((root) => writeFixtureFile(root, "extension/manifest.json", JSON.stringify(manifest)), (root) => {
+      const violations = checkExtensionGuardrails(root).filter((v) => v.ruleId === "LP-SEC-001");
+      assert.equal(violations.length > 0, rejected, String(label));
+    });
+  }
+  for (const [label, value, rejected] of [["explicit false", "persistAcrossSessions: false,", false], ["missing", "", true], ["true", "persistAcrossSessions: true,", true]]) {
+    withTempFixture((root) => {
+      writeFixtureFile(root, "extension/manifest.json", JSON.stringify(valid));
+      writeFixtureFile(root, "extension/src/background-localhost.ts", `export const LOCALHOST_REGISTRATION: chrome.scripting.RegisteredContentScript = { id: "local", matches: ["http://localhost/*", "http://127.0.0.1/*"], ${value} };`);
+      writeFixtureFile(root, "extension/src/background.ts", "chrome.scripting.registerContentScripts([LOCALHOST_REGISTRATION]);");
+    }, (root) => {
+      const violations = checkExtensionGuardrails(root).filter((v) => v.ruleId === "LP-SEC-001");
+      assert.equal(violations.length > 0, rejected, String(label));
+    });
+  }
+  for (const source of ["password.form.elements;", "function isInputVisible() {}", "function isElementVisible() {}", "function shown() {} "]) {
+    withTempFixture((root) => {
+      writeFixtureFile(root, "extension/manifest.json", JSON.stringify(valid));
+      writeFixtureFile(root, "extension/src/content-bad.ts", source);
+    }, (root) => assert.ok(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-SEC-001" && /duplicate visibility|Unsafe form/.test(v.message)), source));
+  }
+});
+
+test("LP-SEC-001 permits DOM helpers in the designated safety module", () => {
+  withTempFixture((root) => {
+    writeFixtureFile(root, "extension/manifest.json", JSON.stringify({
+      permissions: ["scripting"], host_permissions: ["http://localhost/*", "http://127.0.0.1/*"],
+      content_scripts: [{ matches: ["https://*/*"] }],
+      content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+    }));
+    writeFixtureFile(root, "extension/src/content/dom-safe.ts", "function shown() {}\nfunction isInputVisible() {}\nfunction isElementVisible() {}\n");
+  }, (root) => assert.equal(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-SEC-001"), false));
+});
+
+test("LP-SEC-001 rejects scripting bypasses and unsafe localhost declarations", () => {
+  const valid = { permissions: ["scripting"], host_permissions: ["http://localhost/*", "http://127.0.0.1/*"],
+    content_scripts: [{ matches: ["https://*/*"] }],
+    content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" } };
+  for (const source of ["chrome.scripting.executeScript({});", "chrome.scripting.updateContentScripts([]);",
+    "chrome.scripting.insertCSS({});", "chrome.scripting.removeCSS({});", 'chrome.scripting["registerContentScripts"]([]);',
+    "form.elements;", "input.form?.elements;"]) {
+    withTempFixture((root) => {
+      writeFixtureFile(root, "extension/manifest.json", JSON.stringify(valid));
+      writeFixtureFile(root, "extension/src/content-bad.ts", source);
+    }, (root) => assert.ok(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-SEC-001"), source));
+  }
+  for (const declaration of [
+    'matches: ["http://localhost/*", "http://example.com/*"], persistAcrossSessions: false',
+    'matches: ["http://localhost/*", "http://127.0.0.1/*"], world: "MAIN", persistAcrossSessions: false',
+    'matches: ["http://localhost/*", "http://127.0.0.1/*"], persistAcrossSessions: true',
+  ]) {
+    withTempFixture((root) => {
+      writeFixtureFile(root, "extension/manifest.json", JSON.stringify(valid));
+      writeFixtureFile(root, "extension/src/background-localhost.ts", `const LOCALHOST_REGISTRATION: chrome.scripting.RegisteredContentScript = { ${declaration} };`);
+    }, (root) => assert.ok(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-SEC-001" && /registration declaration/.test(v.message)), declaration));
+  }
 });

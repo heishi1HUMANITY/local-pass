@@ -23,6 +23,7 @@ function createHarness(overrides?: {
     options: { frameId: number }
   ) => Promise<InjectCredentialsAck | undefined>;
   now?: () => number;
+  checkTabReceiver?: (tabId: number, options: { frameId: number; documentId?: string }) => Promise<boolean>;
 }) {
   let allowDevLocalhost = false;
   const nativeCalls: NativeCommand[] = [];
@@ -78,12 +79,13 @@ function createHarness(overrides?: {
       return { ok: true, filledFields: 2 };
     },
     now: overrides?.now ?? (() => 1_700_000_000_000),
+    checkTabReceiver: overrides?.checkTabReceiver,
   });
 
   return { controller, nativeCalls, deliveredMessages };
 }
 
-test("manifest.json permissions are strictly nativeMessaging, activeTab, tabs, storage", () => {
+test("manifest.json restricts permissions and localhost hosts", () => {
   const manifestPath = path.resolve(process.cwd(), "manifest.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
     manifest_version: number;
@@ -95,9 +97,9 @@ test("manifest.json permissions are strictly nativeMessaging, activeTab, tabs, s
     content_security_policy?: { extension_pages?: string };
   };
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ["nativeMessaging", "activeTab", "tabs", "storage"]);
+  assert.deepEqual(manifest.permissions, ["nativeMessaging", "activeTab", "tabs", "storage", "scripting"]);
   assert.deepEqual(manifest.optional_permissions, ["webNavigation"]);
-  assert.equal(manifest.host_permissions, undefined);
+  assert.deepEqual(manifest.host_permissions, ["http://localhost/*", "http://127.0.0.1/*"]);
   assert.equal(manifest.optional_host_permissions, undefined);
   assert.equal(manifest.web_accessible_resources, undefined);
   assert.deepEqual(manifest.content_security_policy, {
@@ -618,4 +620,186 @@ test("onWindowFocusChanged(-1) cancels active fill even when targetWindowId is u
   assert.equal(res.ok, false);
   assert.equal(res.errorCode, "TARGET_CHANGED");
   resolveNative?.({ ok: true, cmd: "fill", data: { status: "DENIED" }, error: null });
+});
+
+
+test("localhost receiver preflight fails before phone approval when no receiver exists", async () => {
+  const { controller, nativeCalls } = createHarness({
+    activeTab: { id: 55, url: "http://localhost:8080/login" },
+    checkTabReceiver: async () => false,
+  });
+  await controller.handleMessage({ type: "LOCALPASS_SET_PREFERENCES", allowDevLocalhost: true }, { isPopupContext: true });
+  const response = await controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" }, { isPopupContext: true });
+  assert.equal(response.errorCode, "NO_RECEIVER");
+  assert.equal(nativeCalls.some((call) => call.cmd === "fill"), false);
+});
+
+test("localhost admission requires a browser content sender, native policy and exact loopback origin", async () => {
+  const { controller } = createHarness({ getTab: async (id) => ({ id, url: "http://localhost:8080/login" }) });
+  const sender = { isPopupContext: false, tab: { id: 55, url: "http://localhost:8080/login" }, frameId: 0,
+    origin: "http://localhost:8080", url: "http://localhost:8080/login" };
+  assert.equal((await controller.handleMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }, { isPopupContext: true })).errorCode, "FORBIDDEN_SENDER");
+  assert.equal((await controller.handleMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }, { isPopupContext: false })).errorCode, "FORBIDDEN_SENDER");
+  assert.equal((await controller.handleMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }, sender)).ok, false);
+  await controller.handleMessage({ type: "LOCALPASS_SET_PREFERENCES", allowDevLocalhost: true }, { isPopupContext: true });
+  assert.equal((await controller.handleMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }, sender)).ok, true);
+  assert.equal((await controller.handleMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }, { ...sender, origin: "https://localhost:8080" })).ok, false);
+  assert.equal((await controller.handleMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }, { ...sender, origin: "http://evil.example" })).ok, false);
+});
+
+test("registration queue serializes concurrent changes and rolls back rejected registration", async () => {
+  const { LocalhostRegistrationController } = await import("../src/background-localhost.js");
+  const events: string[] = [];
+  let enabled = false;
+  let registered = false;
+  let failRegistration = false;
+  const controller = new LocalhostRegistrationController({
+    status: async () => { events.push("status"); return enabled; },
+    setEnabled: async (value) => { events.push(`set:${value}`); enabled = value; return value; },
+    registered: async () => { events.push("lookup"); return registered; },
+    register: async () => { events.push("register"); if (failRegistration) throw new Error("denied"); registered = true; },
+    unregister: async () => { events.push("unregister"); registered = false; },
+    cancel: () => { events.push("cancel"); },
+    notify: (kind) => { events.push(kind); },
+  });
+  assert.equal(await controller.setEnabled(true), true);
+  assert.deepEqual(events.slice(0, 3), ["set:true", "status", "lookup"]);
+  assert.equal(registered, true);
+  events.length = 0;
+  assert.equal(await controller.reconcileLocalhostRegistration("wake"), true);
+  assert.deepEqual(events, ["status", "lookup"]);
+  await controller.setEnabled(false);
+  assert.equal(enabled, false);
+  assert.equal(registered, false);
+  failRegistration = true;
+  assert.equal(await controller.setEnabled(true), false);
+  assert.equal(enabled, false);
+  assert.equal(registered, false);
+  assert.ok(events.includes("suspend"));
+});
+
+test("localhost admission denies native status failures and stale frame metadata", async () => {
+  const { controller } = createHarness({ sendNativeMessage: async () => { throw new Error("native unavailable"); } });
+  const sender = { isPopupContext: false, tab: { id: 55, url: "http://127.0.0.1:8080/" }, frameId: 0, origin: "http://127.0.0.1:8080" };
+  const result = await controller.handleMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }, sender);
+  assert.equal(result.ok, false);
+  assert.equal(result.errorCode, "LOCALHOST_DISABLED");
+});
+
+test("a disable supersedes a queued localhost enable", async () => {
+  const { LocalhostRegistrationController } = await import("../src/background-localhost.js");
+  let enabled = false;
+  let registered = false;
+  const notifications: string[] = [];
+  const manager = new LocalhostRegistrationController({
+    status: async () => enabled,
+    setEnabled: async (value) => { enabled = value; return value; },
+    registered: async () => registered,
+    register: async () => { registered = true; },
+    unregister: async () => { registered = false; },
+    cancel: () => { notifications.push("cancel"); },
+    notify: (value) => { notifications.push(value); },
+  });
+  const enable = manager.setEnabled(true);
+  const disable = manager.setEnabled(false);
+  assert.deepEqual(notifications, ["cancel", "suspend"]);
+  assert.equal(await enable, false);
+  assert.equal(await disable, true);
+  assert.equal(enabled, false);
+  assert.equal(registered, false);
+});
+
+test("disabling localhost invalidates an admission with a pending native status", async () => {
+  let release!: (value: NativeResponse<unknown>) => void;
+  const { controller } = createHarness({
+    sendNativeMessage: async (_host, message) => message.cmd === "status"
+      ? new Promise((resolve) => { release = resolve; })
+      : { ok: true, cmd: message.cmd, data: { allow_dev_localhost: false }, error: null },
+  });
+  const admission = controller.handleMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }, {
+    isPopupContext: false, tab: { id: 55, url: "http://localhost:8080" }, frameId: 0, origin: "http://localhost:8080",
+  });
+  const disabled = controller.handleMessage({ type: "LOCALPASS_SET_PREFERENCES", allowDevLocalhost: false }, { isPopupContext: true });
+  release({ ok: true, cmd: "status", data: { allow_dev_localhost: true }, error: null });
+  assert.equal((await disabled).ok, true);
+  assert.equal((await admission).ok, false);
+});
+
+test("localhost cancellation does not abort an unrelated HTTPS preflight", async () => {
+  let resolveTab!: (tab: TabInfo) => void;
+  const tabPromise = new Promise<TabInfo>((resolve) => { resolveTab = resolve; });
+  const controller = new BackgroundController({
+    sendNativeMessage: async <T>(_host: string, command: NativeCommand) => ({ ok: true, cmd: command.cmd,
+      data: { status: "APPROVED", username: "user", secret: "secret", max_use_ttl_ms: 4000, origin: "https://example.com" } as T, error: null }),
+    queryActiveTab: () => tabPromise,
+    getTab: async (id) => ({ id, url: "https://example.com/login" }),
+    sendTabMessage: async () => ({ ok: true, filledFields: 1 }),
+    now: () => 1_700_000_000_000,
+  });
+  const fill = controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB" }, { isPopupContext: true });
+  assert.equal(controller.cancelLocalhostFill(), false);
+  const { LocalhostRegistrationController } = await import("../src/background-localhost.js");
+  const manager = new LocalhostRegistrationController({
+    status: async () => false, setEnabled: async (enabled) => enabled,
+    registered: async () => false, register: async () => undefined, unregister: async () => undefined,
+    cancel: () => { controller.cancelLocalhostFill(); }, notify: () => undefined,
+  });
+  assert.equal(await manager.reconcileLocalhostRegistration("wake"), false);
+  resolveTab({ id: 42, url: "https://example.com/login" });
+  assert.equal((await fill).ok, true);
+});
+
+test("reconciliation reuses status and avoids repeated disabled broadcasts", async () => {
+  const { LocalhostRegistrationController } = await import("../src/background-localhost.js");
+  let statusCalls = 0, registered = false;
+  const hints: string[] = [];
+  const manager = new LocalhostRegistrationController({
+    status: async () => { statusCalls++; return false; },
+    setEnabled: async (value) => value,
+    registered: async () => registered,
+    register: async () => { registered = true; }, unregister: async () => { registered = false; },
+    cancel: () => undefined, notify: (hint) => { hints.push(hint); },
+  });
+  await manager.reconcileLocalhostRegistration("status", false);
+  await manager.reconcileLocalhostRegistration("status", false);
+  assert.equal(statusCalls, 0);
+  assert.deepEqual(hints, []);
+  assert.equal(await manager.reconcileLocalhostRegistration("status", true), true);
+  await manager.reconcileLocalhostRegistration("status", false);
+  await manager.reconcileLocalhostRegistration("status", false);
+  assert.deepEqual(hints, ["suspend"]);
+  assert.equal(statusCalls, 0);
+});
+
+test("stale status cannot cross a localhost preference epoch", async () => {
+  const { LocalhostRegistrationController } = await import("../src/background-localhost.js");
+  let enabled = false, registered = false, registrations = 0, unregistrations = 0;
+  const manager = new LocalhostRegistrationController({
+    status: async () => enabled,
+    setEnabled: async (value) => { enabled = value; return value; },
+    registered: async () => registered,
+    register: async () => { registrations++; registered = true; },
+    unregister: async () => { unregistrations++; registered = false; },
+    cancel: () => undefined, notify: () => undefined,
+  });
+  assert.equal(await manager.setEnabled(true), true);
+  const preDisableEpoch = manager.currentEpoch();
+  const disable = manager.setEnabled(false);
+  const staleEnabled = manager.reconcileLocalhostRegistration("status", true, false, preDisableEpoch);
+  assert.equal(await disable, true);
+  const registerCount = registrations;
+  assert.equal(await staleEnabled, false);
+  assert.equal(registrations, registerCount);
+  assert.equal(registered, false);
+  assert.equal(manager.isAdmissionAllowed(), false);
+
+  const preEnableEpoch = manager.currentEpoch();
+  const enable = manager.setEnabled(true);
+  const staleDisabled = manager.reconcileLocalhostRegistration("status", false, false, preEnableEpoch);
+  assert.equal(await enable, true);
+  const unregisterCount = unregistrations;
+  assert.equal(await staleDisabled, false);
+  assert.equal(unregistrations, unregisterCount);
+  assert.equal(registered, true);
+  assert.equal(manager.isAdmissionAllowed(), true);
 });

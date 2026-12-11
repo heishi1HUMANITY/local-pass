@@ -1,3 +1,4 @@
+import { LocalhostRegistrationController, LOCALHOST_SCRIPT_ID, LOCALHOST_REGISTRATION } from "./background-localhost.js";
 import { SaveBroker } from "./background-save.js";
 import type { SaveMessage } from "./shared/save-protocol.js";
 import { BackgroundController } from "./background-core.js";
@@ -11,6 +12,10 @@ import type {
 } from "./shared/protocol.js";
 
 const controller = new BackgroundController({
+  extensionId: chrome.runtime.id,
+  onLocalhostDenied: () => {
+    void localhostRegistration.reconcileLocalhostRegistration("status", undefined, true);
+  },
   sendNativeMessage: <T>(hostName: string, message: NativeCommand) =>
     new Promise<NativeResponse<T>>((resolve, reject) => {
       chrome.runtime.sendNativeMessage(hostName, message, (response) => {
@@ -58,6 +63,14 @@ const controller = new BackgroundController({
     }
   },
 
+  checkTabReceiver: async (tabId, options) => {
+    try {
+      const response: unknown = await chrome.tabs.sendMessage(tabId, { type: "LOCALPASS_RECEIVER_CHECK" }, options);
+      return typeof response === "object" && response !== null &&
+        (response as { ready?: unknown }).ready === true;
+    } catch { return false; }
+  },
+
   sendTabMessage: (
     tabId: number,
     message: InjectCredentialsMessage,
@@ -74,6 +87,38 @@ const controller = new BackgroundController({
       });
     }),
 });
+
+function localhostNative(command: NativeCommand): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendNativeMessage("com.localpass.helper", command, (response: NativeResponse<{ allow_dev_localhost?: boolean }> | undefined) => {
+      if (chrome.runtime.lastError || response?.ok !== true || typeof response.data?.allow_dev_localhost !== "boolean") {
+        reject(new Error("Localhost policy unavailable."));
+      } else resolve(response.data.allow_dev_localhost);
+    });
+  });
+}
+
+function notifyLocalhost(kind: "suspend" | "recheck"): void {
+  void chrome.tabs.query({ url: ["http://localhost/*", "http://127.0.0.1/*"] }).then((tabs) => {
+    for (const tab of tabs) {
+      if (typeof tab.id === "number") void chrome.tabs.sendMessage(tab.id, {
+        type: kind === "suspend" ? "LOCALPASS_LOCALHOST_SUSPEND" : "LOCALPASS_LOCALHOST_RECHECK",
+      }).catch(() => undefined);
+    }
+  }).catch(() => undefined);
+}
+
+const localhostRegistration = new LocalhostRegistrationController({
+  status: () => localhostNative({ cmd: "status" }),
+  setEnabled: (enabled) => localhostNative({ cmd: "set_preferences", allow_dev_localhost: enabled }),
+  registered: async () => (await chrome.scripting.getRegisteredContentScripts({ ids: [LOCALHOST_SCRIPT_ID] })).length > 0,
+  register: () => chrome.scripting.registerContentScripts([LOCALHOST_REGISTRATION]),
+  unregister: () => chrome.scripting.unregisterContentScripts({ ids: [LOCALHOST_SCRIPT_ID] }),
+  cancel: () => { controller.cancelLocalhostFill(); },
+  notify: notifyLocalhost,
+});
+chrome.runtime.onInstalled?.addListener(() => { void localhostRegistration.reconcileLocalhostRegistration("installed"); });
+void localhostRegistration.reconcileLocalhostRegistration("wake");
 
 const saveBroker = new SaveBroker();
 let beforeNavigation: typeof chrome.webNavigation.onBeforeNavigate | null = null;
@@ -152,13 +197,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   const req = message as BackgroundRequest;
+  const verifiedPopup = sender.id === chrome.runtime.id && sender.tab === undefined &&
+    sender.url === chrome.runtime.getURL("popup.html");
+  if (req.type === "LOCALPASS_SET_PREFERENCES" && verifiedPopup) {
+    void localhostRegistration.setEnabled(req.allowDevLocalhost === true).then((ok) => {
+      sendResponse(ok ? { ok: true, data: { allowDevLocalhost: req.allowDevLocalhost === true } }
+        : { ok: false, errorCode: "LOCALHOST_REGISTRATION_FAILED", error: "Could not update localhost access." });
+    });
+    return true;
+  }
   if (!req.type.startsWith("LOCALPASS_")) {
     return false;
   }
 
   void ensureWasmReady()
-    .then(() =>
-      controller.handleMessage(req, {
+    .then(async () => {
+      if (req.type === "LOCALPASS_ADMIT_LOCALHOST") {
+        if (sender.id !== chrome.runtime.id || !sender.tab || typeof sender.tab.id !== "number" ||
+            !Number.isInteger(sender.frameId) || (sender.frameId ?? -1) < 0) {
+          return { ok: false, errorCode: "FORBIDDEN_SENDER", error: "Localhost admission requires a content sender." };
+        }
+        const enabled = await localhostRegistration.reconcileLocalhostRegistration("admission");
+        if (!enabled) return { ok: false, errorCode: "LOCALHOST_DISABLED", error: "Localhost access is disabled." };
+      }
+      const statusEpoch = localhostRegistration.currentEpoch();
+      const response = await controller.handleMessage(req, {
         id: sender.id,
         isPopupContext:
           sender.id === chrome.runtime.id &&
@@ -176,8 +239,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         documentId: sender.documentId,
         origin: sender.origin,
         url: sender.url,
-      })
-    )
+      }, req.type === "LOCALPASS_ADMIT_LOCALHOST" ? true : undefined);
+      if (verifiedPopup && (req.type === "LOCALPASS_GET_PREFERENCES" || req.type === "LOCALPASS_GET_STATUS")) {
+        const data = response.data as { allowDevLocalhost?: unknown; allow_dev_localhost?: unknown } | undefined;
+        const enabled = response.ok && (req.type === "LOCALPASS_GET_STATUS"
+          ? data?.allow_dev_localhost === true : data?.allowDevLocalhost === true);
+        await localhostRegistration.reconcileLocalhostRegistration("status", enabled, false, statusEpoch);
+      }
+      if (req.type === "LOCALPASS_ADMIT_LOCALHOST" && !localhostRegistration.isAdmissionAllowed()) {
+        return { ok: false, errorCode: "LOCALHOST_DISABLED", error: "Localhost access changed before admission." };
+      }
+      return response;
+    })
     .then((res) => sendResponse(res))
     .catch((err) => {
       sendResponse({

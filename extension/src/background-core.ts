@@ -75,6 +75,9 @@ export interface BackgroundDeps {
     message: InjectCredentialsMessage,
     options: { frameId: number; documentId?: string }
   ) => Promise<InjectCredentialsAck | undefined>;
+  extensionId?: string;
+  onLocalhostDenied?: () => void;
+  checkTabReceiver?: (tabId: number, options: { frameId: number; documentId?: string }) => Promise<boolean>;
   now?: () => number;
   fillTimeoutMs?: number;
 }
@@ -85,6 +88,7 @@ interface ActiveFillRequest {
   readonly reqId: number;
   phase: "preflight" | "requested" | "received";
   targetTabId: number | null;
+  isHttpCandidate: boolean;
   targetWindowId: number | undefined;
   targetFrameId: number;
   targetDocumentId: string | undefined;
@@ -105,6 +109,7 @@ export class BackgroundController {
   private readonly now: () => number;
   private readonly fillTimeoutMs: number;
   private readonly enableWallClockTimer: boolean;
+  private localhostEpoch = 0;
   private nextReqId = 1;
   private activeFill: ActiveFillRequest | null = null;
 
@@ -136,6 +141,53 @@ export class BackgroundController {
     this.activeFill = null;
     active.resolveCancel();
     return true;
+  }
+
+  public cancelLocalhostFill(exclude?: ActiveFillRequest): boolean {
+    this.localhostEpoch++;
+    const active = this.activeFill;
+    if (!active || active === exclude || !(active.isHttpCandidate || active.origin?.startsWith("http://"))) return false;
+    return this.cancelActiveFill("Localhost access is no longer enabled.", "CANCELLED");
+  }
+
+  public async admitLocalhostContent(sender: MessageSenderInfo, knownStatus?: boolean): Promise<BackgroundResponse<{ admitted: true }>> {
+    if (sender.isPopupContext || typeof sender.tab?.id !== "number" ||
+        !Number.isInteger(sender.frameId) || (sender.frameId ?? -1) < 0 ||
+        (this.deps.extensionId !== undefined && sender.id !== this.deps.extensionId)) {
+      return { ok: false, errorCode: "FORBIDDEN_SENDER", error: "Localhost admission requires a content sender." };
+    }
+    const epoch = this.localhostEpoch;
+    const status = knownStatus === undefined ? await this.forwardNativeCommand<StatusData>({ cmd: "status" }) : null;
+    const enabled = knownStatus ?? (status?.ok === true && status.data?.allow_dev_localhost === true);
+    if (epoch !== this.localhostEpoch) return { ok: false, errorCode: "LOCALHOST_DISABLED", error: "Localhost policy changed." };
+    if (!enabled) {
+      this.cancelLocalhostFill();
+      return { ok: false, errorCode: "LOCALHOST_DISABLED", error: "Localhost access is disabled." };
+    }
+    const frame = sender.origin || sender.url;
+    if (!frame || !sender.tab.url) return { ok: false, errorCode: "INVALID_SENDER", error: "Missing browser frame metadata." };
+    const check = validateFrameOrigin({ frameUrlOrOrigin: frame, topLevelUrlOrOrigin: sender.tab.url, allowDevLocalhost: true });
+    if (!check.ok || !check.isDevLocalhost || check.origin !== check.topLevelOrigin) {
+      return { ok: false, errorCode: "ORIGIN_MISMATCH", error: "Localhost frame is not eligible." };
+    }
+    const tab = await this.deps.getTab(sender.tab.id);
+    if (!tab?.url) return { ok: false, errorCode: "INVALID_SENDER", error: "Target tab is unavailable." };
+    const live = validateFrameOrigin({ frameUrlOrOrigin: frame, topLevelUrlOrOrigin: tab.url, allowDevLocalhost: true });
+    if (!live.ok || !live.isDevLocalhost || live.origin !== check.origin) {
+      return { ok: false, errorCode: "ORIGIN_MISMATCH", error: "Target tab changed before admission." };
+    }
+    if (this.deps.getFrame) {
+      const current = await this.deps.getFrame(sender.tab.id, sender.frameId!);
+      if (current === null || (current?.documentId && sender.documentId && current.documentId !== sender.documentId)) {
+        return { ok: false, errorCode: "INVALID_SENDER", error: "Target frame changed before admission." };
+      }
+      if (current?.url) {
+        const frameCheck = validateFrameOrigin({ frameUrlOrOrigin: current.url, topLevelUrlOrOrigin: tab.url, allowDevLocalhost: true });
+        if (!frameCheck.ok || frameCheck.origin !== check.origin) return { ok: false, errorCode: "ORIGIN_MISMATCH", error: "Target frame changed before admission." };
+      }
+    }
+    if (epoch !== this.localhostEpoch) return { ok: false, errorCode: "LOCALHOST_DISABLED", error: "Localhost policy changed." };
+    return { ok: true, data: { admitted: true } };
   }
 
   public expireActiveFillIfDue(): boolean {
@@ -235,6 +287,7 @@ export class BackgroundController {
       reqId: this.nextReqId++,
       phase: "preflight",
       targetTabId: params.targetTabId,
+      isHttpCandidate: false,
       targetWindowId: params.targetWindowId,
       targetFrameId: params.targetFrameId,
       targetDocumentId: params.targetDocumentId,
@@ -271,16 +324,23 @@ export class BackgroundController {
     };
   }
 
-  private async localhostEnabled(url: string | undefined): Promise<boolean> {
+  private async localhostEnabled(url: string | undefined, preflight?: ActiveFillRequest): Promise<boolean> {
     if (!url || !/^http:/i.test(url.trim())) return false;
     const native = await this.forwardNativeCommand<StatusData>({ cmd: "status" });
-    return native.data?.allow_dev_localhost === true;
+    const enabled = native.ok && native.data?.allow_dev_localhost === true;
+    if (!enabled) {
+      this.cancelLocalhostFill(preflight);
+      this.deps.onLocalhostDenied?.();
+    }
+    return enabled;
   }
 
   public async handleMessage(
     message: BackgroundRequest,
-    sender: MessageSenderInfo
+    sender: MessageSenderInfo,
+    knownLocalhostStatus?: boolean
   ): Promise<BackgroundResponse> {
+    if (message.type === "LOCALPASS_ADMIT_LOCALHOST") return this.admitLocalhostContent(sender, knownLocalhostStatus);
     if (message.type === "LOCALPASS_CANCEL_FILL") {
       if (sender.isPopupContext !== true && sender.tab?.id == null) {
         return {
@@ -322,6 +382,7 @@ export class BackgroundController {
     switch (message.type) {
       case "LOCALPASS_GET_PREFERENCES":
       case "LOCALPASS_SET_PREFERENCES": {
+        if (message.type === "LOCALPASS_SET_PREFERENCES" && !message.allowDevLocalhost) this.cancelLocalhostFill();
         const command: NativeCommand = message.type === "LOCALPASS_GET_PREFERENCES"
           ? { cmd: "status" }
           : { cmd: "set_preferences", allow_dev_localhost: message.allowDevLocalhost === true };
@@ -522,10 +583,12 @@ export class BackgroundController {
       targetFrameId,
       targetDocumentId: sender.documentId,
     });
+    req.isHttpCandidate = /^http:/i.test(topLevelUrl.trim()) ||
+      /^http:/i.test((sender.origin || sender.url || "").trim());
     this.activeFill = req;
 
     try {
-      const allowLocalhost = await this.localhostEnabled(topLevelUrl);
+      const allowLocalhost = await this.localhostEnabled(topLevelUrl, req);
       if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
 
       // Derive frame origin strictly from trusted browser sender metadata (never message payload).
@@ -651,8 +714,9 @@ export class BackgroundController {
       // Bind tab and browser-container IDs immediately so unrelated tab updates cannot cancel preflight.
       req.targetTabId = tab.id;
       req.targetWindowId = tab.windowId;
+      req.isHttpCandidate = /^http:/i.test(tab.url.trim());
 
-      const allowLocalhost = await this.localhostEnabled(tab.url);
+      const allowLocalhost = await this.localhostEnabled(tab.url, req);
       if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
 
       const originCheck = extractCanonicalOrigin(tab.url, {
@@ -737,6 +801,17 @@ export class BackgroundController {
       requestToken?: string;
     }
   ): Promise<BackgroundResponse<{ filledFields: number; origin: string }>> {
+    if (params.origin.startsWith("http://") && this.deps.checkTabReceiver) {
+      let available = false;
+      try {
+        available = await this.deps.checkTabReceiver(params.targetTabId, {
+          frameId: params.targetFrameId,
+          ...(req.targetDocumentId ? { documentId: req.targetDocumentId } : {}),
+        });
+      } catch { available = false; }
+      if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+      if (!available) return { ok: false, errorCode: "NO_RECEIVER", error: "Reload the localhost page and retry." };
+    }
     req.phase = "requested";
 
     const nativePromise = this.deps.sendNativeMessage<FillData>(NATIVE_HOST_NAME, {
