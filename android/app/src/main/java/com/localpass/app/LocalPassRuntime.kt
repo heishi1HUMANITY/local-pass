@@ -3,6 +3,7 @@ package com.localpass.app
 import android.app.Application
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.ClipboardManager
 import android.content.IntentSender
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
@@ -32,6 +33,8 @@ import com.localpass.app.transport.LanTcpServer
 import com.localpass.app.transport.NsdAdvertiser
 import com.localpass.app.transport.ProtocolFraming
 import com.localpass.app.transport.ReliableFrameTransport
+import com.localpass.app.ui.AndroidRecoveryKeyClipboard
+import com.localpass.app.ui.RecoveryKeyClipboardController
 import com.localpass.app.ui.PendingApprovalUiModel
 import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PairingStore
@@ -63,7 +66,10 @@ class LocalPassApplication : Application() {
 
 internal enum class SessionTransport { LAN, BLE }
 
-internal class VaultUnlockSession
+internal class VaultUnlockSession(val epoch: Long? = null)
+
+internal fun focusedWindowAfterChange(current: Any?, owner: Any, hasFocus: Boolean): Any? =
+    if (hasFocus) owner else if (current === owner) null else current
 
 internal data class VaultSessionState(
     val initialized: Boolean,
@@ -100,6 +106,10 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     val pairingStore = PairingStore(File(application.filesDir, "pairing"), keystore.pairingKeyWrapper())
     val surfaceCoordinator = SensitiveSurfaceCoordinator()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var focusedWindowOwner: Any? = null
+    internal val recoveryKeyClipboard = RecoveryKeyClipboardController(
+        AndroidRecoveryKeyClipboard(application.getSystemService(ClipboardManager::class.java)) { focusedWindowOwner != null }, scope
+    )
     private val replayGuard = ReplayGuard()
     private val saveSessions = mutableMapOf<String, MutableSet<ReliableFrameTransport>>()
     private val browserReviewRequestCodes = AtomicInteger(10_000)
@@ -214,7 +224,13 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         }
     }
 
+    fun onWindowFocusChanged(owner: Any, hasFocus: Boolean) {
+        focusedWindowOwner = focusedWindowAfterChange(focusedWindowOwner, owner, hasFocus)
+        if (hasFocus) recoveryKeyClipboard.onWindowFocusGained()
+    }
+
     fun lockVault() {
+        recoveryKeyClipboard.clearNow()
         idle?.cancel()
         idle = null
         generatedDraftController.discard()
@@ -308,7 +324,8 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
 
     private fun readVaultState(previousSession: VaultUnlockSession? = null): VaultSessionState = vaultRepository.withWriterAuthority { VaultSessionState(
         initialized = vaultRepository.isInitialized(),
-        unlockSession = if (vaultRepository.isUnlocked()) previousSession ?: VaultUnlockSession() else null,
+        unlockSession = if (vaultRepository.isUnlocked()) previousSession?.takeIf { it.epoch == vaultRepository.currentUnlockEpoch() }
+            ?: VaultUnlockSession(vaultRepository.currentUnlockEpoch()) else null,
         strongBox = runCatching {
             keystore.forVaultKey(vaultRepository.readDeviceWrap()?.keyId).isStrongBoxBacked()
         }.getOrDefault(false),

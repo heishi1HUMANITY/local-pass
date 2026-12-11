@@ -88,12 +88,16 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 class MainActivity : FragmentActivity() {
+    private val windowFocusOwner = Any()
     private val model by lazy { ViewModelProvider(this)[MainViewModel::class.java] }
     private val runtime get() = model.runtime
     private val keystoreManager get() = runtime.keystore
@@ -363,6 +367,7 @@ class MainActivity : FragmentActivity() {
                                             runtime.refreshVault()
                                             statusMessage = "Saved ${it.canonicalOrigin}"
                                         }.onFailure {
+                                            if (!vaultRepository.isUnlocked()) runtime.refreshVault()
                                             statusMessage = "Failed: ${it.message}"
                                         }
                                         result.isSuccess
@@ -413,20 +418,35 @@ class MainActivity : FragmentActivity() {
                                 2 -> BackupRestoreScreen(
                                     vault = model.vault,
                                     statusMessage = statusMessage,
+                                    clipboardController = runtime.recoveryKeyClipboard,
                                     onFilePickerActive = { active ->
                                         pickingBackupFile = active
-                                        if (!active && !runtime.visible) runtime.lockVault()
+                                        if (!active && !runtime.visible) {
+                                            ContextCompat.getMainExecutor(this@MainActivity).execute {
+                                                if (!pickingBackupFile && !runtime.visible) runtime.lockVault()
+                                            }
+                                        }
                                     },
-                                    onExportBackupBytes = { recoveryKey, passphrase ->
-                                        val snapshot = vaultRepository.exportSnapshot()
+                                    onExportBackupBytes = { _, _ -> error("Session required") },
+                                    onExportBackupBytesWithEpoch = { recoveryKey, passphrase, epoch ->
+                                        val requiredEpoch = checkNotNull(epoch) { "Session required" }
+                                        val snapshot = vaultRepository.exportSnapshot(expectedUnlockEpoch = requiredEpoch)
                                         BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase)
                                     },
                                     currentGeneration = vaultRepository::currentGeneration,
-                                    onImportBackupBytes = { bytes, recoveryKey, passphrase, merge, generation ->
+                                    onImportBackupBytes = { _, _, _, _, _ -> error("Session required") },
+                                    onImportBackupBytesWithEpoch = { bytes, recoveryKey, passphrase, merge, generation, epoch ->
+                                        val requiredEpoch = checkNotNull(epoch) { "Session required" }
                                         val snapshot = BackupCrypto.restoreBackup(bytes, recoveryKey, passphrase)
-                                        val count = vaultRepository.importSnapshot(snapshot, merge, generation)
-                                        runtime.refreshVault()
-                                        count
+                                        currentCoroutineContext().ensureActive()
+                                        try {
+                                            val count = vaultRepository.importSnapshot(snapshot, merge, generation, expectedUnlockEpoch = requiredEpoch)
+                                            withContext(Dispatchers.Main.immediate) { runtime.refreshVault() }
+                                            count
+                                        } catch (error: VaultRepository.UncertainVaultWriteException) {
+                                            withContext(NonCancellable + Dispatchers.Main.immediate) { runtime.refreshVault() }
+                                            throw error
+                                        }
                                     },
                                     onStatusMessage = { msg -> statusMessage = msg },
                                     onGoToVault = { activeTab = 0 }
@@ -633,33 +653,18 @@ class MainActivity : FragmentActivity() {
         generation: Long
     ): Boolean {
         val result = runCatching {
-            vaultRepository.withWriterAuthority {
-                check(vaultRepository.currentGeneration() == generation) { "Vault draft is stale" }
-                val existing = if (newPassword == null || (!clearTotp && newTotp == null)) {
-                    vaultRepository.exportSnapshot().entries.firstOrNull { it.entryId == entryId }
-                        ?: error("Login no longer exists")
-                } else null
-                val effectiveSecret = newPassword ?: checkNotNull(existing).secret
-                val effectiveTotp = when {
-                    clearTotp -> null
-                    newTotp != null -> newTotp
-                    else -> existing?.totpSecret
-                }
-                vaultRepository.addOrUpdateEntry(
-                    rawOrigin = origin,
-                    username = username,
-                    secret = effectiveSecret,
-                    totpSecret = effectiveTotp,
-                    allowSubdomains = allowSubdomains,
-                    allowDevLocalhost = runtime.settings.value.allowDevLocalhost,
-                    entryId = entryId,
-                    expectedGeneration = generation
-                )
-            }
+            vaultRepository.updateEntryMetadataAndSecret(
+                entryId = entryId, rawOrigin = origin, username = username,
+                newSecret = newPassword, newTotpSecret = newTotp, clearTotp = clearTotp,
+                allowSubdomains = allowSubdomains,
+                allowDevLocalhost = runtime.settings.value.allowDevLocalhost,
+                expectedGeneration = generation
+            )
         }.onSuccess {
             runtime.refreshVault()
             statusMessage = "Updated ${it.canonicalOrigin}"
         }.onFailure {
+            if (!vaultRepository.isUnlocked()) runtime.refreshVault()
             statusMessage = "Failed: ${it.message}"
         }
         return result.isSuccess
@@ -937,12 +942,14 @@ class MainActivity : FragmentActivity() {
             runtime.generatedDraftController.discard()
         }
         closeHistorySession()
+        if (!isChangingConfigurations && !pickingBackupFile) runtime.recoveryKeyClipboard.clearNow()
         runtime.hideUi(isChangingConfigurations, pickingBackupFile)
         super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        runtime.onWindowFocusChanged(windowFocusOwner, hasFocus)
         if (!hasFocus) remaskSensitiveContent()
     }
 
@@ -1395,6 +1402,8 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        runtime.onWindowFocusChanged(windowFocusOwner, false)
+        if (!isChangingConfigurations) runtime.recoveryKeyClipboard.clearNow()
         remaskSensitiveContent()
         cancelActiveFillApproval()
         activeSaveReview?.let { closeActiveSaveReview(it, cancelLocally = !it.finishing) }
