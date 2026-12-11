@@ -1,3 +1,7 @@
+import { isTrulyVisible } from "../src/content/dom-safe.js";
+import { findOtpInput } from "../src/content-core.js";
+import { LocalhostRegistrationController } from "../src/background-localhost.js";
+import { mockDom } from "./dom-adapter.js";
 import { domainToASCII } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -196,5 +200,96 @@ test("property: BackgroundController single-flight mutex and received_at_ms skew
       assert.equal(payload.secret, "");
     }
     assert.equal(controller.getActiveFillId(), 0);
+  }
+});
+
+test("property: visibility bounds and monotonicity across composed ancestor geometry", () => {
+  const rng = makeRng(0x64a1);
+  const styleBase = { display: "block", visibility: "visible", opacity: "1", filter: "none", clipPath: "none",
+    contentVisibility: "visible", position: "static", overflowX: "visible", overflowY: "visible", transform: "none",
+    translate: "none", rotate: "none", scale: "none", perspective: "none", backdropFilter: "none", contain: "none", willChange: "auto" };
+  for (let i = 0; i < 350; i++) {
+    const input = {} as HTMLInputElement, parent = {} as Element, outer = {} as Element, slot = {} as Element, shadow = {} as Node;
+    const slotted = rng() < 0.5, offsetX = Math.floor(rng() * 160) - 40, offsetY = Math.floor(rng() * 120) - 30;
+    const width = 5 + rng() * 150, height = 5 + rng() * 80;
+    const alpha = rng(), outerAlpha = rng(), filtered = rng() < 0.5, scale = 0.5 + rng() * 2;
+    let clipWidth = 1 + rng() * 100;
+    const styles = new Map<Element, Partial<CSSStyleDeclaration>>([
+      [input, { position: ["static", "relative", "absolute", "fixed"][Math.floor(rng() * 4)] }],
+      [parent, { opacity: String(alpha), filter: filtered ? "opacity(50%)" : "none", overflowX: rng() < 0.5 ? "hidden" : "visible",
+        position: rng() < 0.5 ? "relative" : "static", clipPath: rng() < 0.08 ? "inset(5%)" : "none" }],
+      [outer, { opacity: String(outerAlpha) }],
+    ]);
+    const dom = mockDom({} as Document);
+    dom.connected = () => true;
+    dom.isElement = (node): node is Element => node !== shadow;
+    dom.parent = (node) => node === input ? parent : node === slot ? shadow : node === parent ? outer : null;
+    dom.slot = (element) => slotted && element === input ? slot : null;
+    dom.host = (node) => node === shadow ? parent : null;
+    dom.style = (element) => ({ ...styleBase, ...styles.get(element) }) as CSSStyleDeclaration;
+    dom.viewport = () => ({ width: 100, height: 80 });
+    dom.rect = (element) => (element === input
+      ? { left: offsetX, top: offsetY, right: offsetX + width, bottom: offsetY + height, width, height }
+      : { left: 0, top: 0, right: 100 * scale, bottom: 80 * scale, width: 100 * scale, height: 80 * scale }) as DOMRect;
+    dom.metrics = () => ({ width: clipWidth, height: 80, left: 0, top: 0, offsetWidth: 100, offsetHeight: 80 });
+    const before = isTrulyVisible(input, dom);
+    if (before) {
+      assert.ok(Math.min(100, offsetX + width) - Math.max(0, offsetX) >= 20);
+      assert.ok(Math.min(80, offsetY + height) - Math.max(0, offsetY) >= 10);
+    }
+    if (alpha * outerAlpha * (filtered ? 0.5 : 1) < 0.1) assert.equal(before, false);
+    styles.set(parent, { ...styles.get(parent), opacity: String(alpha * 0.5) });
+    assert.equal(isTrulyVisible(input, dom) && !before, false);
+    styles.set(parent, { ...styles.get(parent), opacity: String(alpha) });
+    clipWidth *= 0.5;
+    assert.equal(isTrulyVisible(input, dom) && !before, false);
+  }
+});
+
+test("property: OTP selection is invariant under focus changes", () => {
+  const rng = makeRng(0x64a2);
+  for (let trial = 0; trial < 220; trial++) {
+    const doc = { activeElement: null as unknown, querySelectorAll: () => inputs };
+    const count = 1 + Math.floor(rng() * 7);
+    const inputs = Array.from({ length: count }, () => {
+      const ac = rng() < 0.25 ? "one-time-code" : "";
+      const name = ["otp", "postal-code", "search", "", "2fa"][Math.floor(rng() * 5)]!;
+      return { type: rng() < 0.2 ? "password" : "text", disabled: rng() < 0.1, readOnly: false, isConnected: true,
+        parentElement: null, ownerDocument: doc, hidden: false, form: null,
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }),
+        getAttribute: (attribute: string) => attribute === "autocomplete" ? ac : attribute === "name" ? name : null };
+    });
+    const dom = mockDom(doc as unknown as Document);
+    const expected = findOtpInput(doc as unknown as Document, dom);
+    for (const active of [null, ...inputs]) {
+      doc.activeElement = active;
+      assert.equal(findOtpInput(doc as unknown as Document, dom), expected);
+    }
+  }
+});
+
+test("property: serialized localhost reconciliation reaches the native policy state", async () => {
+  const rng = makeRng(0x64a3);
+  let allowed = false, statusOk = true, registered = false, registerError = false;
+  const controller = new LocalhostRegistrationController({
+    status: async () => statusOk && allowed,
+    setEnabled: async (value) => { allowed = value; statusOk = true; return value; },
+    registered: async () => registered,
+    register: async () => { if (registerError) throw new Error("registration denied"); registered = true; },
+    unregister: async () => { registered = false; }, cancel: () => undefined, notify: () => undefined,
+  });
+  for (let trial = 0; trial < 150; trial++) {
+    const actions: Array<Promise<boolean>> = [];
+    for (let step = 0; step < 1 + Math.floor(rng() * 4); step++) {
+      const choice = Math.floor(rng() * 5);
+      if (choice === 0) actions.push(controller.setEnabled(true));
+      else if (choice === 1) actions.push(controller.setEnabled(false));
+      else if (choice === 2) { statusOk = false; actions.push(controller.reconcileLocalhostRegistration("status")); }
+      else if (choice === 3) actions.push(controller.reconcileLocalhostRegistration("wake"));
+      else if (!registered) registerError = !registerError;
+    }
+    await Promise.all(actions);
+    await controller.reconcileLocalhostRegistration("wake");
+    assert.equal(registered, statusOk && allowed && !registerError);
   }
 });

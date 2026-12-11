@@ -108,7 +108,7 @@ const UI_STRINGS = isJa
       confirmMatch: "一致を確認",
       reject: "拒否",
       devLocalhostTitle: "Dev Localhost モード",
-      devLocalhostDesc: "http://localhost と 127.0.0.1 を許可（メモリ内のみ）",
+      devLocalhostDesc: "http://localhost と 127.0.0.1 を許可（1時間で期限切れ）",
       connected: "接続中",
       disconnected: "未接続",
       waitingForPhone: "スマホの応答待ち",
@@ -169,7 +169,7 @@ const UI_STRINGS = isJa
       confirmMatch: "Confirm Match",
       reject: "Reject",
       devLocalhostTitle: "Dev Localhost Mode",
-      devLocalhostDesc: "Allow http://localhost & 127.0.0.1 (in-memory only)",
+      devLocalhostDesc: "Allow http://localhost & 127.0.0.1 (expires after 1 hour)",
       connected: "Connected",
       disconnected: "Disconnected",
       waitingForPhone: "Waiting for phone",
@@ -345,7 +345,8 @@ confirmModal.addEventListener("click", (ev) => {
     confirmModal.classList.add("hidden");
   }
 });
-confirmOk.addEventListener("click", () => {
+confirmOk.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
   const action = pendingConfirmAction;
   pendingConfirmAction = null;
   confirmModal.classList.add("hidden");
@@ -682,8 +683,8 @@ async function submitPairDecision(confirmed: boolean): Promise<void> {
   await pollPairing();
 }
 
-confirmPairBtn.addEventListener("click", () => void submitPairDecision(true));
-rejectPairBtn.addEventListener("click", () => void submitPairDecision(false));
+confirmPairBtn.addEventListener("click", (event) => { if (event.isTrusted) void submitPairDecision(true); });
+rejectPairBtn.addEventListener("click", (event) => { if (event.isTrusted) void submitPairDecision(false); });
 
 async function requestFill(action: FillAction): Promise<void> {
   fillBtn.disabled = true;
@@ -707,10 +708,11 @@ async function requestFill(action: FillAction): Promise<void> {
   await refreshActiveTab();
 }
 
-fillBtn.addEventListener("click", () => void requestFill("login"));
-totpBtn.addEventListener("click", () => void requestFill("totp"));
+fillBtn.addEventListener("click", (event) => { if (event.isTrusted) void requestFill("login"); });
+totpBtn.addEventListener("click", (event) => { if (event.isTrusted) void requestFill("totp"); });
 
-devLocalhostToggle.addEventListener("change", async () => {
+devLocalhostToggle.addEventListener("change", async (event) => {
+  if (!event.isTrusted) return;
   const response = await sendBg<ExtensionPreferences>({
     type: "LOCALPASS_SET_PREFERENCES",
     allowDevLocalhost: devLocalhostToggle.checked,
@@ -720,11 +722,13 @@ devLocalhostToggle.addEventListener("change", async () => {
   await refreshActiveTab();
 });
 
-pairBtn.addEventListener("click", () => {
+pairBtn.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
   void startPairingFlow();
 });
 
-cancelPairBtn.addEventListener("click", () => {
+cancelPairBtn.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
   stopPairingUi();
 });
 

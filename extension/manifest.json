@@ -10,7 +10,8 @@
     "nativeMessaging",
     "activeTab",
     "tabs",
-    "storage"
+    "storage",
+    "scripting"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -33,9 +34,7 @@
   "content_scripts": [
     {
       "matches": [
-        "https://*/*",
-        "http://localhost/*",
-        "http://127.0.0.1/*"
+        "https://*/*"
       ],
       "js": [
         "content.js"
@@ -46,5 +45,9 @@
   ],
   "optional_permissions": [
     "webNavigation"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ]
 }

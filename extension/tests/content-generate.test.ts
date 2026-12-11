@@ -1,3 +1,4 @@
+import { mockDom } from "./dom-adapter.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { resolveGenerationSubmission, resolveSaveSubmission } from "../src/content-save-policy.js";
@@ -227,7 +228,12 @@ Object.defineProperty(globalThis, "chrome", {
   configurable: true,
 });
 
-const { handleSaveContentMessage } = await import("../src/content-save.js");
+const saveDom = mockDom(mockDocument as unknown as Document);
+saveDom.inputs = (form) => Array.from(mockDocument.querySelectorAll("input")).filter((input) =>
+  (input as unknown as HTMLInputElement).form === form) as unknown as HTMLInputElement[];
+const { handleSaveContentMessage: handleNativeSaveContentMessage, initSaveContentListeners } = await import("../src/content-save.js");
+const handleSaveContentMessage: typeof handleNativeSaveContentMessage = (message) => handleNativeSaveContentMessage(message, saveDom);
+initSaveContentListeners(saveDom);
 
 function resetDom(): void {
   mockDocumentElement.children = [];
@@ -489,4 +495,43 @@ test("account A->B change after fill is rejected at submit capture, and user-edi
   assert.ok(cand);
   assert.equal(cand.username, "alice@example.com");
   // content-save clears message.password after sendMessage; mock recorded the sent reference
+});
+
+test("generation rejects hidden ancestors and rechecks before the second write", () => {
+  resetDom();
+  const form = new MockFormElement({ method: "post", action: "/change" });
+  const first = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  const parent = new MockHTMLElement("div");
+  const second = new MockInputElement({ type: "password", autocomplete: "new-password", required: "" });
+  parent.append(first, second); form.append(parent); mockDocumentElement.append(form);
+  Object.defineProperty(form, "elements", { get: () => { throw new Error("clobbered"); } });
+  const makeRequest = (type: string, operationId: string) => ({ type, operationId, origin: "https://example.com", mode: "replace",
+    account: "alice", policyLength: 24, password: "GeneratedPassword123456!", expiresAt: Date.now() + 30000, fillDeadlineMs: Date.now() + 5000 });
+  for (const [index, style] of [{ opacity: "0.01" }, { clipPath: "inset(100%)" }, { overflowX: "hidden" }].entries()) {
+    Object.assign(parent, { _style: style });
+    parent._rect = style.overflowX ? { left: 0, bottom: 0, width: 0, height: 0 } : { left: 10, bottom: 40, width: 140, height: 28 };
+    assert.equal(handleSaveContentMessage(makeRequest("LOCALPASS_GEN_PREFLIGHT", `hidden-preflight-${index}`))?.ok, false);
+  }
+  Object.assign(parent, { _style: {} });
+  parent._rect = { left: 10, bottom: 40, width: 140, height: 28 };
+  assert.equal(handleSaveContentMessage(makeRequest("LOCALPASS_GEN_PREFLIGHT", "visible-preflight"))?.ok, true);
+  const setter = saveDom.setValue;
+  saveDom.setValue = (input, value) => {
+    setter(input, value);
+    if (input === first as unknown as HTMLInputElement) Object.assign(parent, { _style: { opacity: "0.01" } });
+  };
+  try {
+    const result = handleSaveContentMessage(makeRequest("LOCALPASS_GEN_PLACE", "hidden-second-write")) as { ok: boolean; partiallyFilled?: boolean };
+    assert.equal(result.ok, false);
+    assert.equal(result.partiallyFilled, true);
+    assert.equal(first.value.length, 24);
+    assert.equal(second.value, "");
+  } finally { saveDom.setValue = setter; }
+});
+
+test("generation fails closed and clears its payload without DOM access", () => {
+  const request = { type: "LOCALPASS_GEN_PLACE", password: "GeneratedPassword123456!" };
+  assert.deepEqual(handleNativeSaveContentMessage(request, null), { ok: false });
+  assert.equal(request.password, "");
+  assert.equal(handleNativeSaveContentMessage({ type: "LOCALPASS_INJECT_CREDENTIALS" }, null), null);
 });

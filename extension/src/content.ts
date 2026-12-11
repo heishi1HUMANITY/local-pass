@@ -1,6 +1,10 @@
-import { handleSaveContentMessage } from "./content-save.js";
+import { createNativeDomAccess, isTrulyVisible } from "./content/dom-safe.js";
+import { handleSaveContentMessage, initSaveContentListeners } from "./content-save.js";
 import {
   findAssociatedUsernameInput,
+  recordPasswordGesture,
+  matchesPasswordGesture,
+  type GestureProof,
   findPasswordInputs,
   injectCredentialsIntoDom,
   prepareInlineFillTarget,
@@ -16,6 +20,14 @@ import { clearTimer, scheduleUiTimeout, type TimerHandle } from "./shared/timers
 const OVERLAY_HOST_ID = "localpass-overlay-host";
 
 let activePasswordInput: HTMLInputElement | null = null;
+let gestureProof: GestureProof = null;
+const documentHasFocus = Document.prototype.hasFocus;
+
+function recordTrustedFieldGesture(event: Event): void {
+  const target = event.target instanceof HTMLInputElement ? event.target : null;
+  gestureProof = recordPasswordGesture(target, event.isTrusted, performance.now(), createNativeDomAccess(document));
+}
+
 let pendingFill: PendingContentFillState | null = null;
 let overlayHost: HTMLDivElement | null = null;
 let shadowRoot: ShadowRoot | null = null;
@@ -23,6 +35,11 @@ const triggers = new Map<HTMLInputElement, HTMLButtonElement>();
 let statusToast: HTMLDivElement | null = null;
 let toastTimer: TimerHandle | null = null;
 let syncScheduled = false;
+let syncFrame: number | null = null;
+let generation = 0;
+let state: "starting" | "active" | "suspended" | "disposed" = "starting";
+let observer: MutationObserver | null = null;
+let saveCleanup: (() => void) | null = null;
 
 function ensureOverlay(): ShadowRoot | null {
   if (shadowRoot && overlayHost?.isConnected) {
@@ -123,6 +140,7 @@ function ensureOverlay(): ShadowRoot | null {
 }
 
 function showToast(text: string, kind: "info" | "success" | "error"): void {
+  if (state !== "active") return;
   ensureOverlay();
   if (!statusToast) return;
   statusToast.textContent = text;
@@ -181,7 +199,8 @@ function createTriggerButton(input: HTMLInputElement): HTMLButtonElement {
     e.preventDefault();
   });
 
-  btn.addEventListener("click", () => {
+  btn.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
     activePasswordInput = input;
     void requestFill(btn, input);
   });
@@ -220,6 +239,8 @@ async function requestFill(
   btn: HTMLButtonElement,
   input: HTMLInputElement
 ): Promise<void> {
+  if (state !== "active") return;
+  const requestGeneration = generation;
   if (pendingFill !== null) {
     if (pendingFill.input === input) return;
     pendingFill.invalidated = true;
@@ -229,9 +250,11 @@ async function requestFill(
   }
   if (btn.dataset.loading === "true") return;
 
+  const dom = createNativeDomAccess(document);
+  if (!dom) return;
   const targetReady = prepareInlineFillTarget(document, input, (target) => {
     HTMLElement.prototype.focus.call(target, { preventScroll: true });
-  });
+  }, dom);
   if (!targetReady) {
     showToast("Target password field is no longer active.", "error");
     return;
@@ -249,6 +272,7 @@ async function requestFill(
       requestToken: token,
     })) as BackgroundResponse<{ filledFields: number; origin: string }> | undefined;
 
+    if (generation !== requestGeneration || state !== "active") return;
     if (!response || !response.ok) {
       showToast(
         response?.error ?? "LocalPass fill request was rejected.",
@@ -259,6 +283,7 @@ async function requestFill(
 
     showToast("Credentials filled via LocalPass.", "success");
   } catch (err) {
+    if (generation !== requestGeneration || state !== "active") return;
     showToast(
       err instanceof Error ? err.message : "Failed to reach LocalPass.",
       "error"
@@ -271,24 +296,14 @@ async function requestFill(
   }
 }
 
-function isElementVisible(el: HTMLElement): boolean {
-  const rect = el.getBoundingClientRect();
-  if (rect.width < 24 || rect.height < 12) return false;
-  const style = window.getComputedStyle(el);
-  return (
-    style.display !== "none" &&
-    style.visibility !== "hidden" &&
-    style.opacity !== "0"
-  );
-}
-
 function positionTrigger(input: HTMLInputElement, btn: HTMLButtonElement): void {
-  if (!isElementVisible(input)) {
+  const dom = createNativeDomAccess(document);
+  if (!dom || !isTrulyVisible(input, dom)) {
     btn.style.display = "none";
     return;
   }
 
-  const rect = input.getBoundingClientRect();
+  const rect = dom.rect(input);
   if (
     rect.bottom < 0 ||
     rect.top > window.innerHeight ||
@@ -309,11 +324,13 @@ function positionTrigger(input: HTMLInputElement, btn: HTMLButtonElement): void 
 
 function syncPasswordTriggers(): void {
   syncScheduled = false;
-  const passwordInputs = findPasswordInputs(document);
+  const dom = createNativeDomAccess(document);
+  if (!dom) return;
+  const passwordInputs = findPasswordInputs(document, dom);
   const currentSet = new Set(passwordInputs);
 
   for (const [input, btn] of triggers.entries()) {
-    if (!currentSet.has(input) || !input.isConnected) {
+    if (!currentSet.has(input) || !dom.connected(input)) {
       btn.remove();
       triggers.delete(input);
     }
@@ -322,7 +339,7 @@ function syncPasswordTriggers(): void {
   if (
     pendingFill &&
     !pendingFill.invalidated &&
-    (!currentSet.has(pendingFill.input) || !pendingFill.input.isConnected)
+    (!currentSet.has(pendingFill.input) || !dom.connected(pendingFill.input))
   ) {
     pendingFill.invalidated = true;
     sendCancelFill();
@@ -346,17 +363,24 @@ function syncPasswordTriggers(): void {
 function scheduleSync(): void {
   if (syncScheduled) return;
   syncScheduled = true;
-  window.requestAnimationFrame(syncPasswordTriggers);
+  syncFrame = window.requestAnimationFrame(() => {
+    syncFrame = null;
+    if (state === "active") syncPasswordTriggers();
+  });
 }
 
-document.addEventListener(
-  "focusin",
-  (event) => {
+function handleFieldFocus(event: FocusEvent): void {
+    const proof = gestureProof;
+    gestureProof = null;
     const target = event.target;
     if (target instanceof HTMLInputElement) {
-      const targetType = (target.getAttribute("type") ?? target.type ?? "text").toLowerCase();
+      const dom = createNativeDomAccess(document);
+      if (!dom) return;
+      const targetType = dom.type(target).toLowerCase();
       if (targetType === "password") {
-        activePasswordInput = target;
+        if (matchesPasswordGesture(proof, target, event.isTrusted, documentHasFocus.call(document), performance.now())) {
+          activePasswordInput = target;
+        }
       }
       if (
         pendingFill &&
@@ -372,9 +396,7 @@ document.addEventListener(
       }
     }
     scheduleSync();
-  },
-  true
-);
+}
 
 function cancelPendingFillOnUnload(): void {
   if (pendingFill && !pendingFill.invalidated) {
@@ -383,32 +405,14 @@ function cancelPendingFillOnUnload(): void {
   }
 }
 
-window.addEventListener("pagehide", cancelPendingFillOnUnload);
-window.addEventListener("beforeunload", cancelPendingFillOnUnload);
-
-window.addEventListener("scroll", scheduleSync, true);
-window.addEventListener("resize", scheduleSync, true);
-
-const observer = new MutationObserver((mutations) => {
-  for (const m of mutations) {
-    if (m.target === overlayHost) continue;
-    scheduleSync();
-    break;
-  }
-});
-
-const observeTarget = document.documentElement ?? document.body;
-if (observeTarget) {
-  observer.observe(observeTarget, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ["type", "style", "class", "disabled", "readonly"],
-  });
+function isBackgroundSender(sender: chrome.runtime.MessageSender): boolean {
+  return sender.id === chrome.runtime.id && sender.tab === undefined &&
+    (sender.url === undefined || sender.url === chrome.runtime.getURL("background.js"));
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  const saveResult = handleSaveContentMessage(message);
+function onAutofillMessage(message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (response?: unknown) => void): boolean {
+  if (!isBackgroundSender(sender) || state !== "active") return false;
+  const saveResult = window.location.protocol === "https:" ? handleSaveContentMessage(message) : null;
   if (saveResult) { sendResponse(saveResult); return false; }
   if (
     !message ||
@@ -447,10 +451,94 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   sendResponse(ack);
   return false;
-});
-
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", scheduleSync, { once: true });
-} else {
-  scheduleSync();
 }
+
+function activateAutofill(): void {
+  if (state === "active" || state === "disposed") return;
+  state = "active";
+  document.addEventListener("pointerdown", recordTrustedFieldGesture, true);
+  document.addEventListener("keydown", recordTrustedFieldGesture, true);
+  document.addEventListener("focusin", handleFieldFocus, true);
+  window.addEventListener("scroll", scheduleSync, true);
+  window.addEventListener("resize", scheduleSync, true);
+  chrome.runtime.onMessage.addListener(onAutofillMessage);
+  observer = new MutationObserver((mutations) => {
+    if (mutations.some((mutation) => mutation.target !== overlayHost)) scheduleSync();
+  });
+  const target = document.documentElement ?? document.body;
+  if (target) observer.observe(target, { childList: true, subtree: true, attributes: true,
+    attributeFilter: ["type", "style", "class", "disabled", "readonly"] });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", scheduleSync, { once: true });
+  else scheduleSync();
+}
+
+function suspendAutofill(): void {
+  generation++;
+  cancelPendingFillOnUnload();
+  pendingFill = null;
+  activePasswordInput = null;
+  gestureProof = null;
+  document.removeEventListener("pointerdown", recordTrustedFieldGesture, true);
+  document.removeEventListener("keydown", recordTrustedFieldGesture, true);
+  document.removeEventListener("focusin", handleFieldFocus, true);
+  document.removeEventListener("DOMContentLoaded", scheduleSync);
+  window.removeEventListener("scroll", scheduleSync, true);
+  window.removeEventListener("resize", scheduleSync, true);
+  chrome.runtime.onMessage.removeListener(onAutofillMessage);
+  observer?.disconnect(); observer = null;
+  if (syncFrame !== null) window.cancelAnimationFrame(syncFrame);
+  syncFrame = null; syncScheduled = false;
+  toastTimer = clearTimer(toastTimer);
+  overlayHost?.remove(); overlayHost = null; shadowRoot = null; statusToast = null;
+  triggers.clear();
+  if (state !== "disposed") state = "suspended";
+}
+
+function disposeContent(): void {
+  if (state === "disposed") return;
+  state = "disposed";
+  suspendAutofill();
+  saveCleanup?.(); saveCleanup = null;
+  chrome.runtime.onMessage.removeListener(onControlMessage);
+}
+
+async function requestAdmission(): Promise<void> {
+  const epoch = ++generation;
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: "LOCALPASS_ADMIT_LOCALHOST" }) as BackgroundResponse<{ admitted: true }>;
+    if (generation === epoch && state !== "disposed" && reply?.ok && reply.data?.admitted === true) activateAutofill();
+    else if (generation === epoch && state !== "disposed") suspendAutofill();
+  } catch { if (generation === epoch && state !== "disposed") suspendAutofill(); }
+}
+
+function onControlMessage(message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (response?: unknown) => void): boolean {
+  if (!isBackgroundSender(sender) || !message || typeof message !== "object") return false;
+  const type = (message as { type?: unknown }).type;
+  if (type === "LOCALPASS_RECEIVER_CHECK") { sendResponse({ ready: state === "active" }); return false; }
+  if (type === "LOCALPASS_LOCALHOST_SUSPEND") { suspendAutofill(); return false; }
+  if (type === "LOCALPASS_LOCALHOST_RECHECK" && state !== "disposed") { void requestAdmission(); return false; }
+  return false;
+}
+
+async function bootstrapContent(): Promise<void> {
+  const url = window.location;
+  const https = url.protocol === "https:";
+  const loopback = url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
+  if (!https && !loopback) { state = "disposed"; return; }
+  chrome.runtime.onMessage.addListener(onControlMessage);
+  window.addEventListener("beforeunload", cancelPendingFillOnUnload);
+  window.addEventListener("pagehide", (event: PageTransitionEvent) => {
+    if (!event.persisted) { disposeContent(); return; }
+    suspendAutofill();
+    saveCleanup?.(); saveCleanup = null;
+  });
+  window.addEventListener("pageshow", (event: PageTransitionEvent) => {
+    if (!event.persisted || state === "disposed") return;
+    if (https) { saveCleanup ??= initSaveContentListeners(); activateAutofill(); }
+    else void requestAdmission();
+  });
+  if (https) { saveCleanup = initSaveContentListeners(); activateAutofill(); }
+  else await requestAdmission();
+}
+
+void bootstrapContent();

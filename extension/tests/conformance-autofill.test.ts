@@ -1,7 +1,10 @@
+import { mockDom } from "./dom-adapter.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BackgroundController, type TabInfo } from "../src/background-core.js";
-import { injectCredentialsIntoDom } from "../src/content-core.js";
+import { injectCredentialsIntoDom as nativeInjectCredentialsIntoDom } from "../src/content-core.js";
+
+const injectCredentialsIntoDom: typeof nativeInjectCredentialsIntoDom = (params) => nativeInjectCredentialsIntoDom({ ...params, dom: mockDom(params.doc, params.ctx) });
 import { extractCanonicalOrigin, validateFrameOrigin } from "../src/shared/origin.js";
 import type { InjectCredentialsMessage, NativeCommand, NativeResponse } from "../src/shared/protocol.js";
 import {

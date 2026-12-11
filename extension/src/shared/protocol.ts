@@ -36,6 +36,7 @@ export interface ActiveTabOriginInfo {
 export type BackgroundRequest =
   | { type: "LOCALPASS_REQUEST_FILL"; action?: FillAction; phoneId?: string; requestToken?: string }
   | { type: "LOCALPASS_CANCEL_FILL" }
+  | { type: "LOCALPASS_ADMIT_LOCALHOST" }
   | { type: "LOCALPASS_FILL_ACTIVE_TAB"; action?: FillAction; phoneId?: string }
   | { type: "LOCALPASS_GET_STATUS" }
   | { type: "LOCALPASS_START_PAIR"; pcName?: string }
