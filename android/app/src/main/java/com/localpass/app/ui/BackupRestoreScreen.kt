@@ -1,12 +1,6 @@
 package com.localpass.app.ui
 
-import android.content.ClipData
-import android.content.ClipDescription
 import android.content.ClipboardManager
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +32,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +46,15 @@ import com.localpass.app.VaultUnlockSession
 import com.localpass.app.crypto.BackupCrypto
 import com.localpass.app.crypto.zeroize
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import com.localpass.app.vault.VaultRepository
 
 internal enum class BackupSubpage { HUB, EXPORT, RESTORE }
 
@@ -62,48 +66,74 @@ internal enum class BackupSubpage { HUB, EXPORT, RESTORE }
 internal fun BackupRestoreScreen(
     vault: StateFlow<VaultSessionState>,
     statusMessage: String?,
-    onExportBackupBytes: (recoveryKey: ByteArray, passphrase: String?) -> ByteArray,
+    onExportBackupBytes: suspend (recoveryKey: ByteArray, passphrase: String?) -> ByteArray,
     currentGeneration: () -> Long,
-    onImportBackupBytes: (backupBytes: ByteArray, recoveryKey: ByteArray, passphrase: String?, merge: Boolean, generation: Long) -> Int,
+    onImportBackupBytes: suspend (backupBytes: ByteArray, recoveryKey: ByteArray, passphrase: String?, merge: Boolean, generation: Long) -> Int,
     onStatusMessage: (String) -> Unit,
     onFilePickerActive: (Boolean) -> Unit,
     onGoToVault: () -> Unit = {},
     initialSubpage: BackupSubpage = BackupSubpage.HUB,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    clipboardController: RecoveryKeyClipboardController? = null,
+    onExportBackupBytesWithEpoch: (suspend (ByteArray, String?, Long?) -> ByteArray)? = null,
+    onImportBackupBytesWithEpoch: (suspend (ByteArray, ByteArray, String?, Boolean, Long, Long?) -> Int)? = null
 ) {
     val strings = LocalAppStrings.current
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
-    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val coroutineScope = rememberCoroutineScope()
+    val effectiveClipboardController = clipboardController ?: remember(context, coroutineScope) {
+        RecoveryKeyClipboardController(AndroidRecoveryKeyClipboard(context.getSystemService(ClipboardManager::class.java)) { true }, coroutineScope)
+    }
 
     val vaultState by vault.collectAsState()
     val session = vaultState.unlockSession
     val draft = remember(session) { BackupDraft(session) }
-    val draftGeneration = remember(session) { currentGeneration() }
+    val draftGeneration = remember(session, vaultState.generation) { currentGeneration() }
+    var activeBackupJob by remember(session) { mutableStateOf<Job?>(null) }
+    var backupInProgress by remember(session) { mutableStateOf(false) }
     var pendingPicker by remember { mutableStateOf<PendingBackupPicker?>(null) }
     var subpage by remember(session) { mutableStateOf(initialSubpage) }
+    val currentPickerActive = pendingPicker?.canComplete(draft, session) == true
+    val controlsEnabled = !backupInProgress && !currentPickerActive
 
     LaunchedEffect(vault, draft) {
         vault.collect { state ->
-            draft.clearIfSessionEnded(state.unlockSession)
+            if (!draft.belongsTo(state.unlockSession)) {
+                activeBackupJob?.cancel()
+                activeBackupJob = null
+                backupInProgress = false
+                effectiveClipboardController.clearNow()
+                draft.clearIfSessionEnded(state.unlockSession)
+            }
         }
     }
     DisposableEffect(draft) {
-        onDispose { draft.clear() }
+        onDispose { activeBackupJob?.cancel(); activeBackupJob = null; effectiveClipboardController.clearNow(); draft.clear() }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (pendingPicker != null) {
+                pendingPicker = null
+                onFilePickerActive(false)
+            }
+        }
     }
 
     fun sessionIsCurrent() = draft.belongsTo(vault.value.unlockSession)
 
-    fun takePickerResult(kind: BackupPicker): Boolean {
-        val picker = pendingPicker ?: return false
-        if (picker.kind != kind) return false
+    fun takePickerResult(kind: BackupPicker): PendingBackupPicker? {
+        val picker = pendingPicker ?: return null
+        if (picker.kind != kind) return null
         pendingPicker = null
-        return picker.canComplete(draft, vault.value.unlockSession)
+        return picker.takeIf { it.canComplete(draft, vault.value.unlockSession) }
     }
 
     fun launchPicker(kind: BackupPicker, currentSession: VaultUnlockSession, launch: () -> Unit) {
-        if (pendingPicker != null || currentSession !== vault.value.unlockSession) return
-        pendingPicker = PendingBackupPicker(kind, currentSession)
+        if (pendingPicker != null || backupInProgress || currentSession !== vault.value.unlockSession) return
+        pendingPicker = PendingBackupPicker(kind, currentSession, draftGeneration)
         try {
             onFilePickerActive(true)
             launch()
@@ -117,65 +147,70 @@ internal fun BackupRestoreScreen(
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        if (!takePickerResult(BackupPicker.Export) || uri == null) {
-            onFilePickerActive(false)
-            return@rememberLauncherForActivityResult
-        }
+        val picker = takePickerResult(BackupPicker.Export)
+        onFilePickerActive(false)
+        if (picker == null || uri == null) return@rememberLauncherForActivityResult
         val keyDisplay = draft.generatedRecoveryKeyDisplay
-        if (keyDisplay == null) {
+        val passphrase = draft.exportPassphrase.ifEmpty { null }
+        val capturedSession = session
+        val capturedEpoch = capturedSession?.epoch
+        if (keyDisplay == null || capturedSession == null) {
             onStatusMessage("Generate a Recovery Key before exporting.")
-            onFilePickerActive(false)
             return@rememberLauncherForActivityResult
         }
-        try {
-            val rawKey = BackupCrypto.decodeRecoveryKey(keyDisplay)
+        backupInProgress = true
+        activeBackupJob = coroutineScope.launch {
             try {
-                val backupBytes = onExportBackupBytes(
-                    rawKey,
-                    draft.exportPassphrase.ifEmpty { null }
-                )
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(backupBytes)
-                } ?: error("Unable to open output stream")
-                onStatusMessage("Encrypted LPBK backup exported (${backupBytes.size} bytes).")
-            } finally {
-                rawKey.zeroize()
-            }
-        } catch (e: Exception) {
-            onStatusMessage("Backup export failed: ${e.message}")
-        } finally {
-            onFilePickerActive(false)
+                val backupBytes = withContext(ioDispatcher) {
+                    val rawKey = BackupCrypto.decodeRecoveryKey(keyDisplay)
+                    try {
+                        val bytes = onExportBackupBytesWithEpoch?.invoke(rawKey, passphrase, capturedEpoch)
+                            ?: onExportBackupBytes(rawKey, passphrase)
+                        currentCoroutineContext().ensureActive()
+                        check(sessionIsCurrent()) { "Vault unlock session expired" }
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                            ?: error("Unable to open output stream")
+                        bytes
+                    } finally { rawKey.zeroize() }
+                }
+                if (sessionIsCurrent()) onStatusMessage("Encrypted LPBK backup exported (${backupBytes.size} bytes).")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (sessionIsCurrent()) onStatusMessage("Backup export failed: ${e.message}") }
+            finally { backupInProgress = false; activeBackupJob = null }
         }
     }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (!takePickerResult(BackupPicker.Import) || uri == null) {
-            onFilePickerActive(false)
-            return@rememberLauncherForActivityResult
-        }
-        try {
-            val rawKey = BackupCrypto.decodeRecoveryKey(draft.importRecoveryKeyInput)
+        val picker = takePickerResult(BackupPicker.Import)
+        onFilePickerActive(false)
+        if (picker == null || uri == null) return@rememberLauncherForActivityResult
+        val keyInput = draft.importRecoveryKeyInput
+        val passphrase = draft.importPassphrase.ifEmpty { null }
+        val merge = draft.mergeEntries
+        val expectedGen = picker.expectedGeneration
+        val capturedSession = session ?: return@rememberLauncherForActivityResult
+        val capturedEpoch = capturedSession.epoch
+        backupInProgress = true
+        activeBackupJob = coroutineScope.launch {
             try {
-                val backupBytes = context.contentResolver.openInputStream(uri)?.use { input ->
-                    input.readBytes()
-                } ?: error("Unable to read backup file")
-                val count = onImportBackupBytes(
-                    backupBytes,
-                    rawKey,
-                    draft.importPassphrase.ifEmpty { null },
-                    draft.mergeEntries,
-                    draftGeneration
-                )
-                onStatusMessage("Restored $count entries from encrypted backup.")
-            } finally {
-                rawKey.zeroize()
-            }
-        } catch (e: Exception) {
-            onStatusMessage("Backup restore failed: ${e.message}")
-        } finally {
-            onFilePickerActive(false)
+                val count = withContext(ioDispatcher) {
+                    val rawKey = BackupCrypto.decodeRecoveryKey(keyInput)
+                    try {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: error("Unable to read backup file")
+                        currentCoroutineContext().ensureActive()
+                        onImportBackupBytesWithEpoch?.invoke(bytes, rawKey, passphrase, merge, expectedGen, capturedEpoch)
+                            ?: onImportBackupBytes(bytes, rawKey, passphrase, merge, expectedGen)
+                    } finally { rawKey.zeroize() }
+                }
+                if (sessionIsCurrent()) onStatusMessage("Restored $count entries from encrypted backup.")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (sessionIsCurrent() || e is VaultRepository.UncertainVaultWriteException)
+                    onStatusMessage("Backup restore failed: ${e.message}")
+            } finally { backupInProgress = false; activeBackupJob = null }
         }
     }
 
@@ -215,7 +250,7 @@ internal fun BackupRestoreScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                BackButtonRow(onBack = { subpage = BackupSubpage.HUB })
+                BackButtonRow(onBack = { if (!backupInProgress) subpage = BackupSubpage.HUB })
                 if (statusMessage != null) StatusNote(statusMessage)
                 Text(strings.exportBackupCardTitle, style = MaterialTheme.typography.headlineSmall)
 
@@ -224,7 +259,7 @@ internal fun BackupRestoreScreen(
                     Text(strings.exportStep1Desc, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     LocalPassButton(
                         onClick = {
-                            if (!sessionIsCurrent()) return@LocalPassButton
+                            if (!controlsEnabled || !sessionIsCurrent()) return@LocalPassButton
                             val raw = BackupCrypto.generateRecoveryKey()
                             try {
                                 draft.generatedRecoveryKeyDisplay = BackupCrypto.encodeRecoveryKey(raw)
@@ -232,6 +267,7 @@ internal fun BackupRestoreScreen(
                                 raw.zeroize()
                             }
                         },
+                        enabled = controlsEnabled,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.Key, contentDescription = null)
@@ -249,21 +285,12 @@ internal fun BackupRestoreScreen(
                         )
                         LocalPassOutlinedButton(
                             onClick = {
-                                if (!sessionIsCurrent()) return@LocalPassOutlinedButton
+                                if (!controlsEnabled || !sessionIsCurrent()) return@LocalPassOutlinedButton
                                 val currentKey = draft.generatedRecoveryKeyDisplay ?: return@LocalPassOutlinedButton
-                                val clip = ClipData.newPlainText("LocalPass Recovery Key", currentKey)
-                                val sensitive = if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE
-                                else "android.content.extra.IS_SENSITIVE"
-                                clip.description.extras = PersistableBundle().apply { putBoolean(sensitive, true) }
-                                clipboard.setPrimaryClip(clip)
-                                val timestamp = clipboard.primaryClipDescription?.timestamp
-                                Handler(Looper.getMainLooper()).postDelayed({
-                                    if (timestamp != null && clipboard.primaryClipDescription?.timestamp == timestamp) {
-                                        clipboard.clearPrimaryClip()
-                                    }
-                                }, 60_000L)
+                                effectiveClipboardController.copy(currentKey)
                                 onStatusMessage(strings.recoveryKeyCopied)
-                            }
+                            },
+                            enabled = controlsEnabled
                         ) {
                             Text(strings.copyRecoveryKey)
                         }
@@ -274,7 +301,8 @@ internal fun BackupRestoreScreen(
                     Text(strings.exportStep2Title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     OutlinedTextField(
                         value = draft.exportPassphrase,
-                        onValueChange = { if (sessionIsCurrent()) draft.exportPassphrase = it },
+                        onValueChange = { if (controlsEnabled && sessionIsCurrent()) draft.exportPassphrase = it },
+                        enabled = controlsEnabled,
                         label = { Text(strings.optionalPassphrase) },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
@@ -286,7 +314,7 @@ internal fun BackupRestoreScreen(
                                 exportLauncher.launch("localpass-backup.lpbk")
                             }
                         },
-                        enabled = pendingPicker == null && draft.generatedRecoveryKeyDisplay != null,
+                        enabled = pendingPicker == null && !backupInProgress && draft.generatedRecoveryKeyDisplay != null,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.Upload, contentDescription = null)
@@ -305,14 +333,15 @@ internal fun BackupRestoreScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                BackButtonRow(onBack = { subpage = BackupSubpage.HUB })
+                BackButtonRow(onBack = { if (!backupInProgress) subpage = BackupSubpage.HUB })
                 if (statusMessage != null) StatusNote(statusMessage)
                 Text(strings.restoreBackupCardTitle, style = MaterialTheme.typography.headlineSmall)
 
                 Panel {
                     OutlinedTextField(
                         value = draft.importRecoveryKeyInput,
-                        onValueChange = { if (sessionIsCurrent()) draft.importRecoveryKeyInput = it },
+                        onValueChange = { if (controlsEnabled && sessionIsCurrent()) draft.importRecoveryKeyInput = it },
+                        enabled = controlsEnabled,
                         label = { Text(strings.recoveryKeyHint) },
                         singleLine = false,
                         maxLines = 3,
@@ -320,7 +349,8 @@ internal fun BackupRestoreScreen(
                     )
                     OutlinedTextField(
                         value = draft.importPassphrase,
-                        onValueChange = { if (sessionIsCurrent()) draft.importPassphrase = it },
+                        onValueChange = { if (controlsEnabled && sessionIsCurrent()) draft.importPassphrase = it },
+                        enabled = controlsEnabled,
                         label = { Text(strings.backupPassphraseHint) },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
@@ -334,7 +364,8 @@ internal fun BackupRestoreScreen(
                     LocalPassSegmentedControl(
                         options = listOf(strings.restoreMerge, strings.restoreReplace),
                         selectedIndex = if (draft.mergeEntries) 0 else 1,
-                        onSelect = { idx -> if (sessionIsCurrent()) draft.mergeEntries = (idx == 0) }
+                        onSelect = { idx -> if (controlsEnabled && sessionIsCurrent()) draft.mergeEntries = (idx == 0) },
+                        enabled = controlsEnabled
                     )
                     Text(
                         text = if (draft.mergeEntries) strings.restoreMergeDesc else strings.restoreReplaceDesc,
@@ -347,7 +378,7 @@ internal fun BackupRestoreScreen(
                                 importLauncher.launch(arrayOf("*/*"))
                             }
                         },
-                        enabled = pendingPicker == null && draft.importRecoveryKeyInput.isNotBlank(),
+                        enabled = pendingPicker == null && !backupInProgress && draft.importRecoveryKeyInput.isNotBlank(),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null)

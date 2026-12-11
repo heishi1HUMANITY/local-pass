@@ -62,7 +62,8 @@ data class VaultEntrySecret(
 class VaultRepository internal constructor(
     private val vaultDir: File,
     private val moveVault: (File, File) -> Unit,
-    private val beforeIndexDecrypt: () -> Unit
+    private val beforeIndexDecrypt: () -> Unit,
+    private val onEntryDecrypt: (String) -> Unit = {}
 ) {
     constructor(vaultDir: File) : this(vaultDir, { source, target ->
         Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
@@ -80,6 +81,8 @@ class VaultRepository internal constructor(
 
     private data class StoredEntry(val metadata: VaultEntryMetadata, val ciphertext: ByteArray)
     private var generation = 0L
+    private var nextUnlockEpoch = 0L
+    private var activeUnlockEpoch: Long? = null
     private var unlockedDek: ByteArray? = null
     private var unlockedEntries = emptyList<StoredEntry>()
 
@@ -89,6 +92,9 @@ class VaultRepository internal constructor(
 
     @Synchronized
     fun currentGeneration(): Long = generation
+
+    @Synchronized
+    fun currentUnlockEpoch(): Long? = activeUnlockEpoch
 
     /** Source cancellation and revocation must take this authority before changing their state. */
     @Synchronized
@@ -585,6 +591,7 @@ class VaultRepository internal constructor(
         generation++
         lock()
         unlockedDek = dek.copyOf()
+        activeUnlockEpoch = ++nextUnlockEpoch
     }
 
     @Synchronized
@@ -593,6 +600,7 @@ class VaultRepository internal constructor(
         val entries = loadEntries(dek)
         lock()
         unlockedDek = dek.copyOf()
+        activeUnlockEpoch = ++nextUnlockEpoch
         unlockedEntries = entries
         return entries.map(StoredEntry::metadata)
     }
@@ -606,6 +614,7 @@ class VaultRepository internal constructor(
         recoveryChallenges.clear()
         unlockedDek?.zeroize()
         unlockedDek = null
+        activeUnlockEpoch = null
         unlockedEntries = emptyList()
     }
 
@@ -644,6 +653,41 @@ class VaultRepository internal constructor(
         val entry = encryptEntry(dek, metadata, VaultEntrySecret(username, secret, totpSecret), history)
         val updated = if (existing == null) unlockedEntries + entry else
             unlockedEntries.map { if (it.metadata.entryId == entryId) entry else it }
+        persistEntries(dek, updated)
+        return metadata
+    }
+
+    @Synchronized
+    fun updateEntryMetadataAndSecret(
+        entryId: String, rawOrigin: String, username: String,
+        newSecret: String? = null, newTotpSecret: String? = null,
+        clearTotp: Boolean = false, allowSubdomains: Boolean,
+        allowDevLocalhost: Boolean = false,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        expectedGeneration: Long
+    ): VaultEntryMetadata {
+        checkGeneration(expectedGeneration)
+        val dek = unlockedDek ?: error("Vault is locked")
+        validateEntryId(entryId)
+        require(username.isNotBlank()) { "Username must not be blank" }
+        require(username.codePoints().noneMatch { code ->
+            Character.isISOControl(code) || code == 0x061c || code == 0x200e || code == 0x200f ||
+                code in 0x202a..0x202e || code in 0x2066..0x2069
+        }) { "Username contains control characters" }
+        require(newSecret == null || newSecret.isNotEmpty()) { "Password must not be empty" }
+        require(!(clearTotp && newTotpSecret != null)) { "Cannot set and clear TOTP simultaneously" }
+        val canonical = requireCanonicalOrigin(rawOrigin, allowDevLocalhost)
+        val existing = unlockedEntries.firstOrNull { it.metadata.entryId == entryId } ?: error("Login no longer exists")
+        val previous = decryptStoredSecret(dek, existing)
+        val effectiveSecret = newSecret ?: previous.credential.secret
+        val effectiveTotp = when { clearTotp -> null; newTotpSecret != null -> newTotpSecret; else -> previous.credential.totpSecret }
+        val history = previous.takeIf {
+            existing.metadata.canonicalOrigin == canonical && it.credential.username == username && it.credential.secret == effectiveSecret
+        }?.history ?: PasswordHistory()
+        val metadata = VaultEntryMetadata(entryId, canonical, allowSubdomains, username, effectiveTotp != null,
+            existing.metadata.createdAt, nowEpochSec, existing.metadata.nativeAppBinding?.takeIf { existing.metadata.canonicalOrigin == canonical })
+        val entry = encryptEntry(dek, metadata, VaultEntrySecret(username, effectiveSecret, effectiveTotp), history)
+        val updated = unlockedEntries.map { if (it.metadata.entryId == entryId) entry else it }
         persistEntries(dek, updated)
         return metadata
     }
@@ -721,6 +765,7 @@ class VaultRepository internal constructor(
 
     private fun decryptStoredSecret(dek: ByteArray, entry: StoredEntry, includeHistory: Boolean = true): StoredSecret {
         val metadata = entry.metadata
+        onEntryDecrypt(entry.metadata.entryId)
         val plain = VaultCrypto.decryptEntry(dek, metadata.entryId, metadata.canonicalOrigin, entry.ciphertext)
         return try {
             decodeEntrySecretCbor(plain, includeHistory)
@@ -744,7 +789,8 @@ class VaultRepository internal constructor(
     }
 
     @Synchronized
-    fun exportSnapshot(nowEpochSec: Long = System.currentTimeMillis() / 1000L): BackupVaultSnapshot {
+    fun exportSnapshot(nowEpochSec: Long = System.currentTimeMillis() / 1000L, expectedUnlockEpoch: Long? = null): BackupVaultSnapshot {
+        if (expectedUnlockEpoch != null) check(activeUnlockEpoch == expectedUnlockEpoch) { "Vault unlock session expired" }
         val dek = unlockedDek ?: error("Vault must be unlocked to export backup")
         val entries = unlockedEntries.map { entry ->
             val meta = entry.metadata
@@ -760,7 +806,8 @@ class VaultRepository internal constructor(
     }
 
     @Synchronized
-    fun importSnapshot(snapshot: BackupVaultSnapshot, merge: Boolean = false, expectedGeneration: Long): Int {
+    fun importSnapshot(snapshot: BackupVaultSnapshot, merge: Boolean = false, expectedGeneration: Long, expectedUnlockEpoch: Long? = null): Int {
+        if (expectedUnlockEpoch != null) check(activeUnlockEpoch == expectedUnlockEpoch) { "Vault unlock session expired" }
         checkGeneration(expectedGeneration)
         val dek = unlockedDek ?: error("Vault must be unlocked to import backup")
         val imported = encryptSnapshot(dek, snapshot)

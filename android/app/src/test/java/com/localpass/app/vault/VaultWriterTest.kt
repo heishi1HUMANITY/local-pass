@@ -29,6 +29,93 @@ class VaultWriterTest {
         repository.prepareAutomaticWrite("browser", "operation", "https://example.com", "alice",
             mode, password, generation, prompt, ::unwrap)
 
+    @Test fun singleEntryEditAndEpochFailClosed() {
+        val decrypted = mutableListOf<String>()
+        val repository = VaultRepository(temp.newFolder(), { source, target ->
+            java.nio.file.Files.move(source.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            Unit
+        }, {}, { decrypted.add(it) })
+        repository.initializeNewVault(dek, ByteArray(60))
+        repository.addOrUpdateEntry("https://example.com", "alice", "first", entryId = "a", expectedGeneration = repository.currentGeneration())
+        repository.addOrUpdateEntry("https://example.com", "bob", "second", entryId = "b", expectedGeneration = repository.currentGeneration())
+        decrypted.clear()
+        repository.updateEntryMetadataAndSecret("a", "https://example.com", "alice", allowSubdomains = true, expectedGeneration = repository.currentGeneration())
+        assertEquals(listOf("a"), decrypted)
+        assertEquals("first", repository.exportSnapshot().entries.first { it.entryId == "a" }.secret)
+        val snapshot = repository.exportSnapshot()
+        val generation = repository.currentGeneration()
+        val epoch = repository.currentUnlockEpoch()!!
+        assertThrows(IllegalStateException::class.java) {
+            repository.updateEntryMetadataAndSecret("missing", "https://example.com", "alice", allowSubdomains = false, expectedGeneration = generation)
+        }
+        for (name in listOf("", "  ", "a\u0001", "a\u202e")) assertThrows(IllegalArgumentException::class.java) {
+            repository.updateEntryMetadataAndSecret("a", "https://example.com", name, allowSubdomains = false, expectedGeneration = generation)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            repository.updateEntryMetadataAndSecret("a", "https://example.com", "alice", newSecret = "", allowSubdomains = false, expectedGeneration = generation)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            repository.updateEntryMetadataAndSecret("a", "https://example.com", "alice", newTotpSecret = "ABC", clearTotp = true, allowSubdomains = false, expectedGeneration = generation)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            repository.updateEntryMetadataAndSecret("a", "https://example.com", "alice", allowSubdomains = false, expectedGeneration = generation - 1)
+        }
+        repository.lock()
+        assertThrows(IllegalStateException::class.java) {
+            repository.updateEntryMetadataAndSecret("a", "https://example.com", "alice", allowSubdomains = false, expectedGeneration = generation)
+        }
+        repository.unlockWithDek(dek)
+        assertEquals(generation, repository.currentGeneration())
+        assertThrows(IllegalStateException::class.java) { repository.exportSnapshot(expectedUnlockEpoch = epoch) }
+        assertThrows(IllegalStateException::class.java) { repository.importSnapshot(snapshot, expectedGeneration = generation, expectedUnlockEpoch = epoch) }
+    }
+
+    @Test fun editPreservesAndChangesCredentialsAndOriginBinding() {
+        val repository = repository()
+        val totp = "JBSWY3DPEHPK3PXP"
+        repository.addOrUpdateEntry("https://example.com", "alice", "first", totpSecret = totp,
+            entryId = "a", expectedGeneration = repository.currentGeneration())
+        val binding = NativeAppBinding("com.example.app", setOf("a".repeat(64)))
+        repository.setNativeAppBinding("a", binding, repository.currentGeneration())
+        fun edit(origin: String = "https://example.com", secret: String? = null, token: String? = null, clear: Boolean = false) =
+            repository.updateEntryMetadataAndSecret("a", origin, "alice", newSecret = secret, newTotpSecret = token,
+                clearTotp = clear, allowSubdomains = false, expectedGeneration = repository.currentGeneration())
+        edit()
+        assertEquals(totp, repository.exportSnapshot().entries.single().totpSecret)
+        edit(secret = "second", clear = true)
+        assertEquals("second", repository.exportSnapshot().entries.single().secret)
+        assertNull(repository.exportSnapshot().entries.single().totpSecret)
+        edit(token = totp)
+        assertEquals(totp, repository.exportSnapshot().entries.single().totpSecret)
+        assertNull(edit(origin = "https://other.example.com").nativeAppBinding)
+        repository.lock()
+        repository.unlockWithDek(dek)
+        assertEquals("second", repository.exportSnapshot().entries.single().secret)
+    }
+
+    @Test fun metadataEditKeepsHistoryAndPasswordEditClearsIt() {
+        val repository = repository()
+        repository.addOrUpdateEntry("https://example.com", "alice", "first", entryId = "a", expectedGeneration = repository.currentGeneration())
+        val prompt = Any()
+        val challenge = prepare(repository, VaultRepository.AutomaticWriteMode.REPLACE, "second".toByteArray(), prompt)
+        assertEquals(VaultRepository.AutomaticWriteResult.DONE,
+            repository.finishAutomaticWrite(challenge, prompt, challenge.cipher, { _, _ -> true }))
+        repository.unlockWithDek(dek)
+        fun history(): VaultRepository.RecoveryResult.History {
+            val request = repository.prepareRecovery("a", VaultRepository.RecoveryAction.ListHistory,
+                repository.currentGeneration(), prompt, ::unwrap)
+            return repository.finishRecovery(request, prompt, request.cipher) as VaultRepository.RecoveryResult.History
+        }
+        assertEquals(1, history().options.size)
+        repository.updateEntryMetadataAndSecret("a", "https://example.com", "alice", allowSubdomains = true,
+            expectedGeneration = repository.currentGeneration())
+        assertEquals(1, history().options.size)
+        repository.updateEntryMetadataAndSecret("a", "https://example.com", "alice", newSecret = "third", allowSubdomains = true,
+            expectedGeneration = repository.currentGeneration())
+        assertTrue(history().options.isEmpty())
+    }
+
     @Test fun challengeBindsCipherSnapshotAndConsumesOnce() {
         val repository = repository()
         val prompt = Any()

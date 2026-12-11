@@ -41,6 +41,44 @@ function withTempFixture(setupFn, testFn) {
 }
 
 function createValidAndroidFixture(root) {
+  writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/vault/VaultRepository.kt", `
+fun updateEntryMetadataAndSecret() { decryptStoredSecret(); encryptEntry() }
+`);
+  writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/ui/BackupRestoreScreen.kt", `
+fun BackupRestoreScreen() {
+  LaunchedEffect(vault, draft) { effectiveClipboardController.clearNow() }
+  DisposableEffect(draft) { onDispose { effectiveClipboardController.clearNow() } }
+  val exportLauncher = launcher() { withContext(io) {} }
+  val importLauncher = launcher() { withContext(io) {} }
+}
+`);
+
+  writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/LocalPassRuntime.kt", "fun removePairedPc() { cancelMatchingPeer() }");
+  writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/FillApprovalLifecycle.kt", `
+class FillApprovalRegistry {
+    fun cancelMatchingPeer() { cancel() }
+    fun cancel() { FillStatus.DENIED }
+}
+class FillApprovalAttemptController {
+    fun cancelActiveAttempt() {
+        oldPrompt?.cancelAuthentication()
+        lease?.close()
+        dek?.zeroize()
+        job?.cancel()
+        clearSelection()
+    }
+}
+class NativeFillTeardown {
+    fun teardown() {
+        tornDown = true
+        activePrompt?.cancelAuthentication()
+        activeBiometricLease?.close()
+        dek?.zeroize()
+        activeSurfaceLease?.close()
+    }
+}
+`);
+
   writeFixtureFile(
     root,
     "android/app/src/main/AndroidManifest.xml",
@@ -103,6 +141,13 @@ object SensitiveWindow {
     `package com.localpass.app
 import com.localpass.app.security.SensitiveWindow
 class MainActivity {
+    private fun editVaultEntry() { updateEntryMetadataAndSecret() }
+    override fun onStop() { cancelActiveFillApproval() }
+    private fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()
+    private suspend fun selectAndRelease(session: Session): Response {
+        releaseIfStillPaired(session)
+        ioDek.zeroize()
+    }
     fun onCreate() {
         SensitiveWindow.protect(window)
         val lease = runtime.surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.MANUAL_VAULT)
@@ -120,6 +165,8 @@ class MainActivity {
     `package com.localpass.app.autofill
 import com.localpass.app.security.SensitiveWindow
 class NativeFillActivity {
+    override fun finish() { teardown.teardown() }
+    override fun onStop() { teardown.teardown() }
     fun onCreate() {
         SensitiveWindow.protect(window)
         val lease = runtime.surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.NATIVE_FILL)
@@ -1812,4 +1859,142 @@ test("LP-SEC-001 allows chrome.storage.session only in background-save.ts and bl
 
   assert.deepEqual(checkExtensionGuardrails(REPO_ROOT), []);
   assert.deepEqual(checkInstallerGuardrails(REPO_ROOT), []);
+});
+
+
+test("LP-SEC-002 requires fill cleanup in each lifecycle method", () => {
+  const cases = [
+    ["MainActivity.kt", "override fun onStop() { cancelActiveFillApproval() }", "override fun onStop() { other() }", "onStop"],
+    ["autofill/NativeFillActivity.kt", "override fun finish() { teardown.teardown() }", "override fun finish() { other() }", "finish"],
+    ["autofill/NativeFillActivity.kt", "override fun onStop() { teardown.teardown() }", "override fun onStop() { other() }", "onStop"],
+    ["FillApprovalLifecycle.kt", "activePrompt?.cancelAuthentication()", "other()", "NativeFillTeardown"],
+    ["FillApprovalLifecycle.kt", "activeBiometricLease?.close()", "other()", "NativeFillTeardown"],
+    ["FillApprovalLifecycle.kt", "        dek?.zeroize()\n        activeSurfaceLease", "        other()\n        activeSurfaceLease", "NativeFillTeardown"],
+    ["FillApprovalLifecycle.kt", "activeSurfaceLease?.close()", "other()", "NativeFillTeardown"],
+    ["FillApprovalLifecycle.kt", "tornDown = true", "tornDown = false", "NativeFillTeardown"],
+    ["LocalPassRuntime.kt", "cancelMatchingPeer()", "other()", "removePairedPc"],
+  ];
+  for (const [file, before, after, message] of cases) {
+    withTempFixture(createValidAndroidFixture, (root) => {
+      const target = path.join(root, "android/app/src/main/java/com/localpass/app", file);
+      const code = fs.readFileSync(target, "utf8");
+      assert.ok(code.includes(before));
+      fs.writeFileSync(target, code.replace(before, after) + "\nfun onDestroy() { cancelActiveFillApproval(); activePrompt?.cancelAuthentication(); biometricLease?.close(); cancelMatchingPeer(); }\n");
+      assert.ok(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002" && v.message.includes(message)), `${file}: ${before}`);
+    });
+  }
+});
+
+test("LP-SEC-002 isolates controller actions and function bodies", () => {
+  const cases = [
+    ["FillApprovalLifecycle.kt", "oldPrompt?.cancelAuthentication()", "other()", "cancelActiveAttempt"],
+    ["FillApprovalLifecycle.kt", "lease?.close()", "other()", "cancelActiveAttempt"],
+    ["FillApprovalLifecycle.kt", "        dek?.zeroize()\n        job?.cancel()", "        other()\n        job?.cancel()", "cancelActiveAttempt"],
+    ["FillApprovalLifecycle.kt", "job?.cancel()", "other()", "cancelActiveAttempt"],
+    ["FillApprovalLifecycle.kt", "clearSelection()", "other()", "cancelActiveAttempt"],
+    ["autofill/NativeFillActivity.kt", "override fun finish() { teardown.teardown() }", "override fun finish() = super.finish()", "finish"],
+    ["MainActivity.kt", "private fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()", "private fun cancelActiveFillApproval() {}", "cancelActiveFillApproval"],
+    ["MainActivity.kt", "private fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()", "private fun cancelActiveFillApproval() = Unit", "cancelActiveFillApproval"],
+    ["MainActivity.kt", "releaseIfStillPaired(session)", "other(session)", "recheck pairing"],
+    ["MainActivity.kt", "ioDek.zeroize()", "other()", "zeroize"],
+    ["autofill/NativeFillActivity.kt", "override fun finish() { teardown.teardown() }", "override fun finish() { teardown.teardown(); setResult(Activity.RESULT_CANCELED) }", "preserve the result"],
+    ["autofill/NativeFillActivity.kt", "override fun onStop() { teardown.teardown() }", "override fun onStop() { teardown.teardown(); setResult(Activity.RESULT_CANCELED) }", "preserve the result"],
+    ["FillApprovalLifecycle.kt", "FillStatus.DENIED", "FillStatus.APPROVED", "deny cancelled"],
+  ];
+  for (const [file, before, after, message] of cases) {
+    withTempFixture(createValidAndroidFixture, (root) => {
+      const target = path.join(root, "android/app/src/main/java/com/localpass/app", file);
+      const code = fs.readFileSync(target, "utf8");
+      assert.ok(code.includes(before));
+      fs.writeFileSync(target, code.replace(before, after));
+      assert.ok(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002" && v.message.includes(message)), `${file}: ${before}`);
+    });
+  }
+});
+
+test("LP-SEC-002 ignores braces in Kotlin literals without consuming neighboring functions", () => {
+  const cases = [
+    ['override fun onStop() { cancelActiveFillApproval() }', `override fun onStop() { val a = "}"; val b = '{'; cancelActiveFillApproval() }`, false],
+    ['override fun onStop() { cancelActiveFillApproval() }', 'override fun onStop() { val a = "{"; other() }', true],
+    ['override fun onStop() { cancelActiveFillApproval() }', 'override fun onStop() { val a = """} {"""; cancelActiveFillApproval() }', false],
+    ['override fun onStop() { cancelActiveFillApproval() }', 'override fun onStop() { val a = "\\\"}"; cancelActiveFillApproval() }', false],
+  ];
+  for (const [before, after, shouldReject] of cases) {
+    withTempFixture(createValidAndroidFixture, (root) => {
+      const target = path.join(root, "android/app/src/main/java/com/localpass/app/MainActivity.kt");
+      fs.writeFileSync(target, fs.readFileSync(target, "utf8").replace(before, after));
+      const rejected = checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002" && v.message.includes("MainActivity.onStop"));
+      assert.equal(rejected, shouldReject, after);
+    });
+  }
+  withTempFixture(createValidAndroidFixture, (root) => {
+    const target = path.join(root, "android/app/src/main/java/com/localpass/app/autofill/NativeFillActivity.kt");
+    const before = "override fun finish() { teardown.teardown() }";
+    const after = 'override fun finish() { val text = "}"; teardown.teardown() }';
+    fs.writeFileSync(target, fs.readFileSync(target, "utf8").replace(before, after));
+    assert.equal(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002"), false);
+  });
+});
+
+
+test("LP-SEC-002 rejects unsafe entry editing and backup handling", () => {
+  const base = "android/app/src/main/java/com/localpass/app/";
+  const cases = [
+    ["MainActivity.kt", "private fun editVaultEntry() { updateEntryMetadataAndSecret() }", "private fun editVaultEntry() {}"],
+    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "other()"],
+    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "updateEntryMetadataAndSecret(); exportSnapshot()"],
+    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "updateEntryMetadataAndSecret(); addOrUpdateEntry()"],
+    ["vault/VaultRepository.kt", "fun updateEntryMetadataAndSecret() { decryptStoredSecret(); encryptEntry() }", "fun updateEntryMetadataAndSecret() {}"],
+    ["vault/VaultRepository.kt", "decryptStoredSecret()", "other()"],
+    ["vault/VaultRepository.kt", "encryptEntry()", "other()"],
+    ["vault/VaultRepository.kt", "encryptEntry()", "encryptEntry(); exportSnapshot()"],
+    ["ui/BackupRestoreScreen.kt", "LaunchedEffect(vault, draft)", "Handler(); LaunchedEffect(vault, draft)"],
+    ["ui/BackupRestoreScreen.kt", "LaunchedEffect(vault, draft)", "x.postDelayed(); LaunchedEffect(vault, draft)"],
+    ["ui/BackupRestoreScreen.kt", "val exportLauncher = launcher() { withContext(io) {} }", "val exportLauncher = launcher() {}"],
+    ["ui/BackupRestoreScreen.kt", "val importLauncher = launcher() { withContext(io) {} }", "val importLauncher = launcher() {}"],
+    ["ui/BackupRestoreScreen.kt", "LaunchedEffect(vault, draft) { effectiveClipboardController.clearNow() }", "LaunchedEffect(vault, draft) {}"],
+    ["ui/BackupRestoreScreen.kt", "onDispose { effectiveClipboardController.clearNow() }", "onDispose {}"],
+  ];
+  withTempFixture(createValidAndroidFixture, root => {
+    fs.unlinkSync(path.join(root, base + "ui/BackupRestoreScreen.kt"));
+    assert.ok(checkAndroidInvariants(root).some(v => v.ruleId === "LP-SEC-002"));
+  });
+  for (const [file, before, after] of cases) withTempFixture(createValidAndroidFixture, root => {
+    const target = path.join(root, base + file);
+    const original = fs.readFileSync(target, "utf8");
+    assert.ok(original.includes(before));
+    fs.writeFileSync(target, original.replace(before, after));
+    assert.ok(checkAndroidInvariants(root).some(v => v.ruleId === "LP-SEC-002"), `${file}: ${before}`);
+  });
+});
+
+
+test("LP-SEC-002 scopes clipboard cleanup to balanced effect blocks", () => {
+  const file = "android/app/src/main/java/com/localpass/app/ui/BackupRestoreScreen.kt";
+  const cases = [
+    {
+      before: "onDispose { effectiveClipboardController.clearNow() }",
+      after: "onDispose { if (condition) { nested() }; effectiveClipboardController.clearNow() } }\n  DisposableEffect(Unit) { onDispose { if (pending) { pending = null } }",
+      message: null,
+    },
+    {
+      before: "LaunchedEffect(vault, draft) { effectiveClipboardController.clearNow() }",
+      after: "LaunchedEffect(vault, draft) {}; effectiveClipboardController.clearNow()",
+      message: "session lock must clear clipboard",
+    },
+    {
+      before: "onDispose { effectiveClipboardController.clearNow() }",
+      after: "onDispose {}; effectiveClipboardController.clearNow()",
+      message: "onDispose must clear clipboard",
+    },
+  ];
+  for (const { before, after, message } of cases) withTempFixture(createValidAndroidFixture, root => {
+    const target = path.join(root, file);
+    const original = fs.readFileSync(target, "utf8");
+    assert.ok(original.includes(before));
+    fs.writeFileSync(target, original.replace(before, after));
+    const violations = checkAndroidInvariants(root).filter(v => v.ruleId === "LP-SEC-002");
+    if (message === null) assert.deepEqual(violations, []);
+    else assert.ok(violations.some(v => v.message.includes(message)), message);
+  });
 });

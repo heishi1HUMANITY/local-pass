@@ -3,6 +3,7 @@ package com.localpass.app
 import android.app.Application
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.ClipboardManager
 import android.content.IntentSender
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
@@ -32,6 +33,8 @@ import com.localpass.app.transport.LanTcpServer
 import com.localpass.app.transport.NsdAdvertiser
 import com.localpass.app.transport.ProtocolFraming
 import com.localpass.app.transport.ReliableFrameTransport
+import com.localpass.app.ui.AndroidRecoveryKeyClipboard
+import com.localpass.app.ui.RecoveryKeyClipboardController
 import com.localpass.app.ui.PendingApprovalUiModel
 import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PairingStore
@@ -61,17 +64,12 @@ class LocalPassApplication : Application() {
     internal val runtime by lazy { LocalPassRuntime(this) }
 }
 
-internal data class PendingApprovalSession(
-    val request: FillRequest,
-    val canonicalOrigin: CanonicalOrigin,
-    val ui: PendingApprovalUiModel,
-    val surfaceLease: SensitiveSurfaceCoordinator.SurfaceLease,
-    val deferred: CompletableDeferred<FillResponse> = CompletableDeferred()
-)
-
 internal enum class SessionTransport { LAN, BLE }
 
-internal class VaultUnlockSession
+internal class VaultUnlockSession(val epoch: Long? = null)
+
+internal fun focusedWindowAfterChange(current: Any?, owner: Any, hasFocus: Boolean): Any? =
+    if (hasFocus) owner else if (current === owner) null else current
 
 internal data class VaultSessionState(
     val initialized: Boolean,
@@ -108,6 +106,10 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
     val pairingStore = PairingStore(File(application.filesDir, "pairing"), keystore.pairingKeyWrapper())
     val surfaceCoordinator = SensitiveSurfaceCoordinator()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var focusedWindowOwner: Any? = null
+    internal val recoveryKeyClipboard = RecoveryKeyClipboardController(
+        AndroidRecoveryKeyClipboard(application.getSystemService(ClipboardManager::class.java)) { focusedWindowOwner != null }, scope
+    )
     private val replayGuard = ReplayGuard()
     private val saveSessions = mutableMapOf<String, MutableSet<ReliableFrameTransport>>()
     private val browserReviewRequestCodes = AtomicInteger(10_000)
@@ -146,8 +148,8 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         onReviewClosed = { token -> _reviewClosed.tryEmit(token) }
     )
     private val approvalMutex = Mutex()
-    private val _pendingApproval = MutableStateFlow<PendingApprovalSession?>(null)
-    val pendingApproval = _pendingApproval.asStateFlow()
+    private val fillApprovalRegistry = FillApprovalRegistry()
+    val pendingApproval = fillApprovalRegistry.pendingApproval
     private val _vault = MutableStateFlow(readVaultState())
     val vault = _vault.asStateFlow()
     private val _settings = MutableStateFlow(ListenerSettings())
@@ -222,7 +224,13 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
         }
     }
 
+    fun onWindowFocusChanged(owner: Any, hasFocus: Boolean) {
+        focusedWindowOwner = focusedWindowAfterChange(focusedWindowOwner, owner, hasFocus)
+        if (hasFocus) recoveryKeyClipboard.onWindowFocusGained()
+    }
+
     fun lockVault() {
+        recoveryKeyClipboard.clearNow()
         idle?.cancel()
         idle = null
         generatedDraftController.discard()
@@ -307,15 +315,17 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
                 }
             }
         } finally {
+            fillApprovalRegistry.cancelMatchingPeer(pcId, publicKey)
             _savePolicy.value = pairingStore.savePolicy()
             _pendingSaves.value = saveCoordinator.pendingSummaries()
+            updateListeners()
         }
-        updateListeners()
     }
 
     private fun readVaultState(previousSession: VaultUnlockSession? = null): VaultSessionState = vaultRepository.withWriterAuthority { VaultSessionState(
         initialized = vaultRepository.isInitialized(),
-        unlockSession = if (vaultRepository.isUnlocked()) previousSession ?: VaultUnlockSession() else null,
+        unlockSession = if (vaultRepository.isUnlocked()) previousSession?.takeIf { it.epoch == vaultRepository.currentUnlockEpoch() }
+            ?: VaultUnlockSession(vaultRepository.currentUnlockEpoch()) else null,
         strongBox = runCatching {
             keystore.forVaultKey(vaultRepository.readDeviceWrap()?.keyId).isStrongBoxBacked()
         }.getOrDefault(false),
@@ -325,9 +335,7 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
 
     private fun updateListeners() {
         if (!visible && !settings.value.backgroundListening) {
-            _pendingApproval.value?.let {
-                it.deferred.complete(FillResponse(it.request.requestId, FillStatus.DENIED, error = "Listener stopped"))
-            }
+            fillApprovalRegistry.cancelAll("Listener stopped")
             advertiser?.stop()
             advertiser = null
             lan?.close()
@@ -420,12 +428,15 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
                     fillReqPlain.zeroize()
                 }
 
-                val response = try {
+                var response = try {
                     transport.awaitingApproval(true)
                     processFillRequest(matchedPc, fillReq)
                 } finally {
                     transport.awaitingApproval(false)
                 }
+                if (response.status == FillStatus.APPROVED && pairingStore.findByPublicKey(matchedPc.pcPub)?.let {
+                    it.pcId == matchedPc.pcId && it.pairedAtEpochSec == matchedPc.pairedAtEpochSec
+                } != true) response = FillResponse(fillReq.requestId, FillStatus.DENIED, error = "Paired PC removed")
                 val resBytes = CborCodec.encodeFillResponse(response)
                 try {
                     transport.writeFrame(session.encrypt(resBytes))
@@ -582,7 +593,7 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
             return FillResponse(req.requestId, FillStatus.DENIED,
                 error = "Another protected screen is active")
         }
-        val session = PendingApprovalSession(req, canonicalOrigin, PendingApprovalUiModel(
+        val session = PendingApprovalSession(pc.pcId, pc.pcPub, pc.pairedAtEpochSec, req, canonicalOrigin, PendingApprovalUiModel(
             requestIdHex = req.requestId.joinToString("") { "%02x".format(it) },
             pcName = pc.pcName,
             rawOrigin = req.origin,
@@ -592,19 +603,24 @@ internal class LocalPassRuntime(private val application: LocalPassApplication) {
             action = req.action
         ), surfaceLease)
         try {
-            withContext(Dispatchers.Main.immediate) {
-                _pendingApproval.value = session
-                if (!visible && settings.value.backgroundListening) LocalPassNotifications.showApproval(application)
+            val denied = withContext(Dispatchers.Main.immediate) {
+                if (!visible && !settings.value.backgroundListening) "Listener stopped"
+                else if (!fillApprovalRegistry.publishIfAllowed(session) {
+                    (visible || settings.value.backgroundListening) && session.isStillPairedWith(pairingStore.findByPublicKey(pc.pcPub))
+                }) { if (!visible && !settings.value.backgroundListening) "Listener stopped" else "Paired PC removed" }
+                else {
+                    if (!visible && settings.value.backgroundListening && pendingApproval.value === session) LocalPassNotifications.showApproval(application)
+                    null
+                }
             }
+            if (denied != null) return FillResponse(req.requestId, FillStatus.DENIED, error = denied)
             return withTimeoutOrNull(req.timeoutMs.coerceIn(1_000L, 60_000L)) { session.deferred.await() }
                 ?: FillResponse(req.requestId, FillStatus.EXPIRED, error = "Approval timed out")
         } finally {
             session.deferred.cancel()
             withContext(NonCancellable + Dispatchers.Main.immediate) {
-                if (_pendingApproval.value === session) {
-                    _pendingApproval.value = null
-                    LocalPassNotifications.clearApproval(application)
-                }
+                fillApprovalRegistry.clear(session)
+                LocalPassNotifications.clearApproval(application)
             }
             surfaceLease.close()
             approvalMutex.unlock()
