@@ -740,11 +740,132 @@ export function checkExtensionSenderAuth(root = DEFAULT_ROOT, violations = []) {
 // ---------------------------------------------------------------------------
 // LP-SEC-002: Android Keystore, Manifest, Sensitive Surfaces & Storage Invariants
 // ---------------------------------------------------------------------------
+function maskKotlinLiterals(code) {
+  const chars = code.split("");
+  let i = 0;
+  while (i < code.length) {
+    const quote = code[i];
+    if (quote !== '"' && quote !== "'") { i++; continue; }
+    const raw = quote === '"' && code.slice(i, i + 3) === '"""';
+    const start = i;
+    i += raw ? 3 : 1;
+    while (i < code.length) {
+      if (raw && code.slice(i, i + 3) === '"""') { i += 3; break; }
+      if (!raw && code[i] === "\\") { i += 2; continue; }
+      if (!raw && code[i] === quote) { i++; break; }
+      i++;
+    }
+    for (let j = start; j < Math.min(i, code.length); j++) {
+      if (code[j] !== "\n" && code[j] !== "\r") chars[j] = " ";
+    }
+  }
+  return chars.join("");
+}
+
+function extractKotlinFunctionBody(code, signatureRegex) {
+  const masked = maskKotlinLiterals(code);
+  const match = signatureRegex.exec(masked);
+  if (!match) return "";
+  let i = match.index + match[0].length;
+  let parens = 0;
+  let brackets = 0;
+  let angles = 0;
+  for (; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === "\n" && parens === 0 && brackets === 0 && angles === 0 &&
+        /^\s*(?:(?:private|public|internal|protected|override|suspend|open|final|abstract|inline)\s+)*(?:fun|class|object|val|var)\b/.test(masked.slice(i + 1))) return "";
+    if (ch === "(") parens++;
+    else if (ch === ")") parens--;
+    else if (ch === "[") brackets++;
+    else if (ch === "]") brackets--;
+    else if (ch === "<") angles++;
+    else if (ch === ">" && angles > 0) angles--;
+    if (parens !== 0 || brackets !== 0 || angles !== 0) continue;
+    if (ch === "}") return "";
+    if (ch === "{") {
+      let depth = 1;
+      const start = ++i;
+      for (; i < masked.length; i++) {
+        if (masked[i] === "{") depth++;
+        else if (masked[i] === "}" && --depth === 0) return code.slice(start, i);
+      }
+      return "";
+    }
+    if (ch === "=") {
+      const start = ++i;
+      let round = 0, square = 0, curly = 0;
+      for (; i < masked.length; i++) {
+        const c = masked[i];
+        if ((c === "\n" || c === ";" || c === "}") && round === 0 && square === 0 && curly === 0) break;
+        if (c === "(") round++;
+        else if (c === ")") round--;
+        else if (c === "[") square++;
+        else if (c === "]") square--;
+        else if (c === "{") curly++;
+        else if (c === "}") curly--;
+      }
+      return code.slice(start, i);
+    }
+  }
+  return "";
+}
+
+function extractKotlinClassBody(code, name) {
+  return extractKotlinFunctionBody(code, new RegExp(`\\bclass\\s+${name}\\b`));
+}
+
 export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], options = {}) {
   const addViolation = createReporter(root, violations);
   const sensitiveActivities = options.sensitiveActivities ?? SENSITIVE_ACTIVITIES;
   const androidMain = path.join(root, "android", "app", "src", "main");
   const androidAppDir = path.join(androidMain, "java", "com", "localpass", "app");
+
+  function lifecycleBody(file, signature) {
+    const target = path.join(androidAppDir, file);
+    const code = fs.existsSync(target) ? stripKotlinComments(fs.readFileSync(target, "utf8")) : "";
+    return { target, body: maskKotlinLiterals(extractKotlinFunctionBody(code, signature)) };
+  }
+  function requireLifecycle(target, body, required, message) {
+    if (!required.test(body)) addViolation("LP-SEC-002", target, 1, message, "Restore deterministic fill teardown.");
+  }
+  const mainStop = lifecycleBody("MainActivity.kt", /override\s+fun\s+onStop\s*\([^)]*\)/);
+  requireLifecycle(mainStop.target, mainStop.body, /cancelActiveFillApproval\s*\(|fillApprovalController\.cancelActiveAttempt\s*\(/, "MainActivity.onStop must cancel fill approval");
+  const cancelFill = lifecycleBody("MainActivity.kt", /fun\s+cancelActiveFillApproval\s*\([^)]*\)/);
+  requireLifecycle(cancelFill.target, cancelFill.body, /fillApprovalController\.cancelActiveAttempt\s*\(/, "cancelActiveFillApproval must cancel the active attempt");
+  const selectFill = lifecycleBody("MainActivity.kt", /fun\s+selectAndRelease\s*\([^\n]*\)/);
+  requireLifecycle(selectFill.target, selectFill.body, /releaseIfStillPaired\s*\(|findByPublicKey\s*\(/, "selectAndRelease must recheck pairing");
+  requireLifecycle(selectFill.target, selectFill.body, /\.zeroize\s*\(/, "selectAndRelease must zeroize its IO copy");
+  const finish = lifecycleBody("autofill/NativeFillActivity.kt", /override\s+fun\s+finish\s*\([^)]*\)/);
+  if (!/teardown\.teardown\s*\(/.test(finish.body) && !(/activePrompt\?\.cancelAuthentication\s*\(/.test(finish.body) && /biometricLease\?\.close\s*\(/.test(finish.body)))
+    addViolation("LP-SEC-002", finish.target, 1, "NativeFillActivity.finish must invoke teardown.", "Restore native fill teardown.");
+  const nativeStop = lifecycleBody("autofill/NativeFillActivity.kt", /override\s+fun\s+onStop\s*\([^)]*\)/);
+  requireLifecycle(nativeStop.target, nativeStop.body, /teardown\.teardown\s*\(|\bfinish\s*\(/, "NativeFillActivity.onStop must invoke teardown or finish");
+  for (const { target, body } of [finish, nativeStop]) {
+    if (/\bRESULT_CANCELED\b/.test(body)) addViolation("LP-SEC-002", target, 1, "Native fill teardown must preserve the result.", "Set the default result only in onCreate.");
+  }
+  const removePc = lifecycleBody("LocalPassRuntime.kt", /fun\s+removePairedPc\s*\([^)]*\)/);
+  requireLifecycle(removePc.target, removePc.body, /cancelMatchingPeer\s*\(/, "removePairedPc must cancel matching fill approval");
+  const lifecyclePath = path.join(androidAppDir, "FillApprovalLifecycle.kt");
+  const lifecycleCode = fs.existsSync(lifecyclePath) ? stripKotlinComments(fs.readFileSync(lifecyclePath, "utf8")) : "";
+  const controllerClass = extractKotlinClassBody(lifecycleCode, "FillApprovalAttemptController");
+  const attemptBody = maskKotlinLiterals(extractKotlinFunctionBody(controllerClass, /fun\s+cancelActiveAttempt\s*\([^)]*\)/));
+  for (const [required, label] of [
+    [/\.cancelAuthentication\s*\(/, "cancel the prompt"], [/\.close\s*\(/, "close the lease"],
+    [/\.zeroize\s*\(/, "zeroize the DEK"], [/\.cancel\s*\(/, "cancel the job"],
+    [/\bclearSelection\s*\(/, "clear selection"],
+  ]) requireLifecycle(lifecyclePath, attemptBody, required, `cancelActiveAttempt must ${label}.`);
+  const teardownClass = extractKotlinClassBody(lifecycleCode, "NativeFillTeardown");
+  const nativeTeardownBody = maskKotlinLiterals(extractKotlinFunctionBody(teardownClass, /fun\s+teardown\s*\([^)]*\)/));
+  for (const [required, label] of [
+    [/activePrompt\?\.cancelAuthentication\s*\(/, "cancel the prompt"],
+    [/activeBiometricLease\?\.close\s*\(/, "close the biometric lease"],
+    [/dek\?\.zeroize\s*\(/, "zeroize the DEK"],
+    [/activeSurfaceLease\?\.close\s*\(/, "close the surface lease"],
+    [/\btornDown\s*=\s*true\b/, "mark teardown complete"],
+  ]) requireLifecycle(lifecyclePath, nativeTeardownBody, required, `NativeFillTeardown.teardown must ${label}.`);
+  const registry = maskKotlinLiterals(extractKotlinClassBody(lifecycleCode, "FillApprovalRegistry"));
+  requireLifecycle(lifecyclePath, registry, /fun\s+cancelMatchingPeer\s*\(/, "FillApprovalRegistry must cancel matching peers.");
+  requireLifecycle(lifecyclePath, registry, /FillStatus\.DENIED\b/, "FillApprovalRegistry must deny cancelled requests.");
 
   const manifestPath = path.join(androidMain, "AndroidManifest.xml");
   if (!fs.existsSync(manifestPath)) {

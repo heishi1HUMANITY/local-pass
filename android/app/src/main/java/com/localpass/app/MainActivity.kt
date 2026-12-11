@@ -28,6 +28,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -99,9 +100,10 @@ class MainActivity : FragmentActivity() {
     private val vaultRepository get() = runtime.vaultRepository
     private val pairingStore get() = runtime.pairingStore
     private val pendingApproval get() = runtime.pendingApproval.value
-    private var biometricsInProgress: PendingApprovalSession? = null
-    private var activeFillPrompt: BiometricPrompt? = null
-    private var activeFillBiometricLease: SensitiveSurfaceCoordinator.BiometricLease? = null
+    private val fillApprovalController = FillApprovalAttemptController {
+        accountSelection?.selected?.cancel()
+        accountSelection = null
+    }
 
     private data class AccountSelection(
         val session: PendingApprovalSession,
@@ -196,6 +198,11 @@ class MainActivity : FragmentActivity() {
             showOnboarding = !vaultRepository.isInitialized() && !uiPrefs.isOnboardingCompleted()
         }
 
+        lifecycleScope.launch {
+            runtime.pendingApproval.collect { current ->
+                if (fillApprovalController.hasActiveAttempt && current !== fillApprovalController.activeSession) cancelActiveFillApproval()
+            }
+        }
         lifecycleScope.launch {
             model.reviewClosed.collect { closedId ->
                 val current = activeSaveReview
@@ -919,6 +926,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        cancelActiveFillApproval()
         remaskSensitiveContent()
         recoveryFileUri = null
         vaultOperation?.cancel()
@@ -943,8 +951,11 @@ class MainActivity : FragmentActivity() {
         runtime.recordInteraction()
     }
 
+    private fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()
+
     private fun handleApproveFill(session: PendingApprovalSession) {
-        if (pendingApproval !== session || !session.deferred.isActive || biometricsInProgress === session) return
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || !runtime.visible ||
+            pendingApproval !== session || !session.deferred.isActive || fillApprovalController.hasActiveAttempt) return
         val requestId = session.request.requestId
         if (vaultOperationInProgress) {
             session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = "Vault operation in progress"))
@@ -964,45 +975,50 @@ class MainActivity : FragmentActivity() {
         }
 
         val bioLease = session.surfaceLease.tryAcquireBiometric() ?: return
-        biometricsInProgress = session
-        activeFillBiometricLease = bioLease
-        activeFillPrompt = authenticateBiometric(
+        val token = fillApprovalController.begin(session, bioLease)
+        val prompt = authenticateBiometric(
             title = "Approve Autofill",
             subtitle = "${session.ui.pcName} → ${session.canonicalOrigin.canonicalString}",
             cipher = cipher,
             onAuthenticated = { activated ->
-                activeFillBiometricLease?.close()
-                activeFillBiometricLease = null
-                activeFillPrompt = null
-                lifecycleScope.launch {
-                    try {
-                        if (pendingApproval !== session || !session.deferred.isActive) return@launch
-                        val dek = key.unwrapDek(activated, deviceWrap.bytes)
-                        try {
-                            session.deferred.complete(selectAndRelease(session, dek))
-                        } finally {
-                            dek.zeroize()
-                        }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (_: Exception) {
-                        session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = "Vault unavailable"))
-                    } finally {
-                        if (biometricsInProgress === session) biometricsInProgress = null
+                fillApprovalController.ifActive(token, session) {
+                    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        fillApprovalController.finish(token)
+                        return@ifActive
                     }
+                    fillApprovalController.authenticated(token)
+                    val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+                        try {
+                            if (pendingApproval !== session || !session.deferred.isActive || !fillApprovalController.isAttemptActive(token, session)) return@launch
+                            val dek = key.unwrapDek(activated, deviceWrap.bytes)
+                            fillApprovalController.setDek(token, dek)
+                            val response = selectAndRelease(session) { fillApprovalController.copyDekForIo(token) }
+                            if (fillApprovalController.isAttemptActive(token, session)) session.deferred.complete(response)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            if (fillApprovalController.isAttemptActive(token, session)) {
+                                session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = "Vault unavailable"))
+                            }
+                        } finally {
+                            fillApprovalController.finish(token)
+                        }
+                    }
+                    fillApprovalController.setJob(token, job)
+                    job.start()
                 }
             },
             onError = { error ->
-                activeFillBiometricLease?.close()
-                activeFillBiometricLease = null
-                activeFillPrompt = null
-                if (biometricsInProgress === session) biometricsInProgress = null
-                session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = error))
+                fillApprovalController.ifActive(token, session) {
+                    fillApprovalController.finish(token)
+                    session.deferred.complete(FillResponse(requestId, FillStatus.DENIED, error = error))
+                }
             }
         )
+        fillApprovalController.setPrompt(token, FillPromptHandle { prompt.cancelAuthentication() })
     }
 
-    private suspend fun selectAndRelease(session: PendingApprovalSession, dek: ByteArray): FillResponse {
+    private suspend fun selectAndRelease(session: PendingApprovalSession, copyDekForIo: () -> ByteArray?): FillResponse {
         val requestId = session.request.requestId
         val origin = session.canonicalOrigin
         val totp = session.request.action == FillAction.TOTP
@@ -1010,9 +1026,14 @@ class MainActivity : FragmentActivity() {
         if (origin.scheme == "http" && !allowDev) {
             return FillResponse(requestId, FillStatus.DENIED, error = "Development mode expired")
         }
-        val matches = withContext(Dispatchers.IO) {
-            vaultRepository.findMatchingEntries(dek, origin, allowDev).filter { !totp || it.hasTotp }
-        }
+        fun paired() = session.isStillPairedWith(pairingStore.findByPublicKey(session.pcPub))
+        fun removed() = FillResponse(requestId, FillStatus.DENIED, error = "Paired PC removed")
+        if (!paired()) return removed()
+        val matchingDek = copyDekForIo() ?: return FillResponse(requestId, FillStatus.DENIED, error = "Approval cancelled")
+        val matches = try { withContext(Dispatchers.IO) {
+            try { vaultRepository.findMatchingEntries(matchingDek, origin, allowDev).filter { !totp || it.hasTotp } }
+            finally { matchingDek.zeroize() }
+        } } finally { matchingDek.zeroize() }
         val target = when (matches.size) {
             0 -> return FillResponse(requestId, FillStatus.NOT_FOUND)
             1 -> matches.single().entryId
@@ -1030,12 +1051,25 @@ class MainActivity : FragmentActivity() {
                 } ?: return FillResponse(requestId, FillStatus.DENIED, error = "Account selection cancelled")
             }
         }
+        if (!paired()) return removed()
         if (pendingApproval !== session || !session.deferred.isActive) {
             return FillResponse(requestId, FillStatus.EXPIRED)
         }
-        val secret = withContext(Dispatchers.IO) {
-            vaultRepository.releaseCredential(dek, origin, target, runtime.settings.value.allowDevLocalhost)
-        } ?: return FillResponse(requestId, FillStatus.NOT_FOUND)
+        val releaseDek = copyDekForIo() ?: return FillResponse(requestId, FillStatus.DENIED, error = "Approval cancelled")
+        val (stillPaired, secret) = try {
+            releaseIfStillPaired(session, { pairingStore.findByPublicKey(session.pcPub) }) {
+                withContext(Dispatchers.IO) {
+                    try {
+                        if (!paired()) return@withContext null
+                        vaultRepository.releaseCredential(releaseDek, origin, target, runtime.settings.value.allowDevLocalhost)
+                    }
+                    finally { releaseDek.zeroize() }
+                }
+            }
+        } finally { releaseDek.zeroize() }
+        if (!stillPaired || !paired()) return removed()
+        if (pendingApproval !== session || !session.deferred.isActive) return FillResponse(requestId, FillStatus.EXPIRED)
+        if (secret == null) return FillResponse(requestId, FillStatus.NOT_FOUND)
         val value = if (totp) {
             try {
                 secret.totpSecret?.let { VaultRepository.generateTotpCode(it) }
@@ -1170,7 +1204,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun runVaultOperation(operation: suspend (SensitiveSurfaceCoordinator.SurfaceLease) -> Unit) {
-        if (vaultOperationInProgress || biometricsInProgress != null) return
+        if (vaultOperationInProgress || fillApprovalController.hasActiveAttempt) return
         val surfaceLease = runtime.surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.MANUAL_VAULT)
         if (surfaceLease == null) {
             statusMessage = "Another protected screen is active."
@@ -1362,10 +1396,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onDestroy() {
         remaskSensitiveContent()
-        activeFillPrompt?.cancelAuthentication()
-        activeFillPrompt = null
-        activeFillBiometricLease?.close()
-        activeFillBiometricLease = null
+        cancelActiveFillApproval()
         activeSaveReview?.let { closeActiveSaveReview(it, cancelLocally = !it.finishing) }
         activeGeneratedPrompt?.cancelAuthentication()
         activeGeneratedPrompt = null

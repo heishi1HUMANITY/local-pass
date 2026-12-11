@@ -17,16 +17,14 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.localpass.app.LocalPassApplication
-import com.localpass.app.crypto.zeroize
+import com.localpass.app.FillPromptHandle
+import com.localpass.app.NativeFillTeardown
 import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.security.SensitiveWindow
 import com.localpass.app.vault.VaultRepository
 
 class NativeFillActivity : FragmentActivity() {
-    private var dek: ByteArray? = null
-    private var surfaceLease: SensitiveSurfaceCoordinator.SurfaceLease? = null
-    private var biometricLease: SensitiveSurfaceCoordinator.BiometricLease? = null
-    private var activePrompt: BiometricPrompt? = null
+    private val teardown = NativeFillTeardown()
     private var accountDialog: AlertDialog? = null
     private val expiryHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val expire = Runnable { finish() }
@@ -42,35 +40,37 @@ class NativeFillActivity : FragmentActivity() {
         val structure = runCatching { intent.getParcelableExtra<AssistStructure>(AutofillManager.EXTRA_ASSIST_STRUCTURE) }.getOrNull()
         if (structure == null || runCatching { NativeFormParser.parse(structure) }.getOrNull() != pending.form || !valid(pending)) return finish()
         val lease = runtime.surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.NATIVE_FILL) ?: return finish()
-        surfaceLease = lease
+        teardown.surfaceLease = lease
+        teardown.cancelExpiry = { expiryHandler.removeCallbacks(expire) }
         expiryHandler.postDelayed(expire, (pending.expires - SystemClock.elapsedRealtime()).coerceAtLeast(0))
         val wrap = runCatching { runtime.vaultRepository.readDeviceWrap() }.getOrNull() ?: return finish()
         val keystore = runtime.keystore.forVaultKey(wrap.keyId)
         val cipher = runCatching { keystore.createUnwrapCipher(wrap.bytes) }.getOrNull() ?: return finish()
         val bioLease = lease.tryAcquireBiometric() ?: return finish()
-        biometricLease = bioLease
+        teardown.biometricLease = bioLease
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                biometricLease?.close()
-                biometricLease = null
-                activePrompt = null
+                if (teardown.tornDown) return
+                teardown.biometricLease?.close()
+                teardown.biometricLease = null
+                teardown.prompt = null
                 finish()
             }
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                biometricLease?.close()
-                biometricLease = null
-                activePrompt = null
-                if (isFinishing || isDestroyed || !valid(pending) || !sameWrap(wrap)) return finish()
+                teardown.biometricLease?.close()
+                teardown.biometricLease = null
+                teardown.prompt = null
+                if (teardown.tornDown || isFinishing || isDestroyed || !valid(pending) || !sameWrap(wrap)) return finish()
                 val authenticated = result.cryptoObject?.cipher ?: return finish()
                 val key = runCatching { keystore.unwrapDek(authenticated, wrap.bytes) }.getOrNull() ?: return finish()
-                dek = key
+                teardown.dek = key
                 if (!valid(pending) || !sameWrap(wrap)) return finish()
                 val entries = runCatching { runtime.vaultRepository.findNativeAppEntries(key, pending.binding) }.getOrNull()
                     ?.takeIf { it.isNotEmpty() } ?: return finish()
                 val dialog = AlertDialog.Builder(this@NativeFillActivity).setTitle("Choose a login")
                     .setItems(entries.map { "${it.username} — ${it.canonicalOrigin}" }.toTypedArray()) { _, index ->
                         if (!valid(pending) || !sameWrap(wrap)) { finish(); return@setItems }
-                        val activeKey = dek ?: return@setItems finish()
+                        val activeKey = teardown.dek ?: return@setItems finish()
                         val credential = runCatching {
                             runtime.vaultRepository.releaseNativeAppCredential(activeKey, pending.binding, entries[index].entryId)
                         }.getOrNull() ?: return@setItems finish()
@@ -93,10 +93,11 @@ class NativeFillActivity : FragmentActivity() {
                     }
                 }
                 accountDialog = dialog
+                teardown.dialogDismiss = { accountDialog = null; dialog.dismiss() }
                 dialog.show()
             }
         })
-        activePrompt = prompt
+        teardown.prompt = FillPromptHandle { prompt.cancelAuthentication() }
         prompt.authenticate(BiometricPrompt.PromptInfo.Builder().setTitle("Unlock LocalPass")
             .setSubtitle("Fill in ${pending.form.packageName}").setNegativeButtonText("Cancel")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG).build(), BiometricPrompt.CryptoObject(cipher))
@@ -105,11 +106,8 @@ class NativeFillActivity : FragmentActivity() {
     private fun remaskSensitiveContent() {
         accountDialog?.dismiss()
         accountDialog = null
-        if (dek != null) {
-            dek?.zeroize()
-            dek = null
-            finish()
-        }
+        teardown.dialogDismiss = null
+        if (teardown.dek != null) finish()
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -119,7 +117,7 @@ class NativeFillActivity : FragmentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus && biometricLease == null && accountDialog == null && dek != null) {
+        if (!hasFocus && teardown.biometricLease == null && accountDialog == null && teardown.dek != null) {
             remaskSensitiveContent()
         }
     }
@@ -133,34 +131,18 @@ class NativeFillActivity : FragmentActivity() {
     }
 
     override fun finish() {
-        expiryHandler.removeCallbacks(expire)
-        accountDialog?.dismiss()
-        accountDialog = null
-        dek?.zeroize()
-        dek = null
-        surfaceLease?.close()
-        surfaceLease = null
+        teardown.teardown()
         super.finish()
     }
 
     override fun onStop() {
+        teardown.teardown()
+        if (!isFinishing) finish()
         super.onStop()
-        activePrompt?.cancelAuthentication()
-        if (dek != null || accountDialog != null) remaskSensitiveContent()
     }
 
     override fun onDestroy() {
-        expiryHandler.removeCallbacks(expire)
-        activePrompt?.cancelAuthentication()
-        activePrompt = null
-        accountDialog?.dismiss()
-        accountDialog = null
-        dek?.zeroize()
-        dek = null
-        biometricLease?.close()
-        biometricLease = null
-        surfaceLease?.close()
-        surfaceLease = null
+        teardown.teardown()
         super.onDestroy()
     }
 }
