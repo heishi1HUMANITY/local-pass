@@ -437,7 +437,8 @@ internal fun LocalPassSegmentedControl(
     options: List<String>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -459,7 +460,7 @@ internal fun LocalPassSegmentedControl(
                 ) {
                     Box(
                         modifier = Modifier
-                            .selectable(selected = selected, role = Role.Tab, onClick = { onSelect(index) })
+                            .selectable(selected = selected, enabled = enabled, role = Role.Tab, onClick = { onSelect(index) })
                             .heightIn(min = 38.dp)
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center

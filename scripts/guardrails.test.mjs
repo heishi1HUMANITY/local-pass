@@ -41,6 +41,18 @@ function withTempFixture(setupFn, testFn) {
 }
 
 function createValidAndroidFixture(root) {
+  writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/vault/VaultRepository.kt", `
+fun updateEntryMetadataAndSecret() { decryptStoredSecret(); encryptEntry() }
+`);
+  writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/ui/BackupRestoreScreen.kt", `
+fun BackupRestoreScreen() {
+  LaunchedEffect(vault, draft) { effectiveClipboardController.clearNow() }
+  DisposableEffect(draft) { onDispose { effectiveClipboardController.clearNow() } }
+  val exportLauncher = launcher() { withContext(io) {} }
+  val importLauncher = launcher() { withContext(io) {} }
+}
+`);
+
   writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/LocalPassRuntime.kt", "fun removePairedPc() { cancelMatchingPeer() }");
   writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/FillApprovalLifecycle.kt", `
 class FillApprovalRegistry {
@@ -129,6 +141,7 @@ object SensitiveWindow {
     `package com.localpass.app
 import com.localpass.app.security.SensitiveWindow
 class MainActivity {
+    private fun editVaultEntry() { updateEntryMetadataAndSecret() }
     override fun onStop() { cancelActiveFillApproval() }
     private fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()
     private suspend fun selectAndRelease(session: Session): Response {
@@ -1920,5 +1933,68 @@ test("LP-SEC-002 ignores braces in Kotlin literals without consuming neighboring
     const after = 'override fun finish() { val text = "}"; teardown.teardown() }';
     fs.writeFileSync(target, fs.readFileSync(target, "utf8").replace(before, after));
     assert.equal(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002"), false);
+  });
+});
+
+
+test("LP-SEC-002 rejects unsafe entry editing and backup handling", () => {
+  const base = "android/app/src/main/java/com/localpass/app/";
+  const cases = [
+    ["MainActivity.kt", "private fun editVaultEntry() { updateEntryMetadataAndSecret() }", "private fun editVaultEntry() {}"],
+    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "other()"],
+    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "updateEntryMetadataAndSecret(); exportSnapshot()"],
+    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "updateEntryMetadataAndSecret(); addOrUpdateEntry()"],
+    ["vault/VaultRepository.kt", "fun updateEntryMetadataAndSecret() { decryptStoredSecret(); encryptEntry() }", "fun updateEntryMetadataAndSecret() {}"],
+    ["vault/VaultRepository.kt", "decryptStoredSecret()", "other()"],
+    ["vault/VaultRepository.kt", "encryptEntry()", "other()"],
+    ["vault/VaultRepository.kt", "encryptEntry()", "encryptEntry(); exportSnapshot()"],
+    ["ui/BackupRestoreScreen.kt", "LaunchedEffect(vault, draft)", "Handler(); LaunchedEffect(vault, draft)"],
+    ["ui/BackupRestoreScreen.kt", "LaunchedEffect(vault, draft)", "x.postDelayed(); LaunchedEffect(vault, draft)"],
+    ["ui/BackupRestoreScreen.kt", "val exportLauncher = launcher() { withContext(io) {} }", "val exportLauncher = launcher() {}"],
+    ["ui/BackupRestoreScreen.kt", "val importLauncher = launcher() { withContext(io) {} }", "val importLauncher = launcher() {}"],
+    ["ui/BackupRestoreScreen.kt", "LaunchedEffect(vault, draft) { effectiveClipboardController.clearNow() }", "LaunchedEffect(vault, draft) {}"],
+    ["ui/BackupRestoreScreen.kt", "onDispose { effectiveClipboardController.clearNow() }", "onDispose {}"],
+  ];
+  withTempFixture(createValidAndroidFixture, root => {
+    fs.unlinkSync(path.join(root, base + "ui/BackupRestoreScreen.kt"));
+    assert.ok(checkAndroidInvariants(root).some(v => v.ruleId === "LP-SEC-002"));
+  });
+  for (const [file, before, after] of cases) withTempFixture(createValidAndroidFixture, root => {
+    const target = path.join(root, base + file);
+    const original = fs.readFileSync(target, "utf8");
+    assert.ok(original.includes(before));
+    fs.writeFileSync(target, original.replace(before, after));
+    assert.ok(checkAndroidInvariants(root).some(v => v.ruleId === "LP-SEC-002"), `${file}: ${before}`);
+  });
+});
+
+
+test("LP-SEC-002 scopes clipboard cleanup to balanced effect blocks", () => {
+  const file = "android/app/src/main/java/com/localpass/app/ui/BackupRestoreScreen.kt";
+  const cases = [
+    {
+      before: "onDispose { effectiveClipboardController.clearNow() }",
+      after: "onDispose { if (condition) { nested() }; effectiveClipboardController.clearNow() } }\n  DisposableEffect(Unit) { onDispose { if (pending) { pending = null } }",
+      message: null,
+    },
+    {
+      before: "LaunchedEffect(vault, draft) { effectiveClipboardController.clearNow() }",
+      after: "LaunchedEffect(vault, draft) {}; effectiveClipboardController.clearNow()",
+      message: "session lock must clear clipboard",
+    },
+    {
+      before: "onDispose { effectiveClipboardController.clearNow() }",
+      after: "onDispose {}; effectiveClipboardController.clearNow()",
+      message: "onDispose must clear clipboard",
+    },
+  ];
+  for (const { before, after, message } of cases) withTempFixture(createValidAndroidFixture, root => {
+    const target = path.join(root, file);
+    const original = fs.readFileSync(target, "utf8");
+    assert.ok(original.includes(before));
+    fs.writeFileSync(target, original.replace(before, after));
+    const violations = checkAndroidInvariants(root).filter(v => v.ruleId === "LP-SEC-002");
+    if (message === null) assert.deepEqual(violations, []);
+    else assert.ok(violations.some(v => v.message.includes(message)), message);
   });
 });

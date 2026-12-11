@@ -828,6 +828,54 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
   function requireLifecycle(target, body, required, message) {
     if (!required.test(body)) addViolation("LP-SEC-002", target, 1, message, "Restore deterministic fill teardown.");
   }
+  const edit = lifecycleBody("MainActivity.kt", /\bfun\s+editVaultEntry\b/);
+  const update = lifecycleBody("vault/VaultRepository.kt", /\bfun\s+updateEntryMetadataAndSecret\b/);
+  for (const [item, name, required, forbidden] of [
+    [edit, "editVaultEntry", /\bupdateEntryMetadataAndSecret\s*\(/, /\b(?:exportSnapshot|addOrUpdateEntry)\s*\(/],
+    [update, "updateEntryMetadataAndSecret", /\bdecryptStoredSecret\s*\(/, /\bexportSnapshot\s*\(/],
+  ]) {
+    if (!item.body.trim() || !required.test(item.body) || forbidden.test(item.body))
+      addViolation("LP-SEC-002", item.target, 1, `${name} must edit only the selected entry.`, "Restore single-entry editing.");
+  }
+  if (!/\bencryptEntry\s*\(/.test(update.body))
+    addViolation("LP-SEC-002", update.target, 1, "updateEntryMetadataAndSecret must encrypt the selected entry.", "Restore entry encryption.");
+  const screen = lifecycleBody("ui/BackupRestoreScreen.kt", /\bfun\s+BackupRestoreScreen\b/);
+  const screenCode = fs.existsSync(screen.target)
+    ? maskKotlinLiterals(stripKotlinComments(fs.readFileSync(screen.target, "utf8"))) : "";
+  function extractBalancedBlocks(source, header) {
+    const blocks = [];
+    for (const match of source.matchAll(header)) {
+      const open = match.index + match[0].lastIndexOf("{");
+      let depth = 1;
+      for (let i = open + 1; i < source.length; i++) {
+        if (source[i] === "{") depth++;
+        else if (source[i] === "}" && --depth === 0) {
+          blocks.push(source.slice(open + 1, i));
+          break;
+        }
+      }
+    }
+    return blocks;
+  }
+  function launcherBlock(name) {
+    const start = screen.body.search(new RegExp(`\\bval\\s+${name}\\b`));
+    if (start < 0) return "";
+    return extractBalancedBlocks(screen.body.slice(start), /\)\s*\{/g)[0] ?? "";
+  }
+  const exportBlock = launcherBlock("exportLauncher");
+  const importBlock = launcherBlock("importLauncher");
+  const launchedBlocks = extractBalancedBlocks(screen.body, /\bLaunchedEffect\s*\([^)]*\)\s*\{/g);
+  const onDisposeBlocks = extractBalancedBlocks(screen.body, /\bonDispose\s*\{/g);
+  const clearsClipboard = /\b\w*[Cc]lipboard\w*\.clearNow\s*\(/;
+  const screenChecks = [
+    [screen.body.trim() && !/\bHandler\s*\(|\.postDelayed\s*\(/.test(screenCode), "must avoid Handler and postDelayed"],
+    [/\bwithContext\s*\(/.test(exportBlock), "exportLauncher must use withContext"],
+    [/\bwithContext\s*\(/.test(importBlock), "importLauncher must use withContext"],
+    [launchedBlocks.some((block) => clearsClipboard.test(block)), "session lock must clear clipboard"],
+    [onDisposeBlocks.some((block) => clearsClipboard.test(block)), "onDispose must clear clipboard"],
+  ];
+  for (const [ok, message] of screenChecks) if (!ok)
+    addViolation("LP-SEC-002", screen.target, 1, `BackupRestoreScreen ${message}.`, "Restore backup security handling.");
   const mainStop = lifecycleBody("MainActivity.kt", /override\s+fun\s+onStop\s*\([^)]*\)/);
   requireLifecycle(mainStop.target, mainStop.body, /cancelActiveFillApproval\s*\(|fillApprovalController\.cancelActiveAttempt\s*\(/, "MainActivity.onStop must cancel fill approval");
   const cancelFill = lifecycleBody("MainActivity.kt", /fun\s+cancelActiveFillApproval\s*\([^)]*\)/);
