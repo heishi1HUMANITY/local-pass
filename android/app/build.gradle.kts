@@ -147,7 +147,7 @@ dependencies {
 
     // Unit testing
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
+    testImplementation("org.json:json:20260719")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("net.java.dev.jna:jna:5.17.0")
 
