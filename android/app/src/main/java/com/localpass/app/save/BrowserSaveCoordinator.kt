@@ -1,6 +1,7 @@
 package com.localpass.app.save
 
 import android.content.IntentSender
+import com.localpass.app.autofill.BrowserAutofillSession
 import com.localpass.app.autofill.BrowserSaveAdmission
 import com.localpass.app.autofill.BrowserSaveAuthorization
 import com.localpass.app.autofill.BrowserSaveCandidate
@@ -30,6 +31,7 @@ internal class BrowserSaveCoordinator(
     private val onResolution: (VaultRepository.AutomaticWriteResult) -> Unit,
     private val onReviewClosed: (String) -> Unit,
     private val random: SecureRandom = SecureRandom(),
+    private val isBuildSupported: () -> Boolean = BrowserAutofillSession::isSupportedInBuild,
 ) : BrowserSaveAdmission, Closeable {
     private class Pending(
         val source: String,
@@ -103,7 +105,7 @@ internal class BrowserSaveCoordinator(
 
     override fun authorizationIfEnabled(): BrowserSaveAuthorization? = vault.withWriterAuthority {
         expire()
-        if (closed || !pairings.savePolicy().browserEnabled) return@withWriterAuthority null
+        if (closed || !isBuildSupported() || !pairings.savePolicy().browserEnabled) return@withWriterAuthority null
         BrowserSaveAuthorization(vault.currentGeneration(), policyEpoch)
     }
 
@@ -123,7 +125,7 @@ internal class BrowserSaveCoordinator(
         vault.withWriterAuthority {
             expire()
             val now = elapsed()
-            if (closed || !pairings.savePolicy().browserEnabled) return@withWriterAuthority null
+            if (closed || !isBuildSupported() || !pairings.savePolicy().browserEnabled) return@withWriterAuthority null
             if (candidate.authorization.generation != vault.currentGeneration() ||
                 candidate.authorization.policyEpoch != policyEpoch ||
                 candidate.deadlineElapsedMs <= now

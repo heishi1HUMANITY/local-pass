@@ -24,6 +24,12 @@ internal object BrowserAutofillSession {
     private val releaseRegistrations = emptyList<BrowserAdapterRegistration<AssistStructure, AutofillId>>()
     private val sessions = BrowserSaveSessions(releaseRegistrations, SystemClock::elapsedRealtime)
 
+    internal fun hasSupportedBrowsers(registrations: List<BrowserAdapterRegistration<*, *>> = releaseRegistrations): Boolean =
+        registrations.isNotEmpty()
+
+    /** True only when this build ships at least one reviewed browser adapter. */
+    fun isSupportedInBuild(): Boolean = hasSupportedBrowsers(releaseRegistrations)
+
     @Volatile
     var admission: BrowserSaveAdmission? = null
         private set

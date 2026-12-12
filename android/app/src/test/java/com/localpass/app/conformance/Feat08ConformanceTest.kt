@@ -81,7 +81,7 @@ class Feat08ConformanceTest {
         ) { _, _ -> }
 
         val remote = RemoteSaveCoordinator(vault, store, { now }, { now }, {}, {}, {})
-        val browser = BrowserSaveCoordinator(vault, store, { now }, { remote.activeSlotCount() }, { null }, {}, {})
+        val browser = BrowserSaveCoordinator(vault, store, { now }, { remote.activeSlotCount() }, { null }, {}, {}, isBuildSupported = { true })
 
         remote.use { coord ->
             // Admission trace: allowedCandidate LAN allowed, otherPeer rejected, BLE rejected

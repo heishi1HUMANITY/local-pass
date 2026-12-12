@@ -870,7 +870,7 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
   function requireLifecycle(target, body, required, message) {
     if (!required.test(body)) addViolation("LP-SEC-002", target, 1, message, "Restore deterministic fill teardown.");
   }
-  const edit = lifecycleBody("MainActivity.kt", /\bfun\s+editVaultEntry\b/);
+  const edit = lifecycleBody("ui/viewmodel/VaultViewModel.kt", /\bfun\s+editVaultEntry\b/);
   const update = lifecycleBody("vault/VaultRepository.kt", /\bfun\s+updateEntryMetadataAndSecret\b/);
   for (const [item, name, required, forbidden] of [
     [edit, "editVaultEntry", /\bupdateEntryMetadataAndSecret\s*\(/, /\b(?:exportSnapshot|addOrUpdateEntry)\s*\(/],
@@ -920,9 +920,11 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
     addViolation("LP-SEC-002", screen.target, 1, `BackupRestoreScreen ${message}.`, "Restore backup security handling.");
   const mainStop = lifecycleBody("MainActivity.kt", /override\s+fun\s+onStop\s*\([^)]*\)/);
   requireLifecycle(mainStop.target, mainStop.body, /cancelActiveFillApproval\s*\(|fillApprovalController\.cancelActiveAttempt\s*\(/, "MainActivity.onStop must cancel fill approval");
-  const cancelFill = lifecycleBody("MainActivity.kt", /fun\s+cancelActiveFillApproval\s*\([^)]*\)/);
+  const cancelFill = lifecycleBody("ui/viewmodel/FillApprovalViewModel.kt", /fun\s+cancelActiveFillApproval\s*\([^)]*\)/);
   requireLifecycle(cancelFill.target, cancelFill.body, /fillApprovalController\.cancelActiveAttempt\s*\(/, "cancelActiveFillApproval must cancel the active attempt");
-  const selectFill = lifecycleBody("MainActivity.kt", /fun\s+selectAndRelease\s*\([^\n]*\)/);
+  const mainCancel = lifecycleBody("MainActivity.kt", /fun\s+cancelActiveFillApproval\s*\([^)]*\)/);
+  requireLifecycle(mainCancel.target, mainCancel.body, /fillApprovalViewModel\.cancelActiveFillApproval\s*\(/, "MainActivity.cancelActiveFillApproval must delegate to the fill approval ViewModel");
+  const selectFill = lifecycleBody("ui/viewmodel/FillApprovalViewModel.kt", /fun\s+selectAndRelease\s*\([^\n]*\)/);
   requireLifecycle(selectFill.target, selectFill.body, /releaseIfStillPaired\s*\(|findByPublicKey\s*\(/, "selectAndRelease must recheck pairing");
   requireLifecycle(selectFill.target, selectFill.body, /\.zeroize\s*\(/, "selectAndRelease must zeroize its IO copy");
   const finish = lifecycleBody("autofill/NativeFillActivity.kt", /override\s+fun\s+finish\s*\([^)]*\)/);
@@ -935,6 +937,8 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
   }
   const removePc = lifecycleBody("LocalPassRuntime.kt", /fun\s+removePairedPc\s*\([^)]*\)/);
   requireLifecycle(removePc.target, removePc.body, /cancelMatchingPeer\s*\(/, "removePairedPc must cancel matching fill approval");
+  const sessionPeer = lifecycleBody("FillSessionCoordinator.kt", /fun\s+cancelMatchingPeer\s*\([^)]*\)/);
+  requireLifecycle(sessionPeer.target, sessionPeer.body, /approvalRegistry\.cancelMatchingPeer\s*\(|fillApprovalRegistry\.cancelMatchingPeer\s*\(/, "FillSessionCoordinator.cancelMatchingPeer must delegate to the approval registry");
   const lifecyclePath = path.join(androidAppDir, "FillApprovalLifecycle.kt");
   const lifecycleCode = fs.existsSync(lifecyclePath) ? stripKotlinComments(fs.readFileSync(lifecyclePath, "utf8")) : "";
   const controllerClass = extractKotlinClassBody(lifecycleCode, "FillApprovalAttemptController");
@@ -1302,7 +1306,61 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
     );
   }
 
+  scanTapjackingSurfaces(addViolation, androidAppDir);
+
   return violations;
+}
+
+// Every Compose/platform dialog must go through the protected wrapper; ViewModels stay platform-free.
+function scanTapjackingSurfaces(addViolation, androidAppDir) {
+  const requireTokens = (relPath, tokens, advice) => {
+    const target = path.join(androidAppDir, ...relPath.split("/"));
+    if (!fs.existsSync(target)) {
+      addViolation("LP-SEC-002", target, 1, `Missing ${relPath}.`, advice);
+      return;
+    }
+    const code = stripKotlinImports(stripKotlinComments(fs.readFileSync(target, "utf8")));
+    for (const { regex, label } of tokens) {
+      if (!regex.test(code)) addViolation("LP-SEC-002", target, 1, `${relPath} must enforce ${label}.`, advice);
+    }
+  };
+  requireTokens("security/BiometricAuthCoordinator.kt", [
+    { regex: /\bBIOMETRIC_STRONG\b/, label: "BIOMETRIC_STRONG" },
+    { regex: /\bBiometricPrompt\.CryptoObject\b/, label: "BiometricPrompt.CryptoObject" },
+  ], "Keep strong-biometric CryptoObject binding in the shared coordinator.");
+  requireTokens("ui/SecureAlertDialog.kt", [
+    { regex: /\bSensitiveWindow\.protect\s*\(/, label: "SensitiveWindow.protect" },
+    { regex: /\bSensitiveWindow\.guardedCallback\s*\(/, label: "SensitiveWindow.guardedCallback" },
+    { regex: /\bSecureFlagPolicy\.SecureOn\b/, label: "SecureFlagPolicy.SecureOn" },
+  ], "SecureAlertDialog must apply FLAG_SECURE, overlay hiding, and obscured-touch rejection.");
+
+  const composeDialogPatterns = [
+    { regex: /(?<![\w.])(?:AlertDialog|BasicAlertDialog|ModalBottomSheet)\s*\(/, message: "Raw Compose dialog surfaces are prohibited; use SecureAlertDialog." },
+    { regex: /(?<![\w.])Dialog\s*\(/, message: "Raw Compose Dialog is prohibited; use SecureAlertDialog." },
+    { regex: /androidx\.compose\.material3\.(?:AlertDialog|BasicAlertDialog|ModalBottomSheet)\b/, message: "Import of a raw Compose dialog surface is prohibited; use SecureAlertDialog." },
+    { regex: /androidx\.compose\.ui\.window\.Dialog\b/, message: "Import of androidx.compose.ui.window.Dialog is prohibited; use SecureAlertDialog." },
+  ];
+  const viewModelPatterns = [
+    { regex: /\bAndroidViewModel\b/, message: "ViewModels must not extend AndroidViewModel." },
+    { regex: /\bandroid\.app\.Activity\b/, message: "ViewModels must not reference Activity." },
+    { regex: /\bFragmentActivity\b/, message: "ViewModels must not reference FragmentActivity." },
+    { regex: /\bandroid\.content\.Context\b/, message: "ViewModels must not reference Context." },
+    { regex: /\bBiometricPrompt\b/, message: "ViewModels must not use BiometricPrompt directly; use BiometricAuthenticator." },
+  ];
+  for (const ktFile of walkFiles(androidAppDir, [".kt"])) {
+    const rel = path.relative(androidAppDir, ktFile).replace(/\\/g, "/");
+    const code = stripKotlinComments(fs.readFileSync(ktFile, "utf8"));
+    if (rel !== "ui/SecureAlertDialog.kt") {
+      scanLines(addViolation, ktFile, code, composeDialogPatterns, "LP-SEC-002", "Route every dialog through ui/SecureAlertDialog.kt.");
+    }
+    if (rel !== "security/SensitiveWindow.kt" && /\bandroid\.app\.(?:AlertDialog|Dialog)\b/.test(code) &&
+        !/\bSensitiveWindow\.protectDialog\s*\(/.test(code)) {
+      addViolation("LP-SEC-002", ktFile, 1, "Platform dialogs must be protected with SensitiveWindow.protectDialog.", "Call SensitiveWindow.protectDialog(dialog, remask) before showing the dialog.");
+    }
+    if (rel.startsWith("ui/viewmodel/")) {
+      scanLines(addViolation, ktFile, code, viewModelPatterns, "LP-SEC-002", "Pass platform capabilities per call through BiometricAuthenticator and callbacks.");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

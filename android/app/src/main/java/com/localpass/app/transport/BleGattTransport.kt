@@ -30,6 +30,50 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+/** Bounded, instance-exact registry of concurrent BLE sessions keyed by device address. */
+internal class BleSessionRegistry<T : AutoCloseable>(private val maxSessions: Int = BleGattTransport.MAX_CONCURRENT_SESSIONS) {
+    sealed class AcquireResult<out T> {
+        data class Existing<T>(val session: T) : AcquireResult<T>()
+        data class Created<T>(val session: T) : AcquireResult<T>()
+        data object RejectedCapReached : AcquireResult<Nothing>()
+        data object Stopped : AcquireResult<Nothing>()
+    }
+
+    private val lock = Any()
+    private val entries = LinkedHashMap<String, T>()
+    private var accepting = true
+
+    fun open() = synchronized(lock) { accepting = true }
+
+    fun get(address: String): T? = synchronized(lock) { entries[address] }
+
+    fun getOrCreate(address: String, factory: () -> T): AcquireResult<T> = synchronized(lock) {
+        if (!accepting) return@synchronized AcquireResult.Stopped
+        entries[address]?.let { return@synchronized AcquireResult.Existing(it) }
+        if (entries.size >= maxSessions) return@synchronized AcquireResult.RejectedCapReached
+        val created = factory()
+        entries[address] = created
+        AcquireResult.Created(created)
+    }
+
+    fun remove(address: String): T? = synchronized(lock) { entries.remove(address) }
+
+    /** Removes only if [expected] is still the registered instance for [address]. */
+    fun remove(address: String, expected: T): Boolean = synchronized(lock) {
+        if (entries[address] === expected) { entries.remove(address); true } else false
+    }
+
+    fun closeAll() {
+        val snapshot = synchronized(lock) {
+            accepting = false
+            entries.values.toList().also { entries.clear() }
+        }
+        snapshot.forEach { runCatching { it.close() } }
+    }
+
+    fun activeCount(): Int = synchronized(lock) { entries.size }
+}
+
 /**
  * BLE GATT Server & Chunked [ReliableFrameTransport] matching spec/protocol.md Section 1.5:
  * - Service UUID: `7a6c0001-4b92-4c6e-9c0c-71d200000001`
@@ -50,7 +94,7 @@ class BleGattTransport(
     private var advertiser: BluetoothLeAdvertiser? = null
     private var notifyCharacteristic: BluetoothGattCharacteristic? = null
 
-    private val sessions = ConcurrentHashMap<String, BleDeviceTransport>()
+    private val sessionRegistry = BleSessionRegistry<BleDeviceTransport>(MAX_CONCURRENT_SESSIONS)
     private val notifyLock = Mutex()
     private val pendingNotificationAcks = ConcurrentHashMap<String, CompletableDeferred<Int>>()
 
@@ -63,12 +107,12 @@ class BleGattTransport(
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 pendingNotificationAcks.remove(device.address)?.cancel()
-                sessions.remove(device.address)?.close()
+                sessionRegistry.remove(device.address)?.close()
             }
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-            sessions[device.address]?.updateAttMtu(mtu)
+            sessionRegistry.get(device.address)?.updateAttMtu(mtu)
         }
 
         override fun onCharacteristicWriteRequest(
@@ -80,36 +124,39 @@ class BleGattTransport(
             offset: Int,
             value: ByteArray?
         ) {
-            if (characteristic.uuid != CHAR_WRITE_UUID || value == null) {
-                if (responseNeeded) {
-                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
-                }
+            fun respond(status: Int) {
+                if (responseNeeded) gattServer?.sendResponse(device, requestId, status, 0, null)
+            }
+            if (characteristic.uuid != CHAR_WRITE_UUID || value == null || preparedWrite || offset != 0) {
+                respond(BluetoothGatt.GATT_FAILURE)
                 return
             }
 
-            if (responseNeeded) {
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
-            }
-
-            val session = sessions.computeIfAbsent(device.address) {
-                BleDeviceTransport(device).also { transport ->
+            val transport = when (val acquired = sessionRegistry.getOrCreate(device.address) { BleDeviceTransport(device) }) {
+                is BleSessionRegistry.AcquireResult.Existing -> acquired.session
+                is BleSessionRegistry.AcquireResult.Created -> acquired.session.also { created ->
                     scope.launch(Dispatchers.IO) {
                         try {
-                            val demux = transport.readFrame()
+                            val demux = created.readFrame()
                             if (demux.size == 1 && (demux[0] == ProtocolFraming.DEMUX_PAIRING ||
                                     demux[0] == ProtocolFraming.DEMUX_FILL)
                             ) {
-                                onSession(demux[0], transport)
-                            } else {
-                                transport.close()
+                                onSession(demux[0], created)
                             }
                         } catch (_: Exception) {
-                            transport.close()
+                            // Connection closed or malformed first frame.
+                        } finally {
+                            created.close()
                         }
                     }
                 }
+                BleSessionRegistry.AcquireResult.RejectedCapReached, BleSessionRegistry.AcquireResult.Stopped -> {
+                    respond(BluetoothGatt.GATT_FAILURE)
+                    return
+                }
             }
-            session.onChunkReceived(value)
+            respond(BluetoothGatt.GATT_SUCCESS)
+            transport.onChunkReceived(value)
         }
 
         override fun onDescriptorWriteRequest(
@@ -175,6 +222,7 @@ class BleGattTransport(
         }
         gattServer = server
         notifyCharacteristic = notifyChar
+        sessionRegistry.open()
 
         val bleAdvertiser = adapter.bluetoothLeAdvertiser
         advertiser = bleAdvertiser
@@ -199,8 +247,7 @@ class BleGattTransport(
     fun stop() {
         runCatching { advertiser?.stopAdvertising(advertiseCallback) }
         advertiser = null
-        sessions.values.forEach { it.close() }
-        sessions.clear()
+        sessionRegistry.closeAll()
         pendingNotificationAcks.values.forEach { it.cancel() }
         pendingNotificationAcks.clear()
         runCatching { gattServer?.close() }
@@ -284,11 +331,12 @@ class BleGattTransport(
             closed = true
             reassembler.reset()
             incomingFrames.close()
-            sessions.remove(device.address, this)
+            sessionRegistry.remove(device.address, this)
         }
     }
 
     companion object {
+        const val MAX_CONCURRENT_SESSIONS = 4
         val SERVICE_UUID: UUID = UUID.fromString("7a6c0001-4b92-4c6e-9c0c-71d200000001")
         val CHAR_WRITE_UUID: UUID = UUID.fromString("7a6c0002-4b92-4c6e-9c0c-71d200000001")
         val CHAR_NOTIFY_UUID: UUID = UUID.fromString("7a6c0003-4b92-4c6e-9c0c-71d200000001")

@@ -44,7 +44,8 @@ internal fun SettingsScreen(
     onEnableAutofill: () -> Unit,
     onReplayTutorial: () -> Unit,
     statusMessage: String? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    browserSaveSupported: Boolean = false,
 ) {
     val strings = LocalAppStrings.current
     val colors = MaterialTheme.colorScheme
@@ -104,7 +105,13 @@ internal fun SettingsScreen(
                 HorizontalDivider(color = colors.outlineVariant)
                 SettingSwitchRow(strings.pcSave, strings.pcSaveDesc, pcSaveEnabled, onSetPcSaveEnabled)
                 HorizontalDivider(color = colors.outlineVariant)
-                SettingSwitchRow(strings.browserSave, strings.browserSaveDesc, browserSaveEnabled, onSetBrowserSaveEnabled)
+                SettingSwitchRow(
+                    strings.browserSave,
+                    if (browserSaveSupported) strings.browserSaveDesc else strings.browserSaveUnsupportedDesc,
+                    browserSaveEnabled && browserSaveSupported,
+                    onSetBrowserSaveEnabled,
+                    enabled = browserSaveSupported,
+                )
                 HorizontalDivider(color = colors.outlineVariant)
                 SettingSwitchRow(strings.experimentalBle, strings.experimentalBleDesc, experimentalBle, onSetExperimentalBle)
                 HorizontalDivider(color = colors.outlineVariant)
@@ -151,20 +158,22 @@ private fun SettingSwitchRow(
     title: String,
     description: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
 ) {
+    val dim = if (enabled) 1f else 0.38f
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface.copy(alpha = dim))
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = dim))
         }
-        Switch(checked = checked, onCheckedChange = null)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }

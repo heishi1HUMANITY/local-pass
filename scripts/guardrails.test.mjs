@@ -141,12 +141,10 @@ object SensitiveWindow {
     `package com.localpass.app
 import com.localpass.app.security.SensitiveWindow
 class MainActivity {
-    private fun editVaultEntry() { updateEntryMetadataAndSecret() }
     override fun onStop() { cancelActiveFillApproval() }
-    private fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()
-    private suspend fun selectAndRelease(session: Session): Response {
-        releaseIfStillPaired(session)
-        ioDek.zeroize()
+    private fun cancelActiveFillApproval() = fillApprovalViewModel.cancelActiveFillApproval()
+    private val authenticator = object : BiometricAuthenticator {
+        override suspend fun authenticateSuspend(surfaceLease: SensitiveSurfaceCoordinator.SurfaceLease) = coordinator.authenticateSuspend(BiometricPrompt.CryptoObject(cipher))
     }
     fun onCreate() {
         SensitiveWindow.protect(window)
@@ -155,6 +153,64 @@ class MainActivity {
         val intent = android.content.Intent(android.content.Intent.ACTION_MAIN)
         packageManager.queryIntentActivities(intent, 0)
     }
+}
+`
+  );
+
+  writeFixtureFile(
+    root,
+    "android/app/src/main/java/com/localpass/app/ui/viewmodel/VaultViewModel.kt",
+    `package com.localpass.app.ui.viewmodel
+class VaultViewModel {
+    private fun editVaultEntry() { updateEntryMetadataAndSecret() }
+}
+`
+  );
+
+  writeFixtureFile(
+    root,
+    "android/app/src/main/java/com/localpass/app/ui/viewmodel/FillApprovalViewModel.kt",
+    `package com.localpass.app.ui.viewmodel
+class FillApprovalViewModel {
+    fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()
+    private suspend fun selectAndRelease(session: Session): Response {
+        releaseIfStillPaired(session)
+        ioDek.zeroize()
+    }
+}
+`
+  );
+
+  writeFixtureFile(
+    root,
+    "android/app/src/main/java/com/localpass/app/FillSessionCoordinator.kt",
+    `package com.localpass.app
+class FillSessionCoordinator {
+    fun cancelMatchingPeer(pcId: String): Boolean = approvalRegistry.cancelMatchingPeer(pcId)
+}
+`
+  );
+
+  writeFixtureFile(
+    root,
+    "android/app/src/main/java/com/localpass/app/security/BiometricAuthCoordinator.kt",
+    `package com.localpass.app.security
+class BiometricAuthCoordinator {
+    fun start(cryptoObject: BiometricPrompt.CryptoObject) {
+        builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+    }
+}
+`
+  );
+
+  writeFixtureFile(
+    root,
+    "android/app/src/main/java/com/localpass/app/ui/SecureAlertDialog.kt",
+    `package com.localpass.app.ui
+fun SecureAlertDialog() {
+    SensitiveWindow.protect(window)
+    SensitiveWindow.guardedCallback(callback) { remask() }
+    DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
 }
 `
   );
@@ -1895,10 +1951,12 @@ test("LP-SEC-002 isolates controller actions and function bodies", () => {
     ["FillApprovalLifecycle.kt", "job?.cancel()", "other()", "cancelActiveAttempt"],
     ["FillApprovalLifecycle.kt", "clearSelection()", "other()", "cancelActiveAttempt"],
     ["autofill/NativeFillActivity.kt", "override fun finish() { teardown.teardown() }", "override fun finish() = super.finish()", "finish"],
-    ["MainActivity.kt", "private fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()", "private fun cancelActiveFillApproval() {}", "cancelActiveFillApproval"],
-    ["MainActivity.kt", "private fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()", "private fun cancelActiveFillApproval() = Unit", "cancelActiveFillApproval"],
-    ["MainActivity.kt", "releaseIfStillPaired(session)", "other(session)", "recheck pairing"],
-    ["MainActivity.kt", "ioDek.zeroize()", "other()", "zeroize"],
+    ["MainActivity.kt", "private fun cancelActiveFillApproval() = fillApprovalViewModel.cancelActiveFillApproval()", "private fun cancelActiveFillApproval() {}", "cancelActiveFillApproval"],
+    ["MainActivity.kt", "private fun cancelActiveFillApproval() = fillApprovalViewModel.cancelActiveFillApproval()", "private fun cancelActiveFillApproval() = Unit", "cancelActiveFillApproval"],
+    ["ui/viewmodel/FillApprovalViewModel.kt", "fun cancelActiveFillApproval() = fillApprovalController.cancelActiveAttempt()", "fun cancelActiveFillApproval() {}", "cancelActiveFillApproval"],
+    ["ui/viewmodel/FillApprovalViewModel.kt", "releaseIfStillPaired(session)", "other(session)", "recheck pairing"],
+    ["ui/viewmodel/FillApprovalViewModel.kt", "ioDek.zeroize()", "other()", "zeroize"],
+    ["FillSessionCoordinator.kt", "approvalRegistry.cancelMatchingPeer(pcId)", "other(pcId)", "FillSessionCoordinator.cancelMatchingPeer"],
     ["autofill/NativeFillActivity.kt", "override fun finish() { teardown.teardown() }", "override fun finish() { teardown.teardown(); setResult(Activity.RESULT_CANCELED) }", "preserve the result"],
     ["autofill/NativeFillActivity.kt", "override fun onStop() { teardown.teardown() }", "override fun onStop() { teardown.teardown(); setResult(Activity.RESULT_CANCELED) }", "preserve the result"],
     ["FillApprovalLifecycle.kt", "FillStatus.DENIED", "FillStatus.APPROVED", "deny cancelled"],
@@ -1942,10 +2000,10 @@ test("LP-SEC-002 ignores braces in Kotlin literals without consuming neighboring
 test("LP-SEC-002 rejects unsafe entry editing and backup handling", () => {
   const base = "android/app/src/main/java/com/localpass/app/";
   const cases = [
-    ["MainActivity.kt", "private fun editVaultEntry() { updateEntryMetadataAndSecret() }", "private fun editVaultEntry() {}"],
-    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "other()"],
-    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "updateEntryMetadataAndSecret(); exportSnapshot()"],
-    ["MainActivity.kt", "updateEntryMetadataAndSecret()", "updateEntryMetadataAndSecret(); addOrUpdateEntry()"],
+    ["ui/viewmodel/VaultViewModel.kt", "private fun editVaultEntry() { updateEntryMetadataAndSecret() }", "private fun editVaultEntry() {}"],
+    ["ui/viewmodel/VaultViewModel.kt", "updateEntryMetadataAndSecret()", "other()"],
+    ["ui/viewmodel/VaultViewModel.kt", "updateEntryMetadataAndSecret()", "updateEntryMetadataAndSecret(); exportSnapshot()"],
+    ["ui/viewmodel/VaultViewModel.kt", "updateEntryMetadataAndSecret()", "updateEntryMetadataAndSecret(); addOrUpdateEntry()"],
     ["vault/VaultRepository.kt", "fun updateEntryMetadataAndSecret() { decryptStoredSecret(); encryptEntry() }", "fun updateEntryMetadataAndSecret() {}"],
     ["vault/VaultRepository.kt", "decryptStoredSecret()", "other()"],
     ["vault/VaultRepository.kt", "encryptEntry()", "other()"],
@@ -2075,4 +2133,62 @@ test("LP-SEC-001 rejects scripting bypasses and unsafe localhost declarations", 
       writeFixtureFile(root, "extension/src/background-localhost.ts", `const LOCALHOST_REGISTRATION: chrome.scripting.RegisteredContentScript = { ${declaration} };`);
     }, (root) => assert.ok(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-SEC-001" && /registration declaration/.test(v.message)), declaration));
   }
+});
+
+test("LP-SEC-002 funnels every dialog through SecureAlertDialog and protects platform dialogs", () => {
+  const base = "android/app/src/main/java/com/localpass/app/";
+  const rejected = [
+    ["ui/RawDialog.kt", "import androidx.compose.material3.AlertDialog\nfun x() { AlertDialog(onDismissRequest = {}) }\n"],
+    ["ui/RawBasic.kt", "fun x() { BasicAlertDialog(onDismissRequest = {}) {} }\n"],
+    ["ui/RawSheet.kt", "fun x() { ModalBottomSheet(onDismissRequest = {}) {} }\n"],
+    ["ui/RawWindow.kt", "import androidx.compose.ui.window.Dialog\nfun x() { Dialog(onDismissRequest = {}) {} }\n"],
+    ["autofill/PlatformDialog.kt", "import android.app.AlertDialog\nfun x() { AlertDialog.Builder(ctx).create().show() }\n"],
+  ];
+  for (const [file, source] of rejected) withTempFixture(createValidAndroidFixture, (root) => {
+    writeFixtureFile(root, base + file, source);
+    assert.ok(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002" && v.rel.endsWith(file)), file);
+  });
+  withTempFixture(createValidAndroidFixture, (root) => {
+    writeFixtureFile(root, base + "ui/Wrapped.kt", "fun x() { SecureAlertDialog(onDismissRequest = {}) }\n");
+    writeFixtureFile(root, base + "autofill/ProtectedDialog.kt",
+      "import android.app.AlertDialog\nfun x() { val d = AlertDialog.Builder(ctx).create(); SensitiveWindow.protectDialog(d, remask); d.show() }\n");
+    writeFixtureFile(root, base + "ui/Commented.kt", "// AlertDialog( is banned here\nfun x() {}\n");
+    assert.deepEqual(checkAndroidInvariants(root).filter((v) => v.ruleId === "LP-SEC-002"), []);
+  });
+});
+
+test("LP-SEC-002 requires SecureAlertDialog and BiometricAuthCoordinator protections", () => {
+  const base = "android/app/src/main/java/com/localpass/app/";
+  const cases = [
+    ["ui/SecureAlertDialog.kt", "SensitiveWindow.protect(window)", "other(window)", "SensitiveWindow.protect"],
+    ["ui/SecureAlertDialog.kt", "SensitiveWindow.guardedCallback(callback)", "other(callback)", "SensitiveWindow.guardedCallback"],
+    ["ui/SecureAlertDialog.kt", "SecureFlagPolicy.SecureOn", "SecureFlagPolicy.Inherit", "SecureFlagPolicy.SecureOn"],
+    ["security/BiometricAuthCoordinator.kt", "BiometricPrompt.CryptoObject", "Object", "BiometricPrompt.CryptoObject"],
+    ["security/BiometricAuthCoordinator.kt", "BIOMETRIC_STRONG", "BIOMETRIC_WEAK", "BIOMETRIC_STRONG"],
+  ];
+  for (const [file, before, after, message] of cases) withTempFixture(createValidAndroidFixture, (root) => {
+    const target = path.join(root, base + file);
+    const original = fs.readFileSync(target, "utf8");
+    assert.ok(original.includes(before), `${file}: ${before}`);
+    fs.writeFileSync(target, original.replace(before, after));
+    assert.ok(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002" && v.message.includes(message)), `${file}: ${before}`);
+  });
+});
+
+test("LP-SEC-002 keeps feature ViewModels free of platform types", () => {
+  const base = "android/app/src/main/java/com/localpass/app/ui/viewmodel/";
+  for (const source of [
+    "import android.content.Context\nclass A(ctx: Context)\n",
+    "class A : AndroidViewModel(app)\n",
+    "import androidx.fragment.app.FragmentActivity\nclass A(a: FragmentActivity)\n",
+    "import android.app.Activity\nclass A(a: Activity)\n",
+    "import androidx.biometric.BiometricPrompt\nclass A(p: BiometricPrompt)\n",
+  ]) withTempFixture(createValidAndroidFixture, (root) => {
+    writeFixtureFile(root, base + "SaveViewModel.kt", source);
+    assert.ok(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002" && v.rel.endsWith("SaveViewModel.kt")), source);
+  });
+  withTempFixture(createValidAndroidFixture, (root) => {
+    writeFixtureFile(root, base + "SaveViewModel.kt", "class A { suspend fun x() = currentCoroutineContext() }\n");
+    assert.equal(checkAndroidInvariants(root).some((v) => v.rel.endsWith("SaveViewModel.kt")), false);
+  });
 });

@@ -12,19 +12,19 @@ import android.view.MotionEvent
 import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
-import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
-import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.localpass.app.LocalPassApplication
-import com.localpass.app.FillPromptHandle
 import com.localpass.app.NativeFillTeardown
+import com.localpass.app.security.BiometricAuthCoordinator
 import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.security.SensitiveWindow
 import com.localpass.app.vault.VaultRepository
 
 class NativeFillActivity : FragmentActivity() {
     private val teardown = NativeFillTeardown()
+    private val biometricAuthCoordinator by lazy { BiometricAuthCoordinator(this) }
+    private var pendingAuthStart: (() -> Unit)? = null
     private var accountDialog: AlertDialog? = null
     private val expiryHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val expire = Runnable { finish() }
@@ -48,25 +48,20 @@ class NativeFillActivity : FragmentActivity() {
         val cipher = runCatching { keystore.createUnwrapCipher(wrap.bytes) }.getOrNull() ?: return finish()
         val bioLease = lease.tryAcquireBiometric() ?: return finish()
         teardown.biometricLease = bioLease
-        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                if (teardown.tornDown) return
+        pendingAuthStart = { teardown.prompt = biometricAuthCoordinator.authenticate(
+            title = "Unlock LocalPass",
+            subtitle = "Fill in ${pending.form.packageName}",
+            cryptoObject = BiometricPrompt.CryptoObject(cipher),
+            onAuthenticated = { authenticated ->
                 teardown.biometricLease?.close()
                 teardown.biometricLease = null
                 teardown.prompt = null
-                finish()
-            }
-            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                teardown.biometricLease?.close()
-                teardown.biometricLease = null
-                teardown.prompt = null
-                if (teardown.tornDown || isFinishing || isDestroyed || !valid(pending) || !sameWrap(wrap)) return finish()
-                val authenticated = result.cryptoObject?.cipher ?: return finish()
-                val key = runCatching { keystore.unwrapDek(authenticated, wrap.bytes) }.getOrNull() ?: return finish()
+                if (teardown.tornDown || isFinishing || isDestroyed || !valid(pending) || !sameWrap(wrap)) return@authenticate finish()
+                val key = runCatching { keystore.unwrapDek(authenticated, wrap.bytes) }.getOrNull() ?: return@authenticate finish()
                 teardown.dek = key
-                if (!valid(pending) || !sameWrap(wrap)) return finish()
+                if (!valid(pending) || !sameWrap(wrap)) return@authenticate finish()
                 val entries = runCatching { runtime.vaultRepository.findNativeAppEntries(key, pending.binding) }.getOrNull()
-                    ?.takeIf { it.isNotEmpty() } ?: return finish()
+                    ?.takeIf { it.isNotEmpty() } ?: return@authenticate finish()
                 val dialog = AlertDialog.Builder(this@NativeFillActivity).setTitle("Choose a login")
                     .setItems(entries.map { "${it.username} — ${it.canonicalOrigin}" }.toTypedArray()) { _, index ->
                         if (!valid(pending) || !sameWrap(wrap)) { finish(); return@setItems }
@@ -86,21 +81,24 @@ class NativeFillActivity : FragmentActivity() {
                         setResult(Activity.RESULT_OK, resultIntent)
                         finish()
                     }.setOnCancelListener { finish() }.create()
-                dialog.window?.let { SensitiveWindow.protect(it) }
-                dialog.setOnShowListener {
-                    dialog.window?.let { dialogWindow ->
-                        dialogWindow.callback = SensitiveWindow.guardedCallback(dialogWindow.callback, ::remaskSensitiveContent)
-                    }
-                }
+                SensitiveWindow.protectDialog(dialog, ::remaskSensitiveContent)
                 accountDialog = dialog
                 teardown.dialogDismiss = { accountDialog = null; dialog.dismiss() }
                 dialog.show()
-            }
-        })
-        teardown.prompt = FillPromptHandle { prompt.cancelAuthentication() }
-        prompt.authenticate(BiometricPrompt.PromptInfo.Builder().setTitle("Unlock LocalPass")
-            .setSubtitle("Fill in ${pending.form.packageName}").setNegativeButtonText("Cancel")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG).build(), BiometricPrompt.CryptoObject(cipher))
+            },
+            onError = {
+                if (teardown.tornDown) return@authenticate
+                teardown.biometricLease?.close()
+                teardown.biometricLease = null
+                teardown.prompt = null
+                finish()
+            },
+        ) }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        pendingAuthStart?.let { start -> pendingAuthStart = null; start() }
     }
 
     private fun remaskSensitiveContent() {
@@ -131,6 +129,7 @@ class NativeFillActivity : FragmentActivity() {
     }
 
     override fun finish() {
+        pendingAuthStart = null
         teardown.teardown()
         super.finish()
     }

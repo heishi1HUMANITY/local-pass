@@ -80,9 +80,38 @@ class BrowserSaveCoordinatorTest {
             otherActiveCount = { remote.activeSlotCount() },
             createReviewIntentSender = { null },
             onResolution = { resolutions += it },
-            onReviewClosed = { closedTokens += it }
+            onReviewClosed = { closedTokens += it },
+            isBuildSupported = { true },
         )
         return Harness(vault, store, browser, remote, peer, closedTokens, resolutions)
+    }
+
+    @Test
+    fun defaultBuildFailsClosedEvenWhenPolicyPersistedBrowserEnabled() {
+        val h = setup(browserEnabled = true)
+        val unsupported = BrowserSaveCoordinator(
+            vault = h.vault,
+            pairings = h.store,
+            elapsed = { now },
+            otherActiveCount = { 0 },
+            createReviewIntentSender = { null },
+            onResolution = { },
+            onReviewClosed = { },
+        )
+        assertTrue(h.store.savePolicy().browserEnabled)
+        assertNull(unsupported.authorizationIfEnabled())
+        val explicitlyUnsupported = BrowserSaveCoordinator(
+            vault = h.vault,
+            pairings = h.store,
+            elapsed = { now },
+            otherActiveCount = { 0 },
+            createReviewIntentSender = { null },
+            onResolution = { },
+            onReviewClosed = { },
+            isBuildSupported = { false },
+        )
+        assertNull(explicitlyUnsupported.authorizationIfEnabled())
+        assertNotNull(h.browser.authorizationIfEnabled())
     }
 
     private fun unwrap(wrap: VaultRepository.DeviceWrap): Cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
