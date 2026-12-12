@@ -31,7 +31,6 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.ripple.RippleAlpha
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -67,8 +66,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
 import com.localpass.app.R
 
 private val Black = Color(0xFF111111)
@@ -489,7 +486,7 @@ internal fun LocalPassConfirmDialog(
 ) {
     val colors = MaterialTheme.colorScheme
     val strings = LocalAppStrings.current
-    AlertDialog(
+    SecureAlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.surface,
         shape = MaterialTheme.shapes.extraLarge,
@@ -532,7 +529,6 @@ internal fun LocalPassConfirmDialog(
                 Text(strings.cancel)
             }
         },
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
     )
 }
 
@@ -546,7 +542,7 @@ internal fun <T> LocalPassSelectionDialog(
 ) {
     val colors = MaterialTheme.colorScheme
     val strings = LocalAppStrings.current
-    AlertDialog(
+    SecureAlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.surface,
         shape = MaterialTheme.shapes.extraLarge,
@@ -592,6 +588,5 @@ internal fun <T> LocalPassSelectionDialog(
                 Text(strings.cancel)
             }
         },
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
     )
 }

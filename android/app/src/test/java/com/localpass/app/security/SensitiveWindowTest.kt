@@ -1,6 +1,8 @@
 package com.localpass.app.security
 
 import android.view.MotionEvent
+import android.view.Window
+import java.lang.reflect.Proxy
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -18,5 +20,13 @@ class SensitiveWindowTest {
         assertEquals(1, calls)
         assertFalse(SensitiveWindow.rejectTouchFlags(0, MotionEvent.ACTION_DOWN) { calls++ })
         assertEquals(1, calls)
+    }
+    @Test fun guardedCallbackIsNeverWrappedTwice() {
+        val plain = Proxy.newProxyInstance(
+            Window.Callback::class.java.classLoader, arrayOf(Window.Callback::class.java)
+        ) { _, _, _ -> null } as Window.Callback
+        val guarded = SensitiveWindow.guardedCallback(plain) { }
+        assertNotSame(plain, guarded)
+        assertSame(guarded, SensitiveWindow.guardedCallback(guarded) { })
     }
 }

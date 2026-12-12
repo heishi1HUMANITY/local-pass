@@ -4,7 +4,6 @@ import android.app.Activity
 import android.os.Bundle
 import android.view.MotionEvent
 import androidx.activity.compose.setContent
-import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,9 +17,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import com.localpass.app.FillPromptHandle
 import com.localpass.app.LocalPassApplication
 import com.localpass.app.protocol.OriginMatcher
 import com.localpass.app.protocol.OriginValidationResult
@@ -28,6 +27,7 @@ import com.localpass.app.save.SaveCandidatePreview
 import com.localpass.app.save.SaveRevealController
 import com.localpass.app.save.SaveReviewMode
 import com.localpass.app.save.SaveReviewScreen
+import com.localpass.app.security.BiometricAuthCoordinator
 import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.security.SensitiveWindow
 import com.localpass.app.ui.LocalPassButton
@@ -44,7 +44,8 @@ class BrowserSaveReviewActivity : FragmentActivity() {
     private val revealController = SaveRevealController()
     private var surfaceLease: SensitiveSurfaceCoordinator.SurfaceLease? = null
     private var biometricLease: SensitiveSurfaceCoordinator.BiometricLease? = null
-    private var activePrompt: BiometricPrompt? = null
+    private var activePrompt: FillPromptHandle? = null
+    private val biometricAuthCoordinator by lazy { BiometricAuthCoordinator(this) }
     private var token: String? = null
     private var challenge: VaultRepository.AutomaticWriteChallenge? = null
     private var completed = false
@@ -140,68 +141,57 @@ class BrowserSaveReviewActivity : FragmentActivity() {
         val bioLease = surfaceLease?.tryAcquireBiometric() ?: return
         biometricLease = bioLease
 
-        val prompt = BiometricPrompt(
-            this,
-            ContextCompat.getMainExecutor(this),
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    biometricLease?.close()
-                    biometricLease = null
-                    activePrompt = null
-                    if (!completed && !finishing) cancelAndFinish()
-                }
-
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    biometricLease?.close()
-                    biometricLease = null
-                    activePrompt = null
-                    if (isFinishing || isDestroyed || completed || finishing) return
-                    val authedCipher = result.cryptoObject?.cipher ?: return cancelAndFinish()
-                    finishing = true
-                    lifecycleScope.launch {
-                        val outcome = try {
-                            withContext(Dispatchers.IO) {
-                                runtime.browserSaveCoordinator.finishReview(
-                                    token = reviewToken,
-                                    challenge = prepared,
-                                    authenticatedCipher = authedCipher,
-                                    serviceConfirmed = true,
-                                    valueConfirmed = true,
-                                )
-                            }
-                        } finally {
-                            finishing = false
+        activePrompt = biometricAuthCoordinator.authenticate(
+            title = "Save Password",
+            subtitle = originLabel,
+            cryptoObject = BiometricPrompt.CryptoObject(prepared.cipher),
+            biometricLease = bioLease,
+            onAuthenticated = { authedCipher ->
+                biometricLease?.close()
+                biometricLease = null
+                activePrompt = null
+                if (isFinishing || isDestroyed || completed || finishing) return@authenticate
+                finishing = true
+                lifecycleScope.launch {
+                    val outcome = try {
+                        withContext(Dispatchers.IO) {
+                            runtime.browserSaveCoordinator.finishReview(
+                                token = reviewToken,
+                                challenge = prepared,
+                                authenticatedCipher = authedCipher,
+                                serviceConfirmed = true,
+                                valueConfirmed = true,
+                            )
                         }
-                        completed = true
-                        challenge = null
-                        when (outcome) {
-                            VaultRepository.AutomaticWriteResult.DONE -> {
-                                setResult(Activity.RESULT_OK)
-                                outcomeTitle = "Password saved"
-                                outcomeMessage = "Password saved to your vault."
-                            }
-                            VaultRepository.AutomaticWriteResult.NOT_SAVED -> {
-                                outcomeTitle = "Password not saved"
-                                outcomeMessage = "LocalPass did not save this password."
-                            }
-                            VaultRepository.AutomaticWriteResult.UNKNOWN -> {
-                                outcomeTitle = "Save outcome uncertain"
-                                outcomeMessage = "Save outcome is uncertain. Open LocalPass, unlock your vault, and verify whether the password was saved before retrying."
-                            }
+                    } finally {
+                        finishing = false
+                    }
+                    completed = true
+                    challenge = null
+                    when (outcome) {
+                        VaultRepository.AutomaticWriteResult.DONE -> {
+                            setResult(Activity.RESULT_OK)
+                            outcomeTitle = "Password saved"
+                            outcomeMessage = "Password saved to your vault."
+                        }
+                        VaultRepository.AutomaticWriteResult.NOT_SAVED -> {
+                            outcomeTitle = "Password not saved"
+                            outcomeMessage = "LocalPass did not save this password."
+                        }
+                        VaultRepository.AutomaticWriteResult.UNKNOWN -> {
+                            outcomeTitle = "Save outcome uncertain"
+                            outcomeMessage = "Save outcome is uncertain. Open LocalPass, unlock your vault, and verify whether the password was saved before retrying."
                         }
                     }
                 }
-            }
+            },
+            onError = {
+                biometricLease?.close()
+                biometricLease = null
+                activePrompt = null
+                if (!completed && !finishing) cancelAndFinish()
+            },
         )
-        activePrompt = prompt
-
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Save Password")
-            .setSubtitle(originLabel)
-            .setNegativeButtonText("Cancel")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .build()
-        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(prepared.cipher))
     }
 
     private fun cancelAndFinish() {

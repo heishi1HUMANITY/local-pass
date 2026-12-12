@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -16,8 +15,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
 
 @Composable
 fun VaultRecoveryDialog(
@@ -27,7 +24,7 @@ fun VaultRecoveryDialog(
     val strings = LocalAppStrings.current
     var recoveryKey by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
-    AlertDialog(
+    SecureAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(strings.recoveryDialogTitle) },
         text = {
@@ -61,6 +58,5 @@ fun VaultRecoveryDialog(
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(strings.cancel) } },
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
     )
 }

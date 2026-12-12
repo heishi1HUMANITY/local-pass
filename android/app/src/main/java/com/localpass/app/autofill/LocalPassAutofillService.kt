@@ -15,18 +15,51 @@ import android.service.autofill.SaveRequest
 import android.widget.RemoteViews
 import com.localpass.app.vault.NativeAppBinding
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 internal data class PendingNativeFill(val form: NativeForm, val binding: NativeAppBinding, val expires: Long)
-internal object PendingNativeFills {
-    private val requests = ConcurrentHashMap<String, PendingNativeFill>()
-    fun put(token: String, form: NativeForm, binding: NativeAppBinding) {
-        val now = SystemClock.elapsedRealtime()
+
+/** Bounded single-use store; at capacity the oldest request is evicted so one flood never clears live fills. */
+internal class PendingNativeFillStore<T : Any>(
+    private val maxEntries: Int = MAX_PENDING_FILLS,
+    private val ttlMs: Long = PENDING_TTL_MS,
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
+) {
+    private class Slot<T>(val value: T, val expires: Long)
+
+    private val requests = LinkedHashMap<String, Slot<T>>()
+
+    @Synchronized
+    fun put(token: String, build: (expires: Long) -> T) {
+        val now = clock()
         requests.entries.removeAll { it.value.expires < now }
-        if (requests.size >= 128) requests.clear()
-        requests[token] = PendingNativeFill(form, binding, now + 60_000)
+        requests.remove(token)
+        while (requests.size >= maxEntries) {
+            val oldest = requests.entries.iterator()
+            if (!oldest.hasNext()) break
+            oldest.next()
+            oldest.remove()
+        }
+        val expires = now + ttlMs
+        requests[token] = Slot(build(expires), expires)
     }
-    fun take(token: String): PendingNativeFill? = requests.remove(token)?.takeIf { it.expires >= SystemClock.elapsedRealtime() }
+
+    @Synchronized
+    fun take(token: String): T? = requests.remove(token)?.takeIf { it.expires >= clock() }?.value
+
+    @Synchronized
+    fun size(): Int = requests.size
+
+    companion object {
+        const val MAX_PENDING_FILLS = 128
+        const val PENDING_TTL_MS = 60_000L
+    }
+}
+
+internal object PendingNativeFills {
+    private val store = PendingNativeFillStore<PendingNativeFill>()
+    fun put(token: String, form: NativeForm, binding: NativeAppBinding) =
+        store.put(token) { expires -> PendingNativeFill(form, binding, expires) }
+    fun take(token: String): PendingNativeFill? = store.take(token)
 }
 
 class LocalPassAutofillService : AutofillService() {
