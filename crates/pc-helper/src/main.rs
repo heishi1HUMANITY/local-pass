@@ -7,7 +7,7 @@ use localpass_pc_helper::native_messaging::NativeRequest;
 use localpass_pc_helper::service::{
     run_pair_worker, run_stdio_loop_with_io, PairingMode, PcHelperService,
 };
-use std::io::{stdin, stdout, Cursor, Read};
+use std::io::{stdin, stdout, Cursor, Read, Write};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -46,6 +46,13 @@ struct Cli {
     pair_worker: bool,
 }
 
+fn write_cli_line(line: &str) -> Result<()> {
+    let mut out = stdout().lock();
+    writeln!(out, "{line}")?;
+    out.flush()?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -61,7 +68,7 @@ fn main() -> Result<()> {
             .to_string_lossy()
             .to_string();
         let manifest = build_native_manifest(&exe_path, &[ext_id]);
-        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        write_cli_line(&serde_json::to_string_pretty(&manifest)?)?;
         return Ok(());
     }
 
@@ -76,9 +83,9 @@ fn main() -> Result<()> {
             let service =
                 PcHelperService::open(data_dir, cli.allow_dev_localhost, PairingMode::InProcess)?;
             let start = service.start_pair_cli(None).await?;
-            println!("=== LocalPass Pairing QR Payload ===");
-            println!("{}", start.qr_payload.as_str());
-            println!("Listening on: {}", start.listen_addr);
+            write_cli_line("=== LocalPass Pairing QR Payload ===")?;
+            write_cli_line(start.qr_payload.as_str())?;
+            write_cli_line(&format!("Listening on: {}", start.listen_addr))?;
             let timeout = std::time::Duration::from_secs(120);
             tokio::time::timeout(timeout, async {
                 let awaiting = service
@@ -93,8 +100,8 @@ fn main() -> Result<()> {
                 let sas = awaiting.data["sas"]
                     .as_str()
                     .context("missing pairing SAS")?;
-                println!("6-digit SAS: {sas}");
-                println!("Confirm the phone shows this code by typing yes:");
+                write_cli_line(&format!("6-digit SAS: {sas}"))?;
+                write_cli_line("Confirm the phone shows this code by typing yes:")?;
                 let confirmed = tokio::task::spawn_blocking(|| {
                     let mut line = String::new();
                     stdin().read_line(&mut line).map(|_| line.trim() == "yes")
@@ -111,7 +118,7 @@ fn main() -> Result<()> {
                     let status = service.handle_request(NativeRequest::GetPairStatus).await;
                     match status.data["stage"].as_str() {
                         Some("paired") => {
-                            println!("Pairing complete.");
+                            write_cli_line("Pairing complete.")?;
                             return Ok::<_, anyhow::Error>(());
                         }
                         Some("awaiting_sas") => {

@@ -7,6 +7,8 @@ import { validateSchema } from "../formal/conformance/schema.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(__dirname, "..");
+const EXT_SRC_EXTS = [".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts"];
+const ANDROID_SRC_EXTS = [".kt", ".java"];
 
 export const SENSITIVE_ACTIVITIES = [
   { relPath: "MainActivity.kt", authenticates: true },
@@ -36,25 +38,151 @@ function walkFiles(dir, exts, excludeDirs = new Set(["target", "node_modules", "
   return results;
 }
 
-function stripRustTestSection(content) {
-  const lines = content.split(/\r?\n/);
-  for (let i = 0; i < lines.length - 1; i++) {
-    const attribute = /^(\s*)#\[cfg\(test\)\]\s*$/.exec(lines[i]);
-    if (!attribute) continue;
-    const indent = attribute[1];
-    let opening = i + 1;
-    while (/^\s*#\[/.test(lines[opening] ?? "")) opening++;
-    if (!/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{\s*$/.test(lines[opening] ?? "")) {
+function maskRustCommentsAndLiterals(source) {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  const blankChar = (c) => (c === "\n" || c === "\r" ? c : " ");
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    // Raw string literals: r#*"..."#*, br#*"..."#*, cr#*"..."#* (only when not preceded by ident char or ').
+    const prevCh = i > 0 ? source[i - 1] : "";
+    const isIdentBefore = /[A-Za-z0-9_']/.test(prevCh);
+    let rawPrefixLen = 0;
+    if (!isIdentBefore) {
+      if (ch === "r") rawPrefixLen = 1;
+      else if ((ch === "b" || ch === "c") && next === "r") rawPrefixLen = 2;
+    }
+    if (rawPrefixLen > 0) {
+      let j = i + rawPrefixLen;
+      let hashes = 0;
+      while (j < n && source[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (source[j] === '"') {
+        out += " ".repeat(j - i + 1);
+        i = j + 1;
+        while (i < n) {
+          if (source[i] === '"') {
+            let k = 0;
+            while (k < hashes && source[i + 1 + k] === "#") {
+              k++;
+            }
+            if (k === hashes) {
+              out += " ".repeat(1 + hashes);
+              i += 1 + hashes;
+              break;
+            }
+          }
+          out += blankChar(source[i++]);
+        }
+        continue;
+      }
+    }
+
+    // Normal / byte / C string literals.
+    if (ch === '"' || ((ch === "b" || ch === "c") && next === '"')) {
+      const startLen = ch === '"' ? 1 : 2;
+      out += " ".repeat(startLen);
+      i += startLen;
+      while (i < n) {
+        const c = source[i++];
+        out += blankChar(c);
+        if (c === "\\" && i < n) {
+          out += blankChar(source[i++]);
+        } else if (c === '"') {
+          break;
+        }
+      }
       continue;
     }
-    // rustfmt places a module's closing brace at the indentation of its declaration.
-    const closing = lines.findIndex((line, index) =>
-      index > opening && line.trimEnd() === indent + "}");
-    if (closing < 0) continue;
-    lines.fill("", i, closing + 1);
-    i = closing;
+
+    // Char / byte-char literals, then lifetimes (must not swallow 'r"..." as raw string).
+    if (ch === "'" || (ch === "b" && next === "'")) {
+      const quoteStart = ch === "'" ? i : i + 1;
+      const slice = source.slice(quoteStart);
+      const charMatch = /^'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\r\n])'/.exec(slice);
+      if (charMatch) {
+        const totalLen = (quoteStart - i) + charMatch[0].length;
+        out += " ".repeat(totalLen);
+        i += totalLen;
+        continue;
+      }
+      if (ch === "'") {
+        const lifetimeMatch = /^'(?:r#)?[A-Za-z_][A-Za-z0-9_]*/.exec(slice);
+        if (lifetimeMatch) {
+          out += lifetimeMatch[0];
+          i += lifetimeMatch[0].length;
+          continue;
+        }
+      }
+      out += source[i++];
+      continue;
+    }
+
+    // Line comments.
+    if (ch === "/" && next === "/") {
+      out += "  ";
+      i += 2;
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") {
+        out += " ";
+        i++;
+      }
+      continue;
+    }
+
+    // Nested block comments.
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out += "  ";
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth++;
+          out += "  ";
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth--;
+          out += "  ";
+          i += 2;
+        } else {
+          out += blankChar(source[i++]);
+        }
+      }
+      continue;
+    }
+
+    out += source[i++];
   }
-  return lines.join("\n");
+  return out;
+}
+
+function stripRustTestSection(content) {
+  const masked = maskRustCommentsAndLiterals(content);
+  const chars = content.split("");
+  const modRegex =
+    /#\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*\{/g;
+  let match;
+  while ((match = modRegex.exec(masked)) !== null) {
+    const openBrace = match.index + match[0].length - 1;
+    let depth = 1;
+    let i = openBrace + 1;
+    while (i < masked.length && depth > 0) {
+      if (masked[i] === "{") depth++;
+      else if (masked[i] === "}") depth--;
+      i++;
+    }
+    if (depth !== 0) continue;
+    const closeBrace = i - 1;
+    for (let k = match.index; k <= closeBrace; k++) {
+      if (chars[k] !== "\n" && chars[k] !== "\r") chars[k] = " ";
+    }
+    modRegex.lastIndex = closeBrace + 1;
+  }
+  return chars.join("");
 }
 
 export function stripRustComments(source) {
@@ -65,9 +193,9 @@ export function stripRustComments(source) {
     const ch = source[i];
     const next = source[i + 1];
 
-    // Raw string literals: r#*"..."#*, br#*"..."#*, cr#*"..."#* (only when not preceded by ident char).
+    // Raw string literals: r#*"..."#*, br#*"..."#*, cr#*"..."#* (only when not preceded by ident char or ').
     const prevCh = i > 0 ? source[i - 1] : "";
-    const isIdentBefore = /[A-Za-z0-9_]/.test(prevCh);
+    const isIdentBefore = /[A-Za-z0-9_']/.test(prevCh);
     let rawPrefixLen = 0;
     if (!isIdentBefore) {
       if (ch === "r") rawPrefixLen = 1;
@@ -118,7 +246,7 @@ export function stripRustComments(source) {
       continue;
     }
 
-    // Char / byte-char literals (must not swallow lifetimes like 'a, '_, 'static).
+    // Char / byte-char literals, then lifetimes (must not swallow 'r"..." as raw string).
     if (ch === "'" || (ch === "b" && next === "'")) {
       const quoteStart = ch === "'" ? i : i + 1;
       const slice = source.slice(quoteStart);
@@ -128,6 +256,14 @@ export function stripRustComments(source) {
         out += source.slice(i, i + totalLen);
         i += totalLen;
         continue;
+      }
+      if (ch === "'") {
+        const lifetimeMatch = /^'(?:r#)?[A-Za-z_][A-Za-z0-9_]*/.exec(slice);
+        if (lifetimeMatch) {
+          out += lifetimeMatch[0];
+          i += lifetimeMatch[0].length;
+          continue;
+        }
       }
       out += source[i++];
       continue;
@@ -171,14 +307,45 @@ export function stripRustComments(source) {
   return out;
 }
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return", "throw", "case", "typeof", "void", "delete", "in", "of", "yield", "await", "else", "do", "new",
+]);
+
 function stripTsComments(source) {
   let out = "";
   let i = 0;
   const n = source.length;
+  // Stack tracks nested template literals: each entry is the `${...}` brace depth.
+  const templateBraceDepths = [];
+  let canStartRegex = true;
   while (i < n) {
     const ch = source[i];
     const next = source[i + 1];
-    if (ch === '"' || ch === "'" || ch === "`") {
+
+    // Inside a template literal's literal text segment (not inside `${...}`).
+    if (templateBraceDepths.length > 0 && templateBraceDepths[templateBraceDepths.length - 1] === 0) {
+      if (ch === "\\" && i + 1 < n) {
+        out += source[i++] + source[i++];
+        continue;
+      }
+      if (ch === "`") {
+        out += source[i++];
+        templateBraceDepths.pop();
+        canStartRegex = false;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        out += "${";
+        i += 2;
+        templateBraceDepths[templateBraceDepths.length - 1] = 1;
+        canStartRegex = true;
+        continue;
+      }
+      out += source[i++];
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
       const quote = ch;
       out += source[i++];
       while (i < n) {
@@ -190,8 +357,31 @@ function stripTsComments(source) {
           break;
         }
       }
+      canStartRegex = false;
       continue;
     }
+
+    if (ch === "`") {
+      out += source[i++];
+      templateBraceDepths.push(0);
+      continue;
+    }
+
+    if (templateBraceDepths.length > 0) {
+      if (ch === "{") {
+        templateBraceDepths[templateBraceDepths.length - 1]++;
+        out += source[i++];
+        canStartRegex = true;
+        continue;
+      }
+      if (ch === "}") {
+        templateBraceDepths[templateBraceDepths.length - 1]--;
+        out += source[i++];
+        canStartRegex = templateBraceDepths[templateBraceDepths.length - 1] === 0;
+        continue;
+      }
+    }
+
     if (ch === "/" && next === "/") {
       out += "  ";
       i += 2;
@@ -215,6 +405,60 @@ function stripTsComments(source) {
       }
       continue;
     }
+
+    // RegExp literal /pattern/flags when `/` is in expression-start position.
+    if (ch === "/" && canStartRegex) {
+      out += source[i++];
+      let inClass = false;
+      while (i < n) {
+        const c = source[i++];
+        out += c;
+        if (c === "\\" && i < n) {
+          out += source[i++];
+        } else if (c === "[" && !inClass) {
+          inClass = true;
+        } else if (c === "]" && inClass) {
+          inClass = false;
+        } else if (c === "/" && !inClass) {
+          break;
+        } else if (c === "\n" || c === "\r") {
+          break;
+        }
+      }
+      while (i < n && /[a-z]/i.test(source[i])) {
+        out += source[i++];
+      }
+      canStartRegex = false;
+      continue;
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_$]/.test(source[i])) i++;
+      const ident = source.slice(start, i);
+      out += ident;
+      canStartRegex = REGEX_PRECEDING_KEYWORDS.has(ident);
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      const start = i;
+      while (i < n && /[0-9A-Za-z_.]/.test(source[i])) i++;
+      out += source.slice(start, i);
+      canStartRegex = false;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      out += source[i++];
+      continue;
+    }
+
+    if (ch === ")" || ch === "]") {
+      canStartRegex = false;
+    } else if ("({};,=:?!&|^~+-*%<>".includes(ch)) {
+      canStartRegex = true;
+    }
     out += source[i++];
   }
   return out;
@@ -224,36 +468,90 @@ function stripKotlinComments(source) {
   let out = "";
   let i = 0;
   const n = source.length;
+  // Stack of { raw: boolean, braceDepth: number } for Kotlin string templates.
+  const stringStack = [];
   while (i < n) {
     const ch = source[i];
     const next = source[i + 1];
+
+    if (stringStack.length > 0 && stringStack[stringStack.length - 1].braceDepth === 0) {
+      const top = stringStack[stringStack.length - 1];
+      if (top.raw) {
+        if (ch === '"' && next === '"' && source[i + 2] === '"') {
+          let run = 3;
+          while (source[i + run] === '"') run++;
+          out += source.slice(i, i + run);
+          i += run;
+          stringStack.pop();
+          continue;
+        }
+        if (ch === "$" && next === "{") {
+          out += "${";
+          i += 2;
+          top.braceDepth = 1;
+          continue;
+        }
+        out += source[i++];
+        continue;
+      } else {
+        if (ch === "\\" && i + 1 < n) {
+          out += source[i++] + source[i++];
+          continue;
+        }
+        if (ch === '"') {
+          out += source[i++];
+          stringStack.pop();
+          continue;
+        }
+        if (ch === "$" && next === "{") {
+          out += "${";
+          i += 2;
+          top.braceDepth = 1;
+          continue;
+        }
+        out += source[i++];
+        continue;
+      }
+    }
+
     if (ch === '"' && next === '"' && source[i + 2] === '"') {
       out += '"""';
       i += 3;
-      while (i < n) {
-        if (source[i] === '"' && source[i + 1] === '"' && source[i + 2] === '"') {
-          out += '"""';
-          i += 3;
-          break;
-        }
-        out += source[i++];
-      }
+      stringStack.push({ raw: true, braceDepth: 0 });
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
+    if (ch === '"') {
+      out += source[i++];
+      stringStack.push({ raw: false, braceDepth: 0 });
+      continue;
+    }
+    if (ch === "'") {
       out += source[i++];
       while (i < n) {
         const c = source[i++];
         out += c;
         if (c === "\\" && i < n) {
           out += source[i++];
-        } else if (c === quote) {
+        } else if (c === "'") {
           break;
         }
       }
       continue;
     }
+
+    if (stringStack.length > 0) {
+      if (ch === "{") {
+        stringStack[stringStack.length - 1].braceDepth++;
+        out += source[i++];
+        continue;
+      }
+      if (ch === "}") {
+        stringStack[stringStack.length - 1].braceDepth--;
+        out += source[i++];
+        continue;
+      }
+    }
+
     if (ch === "/" && next === "/") {
       out += "  ";
       i += 2;
@@ -344,16 +642,213 @@ function scanLines(addViolation, filePath, content, patterns, ruleId, remediatio
   }
 }
 
+function scanMultiLine(addViolation, filePath, content, patterns, ruleId, remediation) {
+  for (const { regex, message } of patterns) {
+    const globalRegex = regex.global
+      ? new RegExp(regex.source, regex.flags)
+      : new RegExp(regex.source, `${regex.flags}g`);
+    for (const match of content.matchAll(globalRegex)) {
+      addViolation(ruleId, filePath, lineNumberAt(content, match.index ?? 0), message, remediation);
+    }
+  }
+}
+
+const CRATE_DIR_MAP = {
+  "localpass-core": "localpass-core",
+  "localpass-transport": "localpass-transport",
+  "localpass-vault": "vault",
+  "localpass-core-ffi": "mobile-ffi",
+  "localpass-wasm": "extension-wasm",
+  "localpass-pc-helper": "pc-helper",
+  "localpass-phone-sim": "phone-sim",
+};
+
+function normalizeTomlSectionHeader(rawHeader) {
+  const segments = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < rawHeader.length; i++) {
+    const ch = rawHeader[i];
+    if (ch === "\\" && inDouble && i + 1 < rawHeader.length) {
+      current += rawHeader[i] + rawHeader[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      current += ch;
+      continue;
+    }
+    if (ch === "." && !inSingle && !inDouble) {
+      const cleaned = current.trim().replace(/^["']|["']$/g, "");
+      if (cleaned) segments.push(cleaned);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.trim().replace(/^["']|["']$/g, "");
+  if (tail) segments.push(tail);
+  return segments;
+}
+
+function isCargoProductionDepHeader(segments) {
+  if (segments.length === 0) return false;
+  const first = segments[0];
+  if (first === "dev-dependencies") return false;
+  if (first === "dependencies" || first === "build-dependencies" || first === "features") {
+    return true;
+  }
+  if (first === "target") {
+    const depIdx = segments.indexOf("dev-dependencies");
+    if (depIdx >= 0) return false;
+    return true;
+  }
+  return false;
+}
+
+export function extractCargoProductionDepSections(tomlText) {
+  const lines = stripHashCommentsPerLine(tomlText).split(/\r?\n/);
+  const out = [];
+  let hasSeenHeader = false;
+  let currentSegments = null;
+  let topLevelBraceDepth = 0;
+  let inTopLevelDep = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("[[")) {
+      hasSeenHeader = true;
+      currentSegments = ["array-table"];
+      inTopLevelDep = false;
+      continue;
+    }
+    if (trimmed.startsWith("[") && /^\[.*\]$/.test(trimmed)) {
+      hasSeenHeader = true;
+      currentSegments = normalizeTomlSectionHeader(trimmed.slice(1, -1));
+      inTopLevelDep = false;
+      if (isCargoProductionDepHeader(currentSegments)) {
+        out.push(line);
+      }
+      continue;
+    }
+
+    if (!hasSeenHeader) {
+      if (!inTopLevelDep && /^(?:["']?(?:build-)?dependencies["']?|target\b|features\b)(?:\s*\.[A-Za-z0-9_."'-]+|\s*=)/.test(trimmed)) {
+        inTopLevelDep = true;
+        topLevelBraceDepth = 0;
+      }
+      if (inTopLevelDep) {
+        out.push(line);
+        for (const ch of trimmed) {
+          if (ch === "{") topLevelBraceDepth++;
+          else if (ch === "}" && topLevelBraceDepth > 0) topLevelBraceDepth--;
+        }
+        if (topLevelBraceDepth === 0) {
+          inTopLevelDep = false;
+        }
+      }
+      continue;
+    }
+
+    if (isCargoProductionDepHeader(currentSegments)) {
+      out.push(line);
+    }
+  }
+  return out.join("\n");
+}
+
+function unescapeTomlBasicString(raw) {
+  return raw
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\U([0-9a-fA-F]{8})/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\");
+}
+
+function extractTomlPaths(sectionText) {
+  const paths = [];
+  const pathRe = /\bpath\s*=\s*(?:"""([\s\S]*?)"""|'''([\s\S]*?)'''|"((?:[^"\\]|\\.)*)"|'([^']*)')/g;
+  for (const m of sectionText.matchAll(pathRe)) {
+    if (m[1] !== undefined) paths.push(unescapeTomlBasicString(m[1]));
+    else if (m[2] !== undefined) paths.push(m[2]);
+    else if (m[3] !== undefined) paths.push(unescapeTomlBasicString(m[3]));
+    else if (m[4] !== undefined) paths.push(m[4]);
+  }
+  return paths;
+}
+
+function canonicalFsPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const real = fs.existsSync(resolved) ? fs.realpathSync.native(resolved) : resolved;
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
+
 // ---------------------------------------------------------------------------
 // LP-ARCH-001: Rust Crate Boundary Enforcement
 // ---------------------------------------------------------------------------
 export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
   const addViolation = createReporter(root, violations);
+
+  const workspaceAliases = new Map();
+  const rootCargoToml = path.join(root, "Cargo.toml");
+  if (fs.existsSync(rootCargoToml)) {
+    const wsLines = stripHashCommentsPerLine(fs.readFileSync(rootCargoToml, "utf8")).split(/\r?\n/);
+    let inWsDeps = false;
+    for (const line of wsLines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("[")) {
+        inWsDeps = /^\[workspace\.dependencies\]$/i.test(trimmed.replace(/\s+/g, ""));
+        continue;
+      }
+      if (!inWsDeps || !trimmed) continue;
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const alias = trimmed.slice(0, eqIdx).trim().replace(/^["']|["']$/g, "");
+      const rhs = trimmed.slice(eqIdx + 1);
+      const pkgMatch = /\bpackage\s*=\s*["']([^"']+)["']/.exec(rhs);
+      if (pkgMatch && alias) {
+        workspaceAliases.set(alias, pkgMatch[1]);
+      }
+      for (const rawPath of extractTomlPaths(rhs)) {
+        const resolved = canonicalFsPath(path.resolve(root, rawPath));
+        for (const [crateName, dirName] of Object.entries(CRATE_DIR_MAP)) {
+          if (resolved === canonicalFsPath(path.join(root, "crates", dirName))) {
+            workspaceAliases.set(alias, crateName);
+          }
+        }
+      }
+    }
+  }
+
+  const hasForbiddenCrateDep = (tomlPath, prodSection, forbidden) => {
+    const nameRegex = new RegExp(`\\b${forbidden.replace(/-/g, "[-_]")}\\b`);
+    if (nameRegex.test(prodSection)) return true;
+    for (const [alias, target] of workspaceAliases.entries()) {
+      if (target === forbidden && new RegExp(`\\b${alias.replace(/-/g, "[-_]")}\\b`).test(prodSection)) {
+        return true;
+      }
+    }
+    const crateDir = CRATE_DIR_MAP[forbidden];
+    if (!crateDir) return false;
+    const expectedAbs = canonicalFsPath(path.join(root, "crates", crateDir));
+    for (const rawPath of extractTomlPaths(prodSection)) {
+      const resolved = canonicalFsPath(path.resolve(path.dirname(tomlPath), rawPath));
+      if (resolved === expectedAbs) return true;
+    }
+    return false;
+  };
+
   const pcHelperToml = path.join(root, "crates", "pc-helper", "Cargo.toml");
   if (fs.existsSync(pcHelperToml)) {
-    const text = fs.readFileSync(pcHelperToml, "utf8");
-    const prodSection = text.split("[dev-dependencies]")[0];
-    if (/\blocalpass-vault\b/.test(prodSection)) {
+    const prodSection = extractCargoProductionDepSections(fs.readFileSync(pcHelperToml, "utf8"));
+    if (hasForbiddenCrateDep(pcHelperToml, prodSection, "localpass-vault")) {
       addViolation(
         "LP-ARCH-001",
         pcHelperToml,
@@ -366,10 +861,9 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
 
   const checkForbiddenDeps = (tomlPath, crateLabel, forbiddenDeps, remediation) => {
     if (!fs.existsSync(tomlPath)) return;
-    const text = fs.readFileSync(tomlPath, "utf8");
-    const prodSection = text.split("[dev-dependencies]")[0];
+    const prodSection = extractCargoProductionDepSections(fs.readFileSync(tomlPath, "utf8"));
     for (const forbidden of forbiddenDeps) {
-      if (new RegExp(`\\b${forbidden}\\b`).test(prodSection)) {
+      if (hasForbiddenCrateDep(tomlPath, prodSection, forbidden)) {
         addViolation(
           "LP-ARCH-001",
           tomlPath,
@@ -398,7 +892,7 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
   checkForbiddenDeps(
     path.join(root, "crates", "vault", "Cargo.toml"),
     "localpass-vault",
-    ["localpass-transport", "localpass-core-ffi", "localpass-wasm", "tokio", "mdns-sd"],
+    ["localpass-transport", "localpass-core-ffi", "localpass-wasm", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
     "Keep crates/vault pure sync and dependent only on localpass-core."
   );
 
@@ -412,8 +906,8 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
   checkForbiddenDeps(
     path.join(root, "crates", "pc-helper", "Cargo.toml"),
     "localpass-pc-helper",
-    ["localpass-core-ffi", "localpass-wasm"],
-    "pc-helper must not depend on localpass-core-ffi or localpass-wasm."
+    ["localpass-core-ffi", "localpass-wasm", "localpass-phone-sim"],
+    "pc-helper must not depend on localpass-core-ffi, localpass-wasm, or localpass-phone-sim."
   );
 
   checkForbiddenDeps(
@@ -544,9 +1038,20 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
     if (Object.hasOwn(manifest, "optional_host_permissions")) {
       addViolation("LP-SEC-001", manifestPath, 1, "optional_host_permissions is prohibited.", "Remove optional_host_permissions.");
     }
+    if (Object.hasOwn(manifest, "externally_connectable")) {
+      addViolation("LP-SEC-001", manifestPath, 1, "externally_connectable is prohibited.", "Remove externally_connectable from manifest.json.");
+    }
+    if (Object.hasOwn(manifest, "sandbox") || Object.hasOwn(manifest.content_security_policy ?? {}, "sandbox")) {
+      addViolation("LP-SEC-001", manifestPath, 1, "sandbox pages and sandbox CSP are prohibited.", "Remove sandbox from manifest.json.");
+    }
     if (!Array.isArray(manifest.content_scripts) || manifest.content_scripts.length === 0 ||
-        manifest.content_scripts.some((entry) => !Array.isArray(entry.matches) || entry.matches.length !== 1 ||
-          entry.matches[0] !== "https://*/*" || entry.world === "MAIN")) {
+        manifest.content_scripts.some((entry) => !entry || typeof entry !== "object" ||
+          !Array.isArray(entry.matches) || entry.matches.length !== 1 ||
+          entry.matches[0] !== "https://*/*" ||
+          (entry.world !== undefined && entry.world !== "ISOLATED") ||
+          entry.match_about_blank === true ||
+          entry.match_origin_as_fallback === true ||
+          (Array.isArray(entry.include_globs) && entry.include_globs.length > 0))) {
       addViolation("LP-SEC-001", manifestPath, 1, "Static content scripts must be HTTPS-only and isolated.", "Use only https://*/* in every static content script.");
     }
     const cspPages = manifest.content_security_policy?.extension_pages ?? "";
@@ -580,7 +1085,7 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
     }
   }
 
-  const extFiles = walkFiles(path.join(root, "extension", "src"), [".ts"]);
+  const extFiles = walkFiles(path.join(root, "extension", "src"), EXT_SRC_EXTS);
   const localhostDefinitionPath = path.join(root, "extension", "src", "background-localhost.ts");
   if (fs.existsSync(localhostDefinitionPath)) {
     const definition = stripTsComments(fs.readFileSync(localhostDefinitionPath, "utf8"));
@@ -599,20 +1104,33 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
     }
   }
   const nativeMessagingPattern = {
-    regex: /\b(?:sendNativeMessage|connectNative)\b/,
+    regex: /\b(?:sendNativeMessage|connectNative)\b/g,
     message: "Only the extension background worker may communicate with the native host.",
   };
   const secPatterns = [
-    { regex: /\bnavigator\.clipboard\b/, message: "Clipboard access is prohibited; inject credentials directly into DOM inputs." },
-    { regex: /\bexecCommand\b/, message: "document.execCommand is prohibited; use native HTMLInputElement value setter." },
-    { regex: /\blocalStorage\b/, message: "localStorage is prohibited in extension code." },
-    { regex: /\bsessionStorage\b/, message: "sessionStorage is prohibited in extension code." },
-    { regex: /\bindexedDB\b/, message: "indexedDB is prohibited in extension code." },
-    { regex: /\.innerHTML\s*=/, message: "innerHTML assignment is prohibited; construct DOM nodes via createElement/textContent." },
-    { regex: /\.outerHTML\s*=/, message: "outerHTML assignment is prohibited." },
-    { regex: /\beval\s*\(/, message: "eval() is prohibited in MV3 extension code." },
-    { regex: /\bnew\s+Function\b/, message: "Dynamic code evaluation via new Function is prohibited." },
+    {
+      regex: /\bnavigator\s*\??\.\s*clipboard\b|\bnavigator\s*(?:\?\.\s*)?\[\s*["'`]clipboard["'`]\s*\]|\{[^}]*\bclipboard\b[^}]*\}\s*=\s*(?:(?:globalThis|self|window)\s*\??\.\s*)?navigator\b|\bReflect\s*\.\s*get\s*\([^)]*["'`]clipboard["'`]|\bClipboardItem\b/g,
+      message: "Clipboard access is prohibited; inject credentials directly into DOM inputs.",
+    },
+    { regex: /\bexecCommand\b/g, message: "document.execCommand is prohibited; use native HTMLInputElement value setter." },
+    { regex: /\blocalStorage\b/g, message: "localStorage is prohibited in extension code." },
+    { regex: /\bsessionStorage\b/g, message: "sessionStorage is prohibited in extension code." },
+    { regex: /\bindexedDB\b/g, message: "indexedDB is prohibited in extension code." },
+    {
+      regex: /(?:\?\.\s*|\.\s*)(?:innerHTML|outerHTML)\b|\[\s*["'`]innerHTML["'`]\s*\]|\[\s*["'`]outerHTML["'`]\s*\]|\bReflect\s*\.\s*set\s*\([^)]*["'`](?:innerHTML|outerHTML)["'`]|\b(?:insertAdjacentHTML|setHTMLUnsafe|parseHTMLUnsafe)\b/g,
+      message: "HTML injection (innerHTML/outerHTML/insertAdjacentHTML/setHTMLUnsafe/parseHTMLUnsafe) is prohibited; construct DOM nodes via createElement/textContent.",
+    },
+    {
+      regex: /(?<![.\w$])eval\s*\(|\(\s*0\s*,\s*eval\s*\)|\[\s*["'`]eval["'`]\s*\]|\bReflect\s*\.\s*get\s*\([^)]*["'`]eval["'`]/g,
+      message: "eval() is prohibited in MV3 extension code.",
+    },
+    {
+      regex: /\bnew\s+Function\b|(?<![.\w$])Function\s*\(|\[\s*["'`]Function["'`]\s*\]|\bReflect\s*\.\s*get\s*\([^)]*["'`]Function["'`]/g,
+      message: "Dynamic code evaluation via Function is prohibited.",
+    },
   ];
+  const importTargetPattern = (targetPattern) =>
+    new RegExp(`(?:from\\s+|(?:^|[;}\\n])\\s*import\\s+|\\bimport\\s*\\(\\s*\\(*\\s*)["'\`][^"'\`]*${targetPattern}`, "g");
   const storageBanAllPatterns = [
     { regex: /\bstorage\s*\??\.\s*(?:local|sync|managed|onChanged)\b/g, message: "Persistent/sync chrome.storage areas (local/sync/managed/onChanged) are prohibited." },
     { regex: /\bbrowser\s*\??\.\s*storage\b/g, message: "browser.storage is prohibited in extension code." },
@@ -655,10 +1173,10 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
       }
     }
 
-    scanLines(
+    scanMultiLine(
       addViolation,
       file,
-      text,
+      cleaned,
       secPatterns,
       "LP-SEC-001",
       "Use direct DOM native value setter, chrome.runtime messaging, and createElement/textContent."
@@ -697,48 +1215,63 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
       }
     }
 
-    if (rel.startsWith("extension/src/content")) {
-      scanLines(
+    if (/^extension\/src\/content(?:[/.\-]|$)/.test(rel)) {
+      scanMultiLine(
         addViolation,
         file,
-        text,
+        cleaned,
         [
-          { regex: /from\s+["'][^"']*(background|popup)/, message: "Content scripts must not import background or popup modules." },
-          { regex: /from\s+["'][^"']*(localpass[-_]wasm|wasm-runtime|wasm-loader|shared\/origin|shared\/password-generator)/, message: "Content scripts must not import WASM or core origin/password-generator modules; delegate core decisions to Background." },
+          { regex: importTargetPattern("(?:background|popup)"), message: "Content scripts must not import background or popup modules." },
+          { regex: importTargetPattern("(?:localpass[-_]wasm|wasm-runtime|wasm-loader|shared\\/origin|shared\\/password-generator)"), message: "Content scripts must not import WASM or core origin/password-generator modules; delegate core decisions to Background." },
           nativeMessagingPattern,
-          { regex: /\bchrome\.tabs\b/, message: "Content scripts must not access chrome.tabs; derive tab origin in background." },
+          {
+            regex: /\bchrome\s*\??\.\s*tabs\b|\bchrome\s*(?:\?\.\s*)?\[\s*["'`]tabs["'`]\s*\]|\{[^}]*\btabs\b[^}]*\}\s*=\s*(?:(?:globalThis|self|window)\s*\??\.\s*)?chrome\b|\bReflect\s*\.\s*get\s*\([^)]*["'`]tabs["'`]/g,
+            message: "Content scripts must not access chrome.tabs; derive tab origin in background.",
+          },
         ],
         "LP-ARCH-002",
         "Route requests through background.ts via chrome.runtime.sendMessage."
       );
     }
 
-    if (rel.startsWith("extension/src/background")) {
-      scanLines(
+    if (/^extension\/src\/background(?:[/.\-]|$)/.test(rel)) {
+      scanMultiLine(
         addViolation,
         file,
-        text,
+        cleaned,
         [
-          { regex: /from\s+["'][^"']*(content|popup)/, message: "Background worker must not import content or popup modules." },
-          { regex: /\bdocument\./, message: "Service worker must not reference DOM document." },
-          { regex: /\bwindow\./, message: "Service worker must not reference window." },
+          { regex: importTargetPattern("(?:content|popup)"), message: "Background worker must not import content or popup modules." },
+          { regex: /(?<!\.)\bdocument\s*(?:\??\.|\[)/g, message: "Service worker must not reference DOM document." },
+          { regex: /(?<!\.)\bwindow\s*(?:\??\.|\[)/g, message: "Service worker must not reference window." },
         ],
         "LP-ARCH-002",
         "Keep DOM logic in content.ts and use globalThis/chrome APIs in background."
       );
     }
 
-    if (rel.startsWith("extension/src/popup/")) {
-      scanLines(
+    if (/^extension\/src\/popup(?:[/.\-]|$)/.test(rel)) {
+      scanMultiLine(
         addViolation,
         file,
-        text,
+        cleaned,
         [
-          { regex: /from\s+["'][^"']*content/, message: "Popup scripts must not import content script modules." },
+          { regex: importTargetPattern("(?:content|background)"), message: "Popup scripts must not import content or background modules." },
           nativeMessagingPattern,
         ],
         "LP-ARCH-002",
         "Send structured BackgroundRequest messages to background.ts."
+      );
+    } else if (!/^extension\/src\/(?:content|background)(?:[/.\-]|$)/.test(rel)) {
+      scanMultiLine(
+        addViolation,
+        file,
+        cleaned,
+        [
+          { regex: importTargetPattern("(?:content|background|popup)"), message: "Shared extension modules must not import content, background, or popup context modules." },
+          nativeMessagingPattern,
+        ],
+        "LP-ARCH-002",
+        "Keep shared extension modules context-agnostic and route Native Messaging exclusively through background."
       );
     }
   }
@@ -748,32 +1281,100 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
 // ---------------------------------------------------------------------------
 // LP-SEC-003: Extension Sender Verification
 // ---------------------------------------------------------------------------
+const POPUP_CONTEXT_EXPR_RE =
+  /sender\.id\s*===\s*chrome\.runtime\.id\s*&&\s*(?:sender\.tab\s*===\s*undefined|!sender\.tab)\s*&&\s*sender\.url\s*===\s*chrome\.runtime\.getURL\(\s*["']popup\.html["']\s*\)(?=\s*(?:;|,|\)|\}|$))/;
+
+function maskTsStringLiteralsKeeping(source, keepSet) {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      const start = i;
+      i++;
+      let inner = "";
+      let hasNewline = false;
+      while (i < n) {
+        const c = source[i++];
+        if (c === "\n" || c === "\r") hasNewline = true;
+        if (c === "\\" && i < n) {
+          inner += c + source[i++];
+        } else if (c === quote) {
+          break;
+        } else {
+          inner += c;
+        }
+      }
+      if (quote !== "`" && !hasNewline && keepSet.has(inner)) {
+        out += source.slice(start, i);
+      } else {
+        out += quote + inner.replace(/[^\r\n]/g, " ") + quote;
+      }
+      continue;
+    }
+    out += source[i++];
+  }
+  return out;
+}
+
+const SENDER_AUTH_KEEP_LITERALS = new Set(["popup.html", "LOCALPASS_SET_PREFERENCES", "FORBIDDEN_SENDER"]);
+
 export function checkExtensionSenderAuth(root = DEFAULT_ROOT, violations = []) {
   const addViolation = createReporter(root, violations);
   const backgroundAdapterPath = path.join(root, "extension", "src", "background.ts");
   const backgroundControllerPath = path.join(root, "extension", "src", "background-core.ts");
+  const backgroundSavePath = path.join(root, "extension", "src", "background-save.ts");
+
   if (!fs.existsSync(backgroundAdapterPath)) {
     addViolation("LP-SEC-003", backgroundAdapterPath, 1, "Missing extension background adapter.",
       "Keep extension/src/background.ts with verified popup context checks.");
   } else {
-    const backgroundAdapter = fs.readFileSync(backgroundAdapterPath, "utf8");
-    if (!/sender\.id === chrome\.runtime\.id/.test(backgroundAdapter) ||
-        !/sender\.tab === undefined/.test(backgroundAdapter) ||
-        !/sender\.url === chrome\.runtime\.getURL\("popup\.html"\)/.test(backgroundAdapter)) {
+    const backgroundAdapter = maskTsStringLiteralsKeeping(
+      stripTsComments(fs.readFileSync(backgroundAdapterPath, "utf8")),
+      SENDER_AUTH_KEEP_LITERALS
+    );
+    const popupVarMatch = new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${POPUP_CONTEXT_EXPR_RE.source}`).exec(backgroundAdapter);
+    const popupIdent = popupVarMatch?.[1];
+    const hasPopupContextBinding =
+      new RegExp(`\\bisPopupContext\\s*:\\s*${POPUP_CONTEXT_EXPR_RE.source}`).test(backgroundAdapter) ||
+      (popupIdent && new RegExp(`\\bisPopupContext\\s*:\\s*${popupIdent}\\b(?=\\s*(?:,|\\}|$))`).test(backgroundAdapter));
+    const hasSetPrefsGate =
+      new RegExp(`LOCALPASS_SET_PREFERENCES["']\\s*&&\\s*(?:${popupIdent ? `${popupIdent}\\b|` : ""}${POPUP_CONTEXT_EXPR_RE.source})(?=\\s*\\))`).test(backgroundAdapter);
+    if (!POPUP_CONTEXT_EXPR_RE.test(backgroundAdapter) || !hasPopupContextBinding || !hasSetPrefsGate) {
       addViolation("LP-SEC-003", backgroundAdapterPath, 1, "Missing verified popup context.",
-        "Verify the extension ID, absence of a tab, and exact popup URL.");
+        "Verify the extension ID, absence of a tab, and exact popup URL with && for both isPopupContext and LOCALPASS_SET_PREFERENCES.");
     }
   }
   if (!fs.existsSync(backgroundControllerPath)) {
     addViolation("LP-SEC-003", backgroundControllerPath, 1, "Missing extension background controller.",
       "Keep extension/src/background-core.ts with sender authorization checks.");
   } else {
-    const backgroundController = fs.readFileSync(backgroundControllerPath, "utf8");
-    if (!/sender\.isPopupContext !== true/.test(backgroundController) ||
-        !/sender\.tab\?\.id == null/.test(backgroundController) ||
-        !/FORBIDDEN_SENDER/.test(backgroundController)) {
+    const backgroundController = maskTsStringLiteralsKeeping(
+      stripTsComments(fs.readFileSync(backgroundControllerPath, "utf8")),
+      SENDER_AUTH_KEEP_LITERALS
+    );
+    if (!/sender\.isPopupContext\s*!==\s*true/.test(backgroundController) ||
+        !/sender\.tab\?\.id\s*==\s*null/.test(backgroundController) ||
+        !/\bFORBIDDEN_SENDER\b/.test(backgroundController)) {
       addViolation("LP-SEC-003", backgroundControllerPath, 1, "Missing sender authorization.",
         "Authorize the sender before dispatching extension commands.");
+    }
+  }
+  if (!fs.existsSync(backgroundSavePath)) {
+    addViolation("LP-SEC-003", backgroundSavePath, 1, "Missing extension save broker.",
+      "Keep extension/src/background-save.ts with verified popup context checks.");
+  } else {
+    const backgroundSave = maskTsStringLiteralsKeeping(
+      stripTsComments(fs.readFileSync(backgroundSavePath, "utf8")),
+      SENDER_AUTH_KEEP_LITERALS
+    );
+    const savePopupVar = new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${POPUP_CONTEXT_EXPR_RE.source}`).exec(backgroundSave);
+    const savePopupIdent = savePopupVar?.[1];
+    if (!savePopupIdent || !new RegExp(`\\bif\\s*\\(\\s*!${savePopupIdent}\\s*\\)\\s*return\\b`).test(backgroundSave)) {
+      addViolation("LP-SEC-003", backgroundSavePath, 1, "Missing verified popup sender gate in SaveBroker.",
+        "Enforce verified popup sender check (id, !sender.tab, popup.html URL) before privileged save commands.");
     }
   }
   return violations;
@@ -784,22 +1385,95 @@ export function checkExtensionSenderAuth(root = DEFAULT_ROOT, violations = []) {
 // ---------------------------------------------------------------------------
 function maskKotlinLiterals(code) {
   const chars = code.split("");
+  const n = code.length;
+  const blank = (idx) => {
+    if (chars[idx] !== "\n" && chars[idx] !== "\r") chars[idx] = " ";
+  };
+  const stack = [];
   let i = 0;
-  while (i < code.length) {
-    const quote = code[i];
-    if (quote !== '"' && quote !== "'") { i++; continue; }
-    const raw = quote === '"' && code.slice(i, i + 3) === '"""';
-    const start = i;
-    i += raw ? 3 : 1;
-    while (i < code.length) {
-      if (raw && code.slice(i, i + 3) === '"""') { i += 3; break; }
-      if (!raw && code[i] === "\\") { i += 2; continue; }
-      if (!raw && code[i] === quote) { i++; break; }
-      i++;
+  while (i < n) {
+    const top = stack[stack.length - 1];
+    if (top && top.braceDepth === 0) {
+      if (top.raw) {
+        if (code[i] === '"' && code[i + 1] === '"' && code[i + 2] === '"') {
+          let run = 3;
+          while (code[i + run] === '"') run++;
+          for (let k = 0; k < run; k++) blank(i + k);
+          i += run;
+          stack.pop();
+          continue;
+        }
+        if (code[i] === "$" && code[i + 1] === "{") {
+          blank(i);
+          blank(i + 1);
+          i += 2;
+          top.braceDepth = 1;
+          continue;
+        }
+        blank(i++);
+        continue;
+      } else {
+        if (code[i] === "\\" && i + 1 < n) {
+          blank(i);
+          blank(i + 1);
+          i += 2;
+          continue;
+        }
+        if (code[i] === '"') {
+          blank(i++);
+          stack.pop();
+          continue;
+        }
+        if (code[i] === "$" && code[i + 1] === "{") {
+          blank(i);
+          blank(i + 1);
+          i += 2;
+          top.braceDepth = 1;
+          continue;
+        }
+        blank(i++);
+        continue;
+      }
     }
-    for (let j = start; j < Math.min(i, code.length); j++) {
-      if (code[j] !== "\n" && code[j] !== "\r") chars[j] = " ";
+
+    if (code[i] === '"' && code[i + 1] === '"' && code[i + 2] === '"') {
+      blank(i);
+      blank(i + 1);
+      blank(i + 2);
+      i += 3;
+      stack.push({ raw: true, braceDepth: 0 });
+      continue;
     }
+    if (code[i] === '"') {
+      blank(i++);
+      stack.push({ raw: false, braceDepth: 0 });
+      continue;
+    }
+    if (code[i] === "'") {
+      blank(i++);
+      while (i < n) {
+        const c = code[i];
+        blank(i++);
+        if (c === "\\" && i < n) {
+          blank(i++);
+        } else if (c === "'") {
+          break;
+        }
+      }
+      continue;
+    }
+    if (top) {
+      if (code[i] === "{") {
+        top.braceDepth++;
+      } else if (code[i] === "}") {
+        top.braceDepth--;
+        if (top.braceDepth === 0) {
+          blank(i++);
+          continue;
+        }
+      }
+    }
+    i++;
   }
   return chars.join("");
 }
@@ -972,7 +1646,17 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
     );
   } else {
     const xml = fs.readFileSync(manifestPath, "utf8");
-    if (!/android:allowBackup="false"/.test(xml)) {
+    const cleanXml = stripXmlComments(xml);
+    const appTagMatch = /<application(?=\s|>)([^>]*)>/s.exec(cleanXml);
+    const appAttrs = {};
+    if (appTagMatch) {
+      const attrRegex = /([A-Za-z0-9_.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      let attrMatch;
+      while ((attrMatch = attrRegex.exec(appTagMatch[1] ?? "")) !== null) {
+        appAttrs[attrMatch[1]] = attrMatch[2] ?? attrMatch[3] ?? "";
+      }
+    }
+    if (!appTagMatch || appAttrs["android:allowBackup"] !== "false") {
       addViolation(
         "LP-SEC-002",
         manifestPath,
@@ -981,7 +1665,7 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
         'Set android:allowBackup="false" on <application> to prevent cloud backup of vault/keys.'
       );
     }
-    if (!/android:dataExtractionRules="@xml\/data_extraction_rules"/.test(xml)) {
+    if (!appTagMatch || appAttrs["android:dataExtractionRules"] !== "@xml/data_extraction_rules") {
       addViolation(
         "LP-SEC-002",
         manifestPath,
@@ -990,7 +1674,7 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
         "Reference @xml/data_extraction_rules to block cloud/D2D extraction."
       );
     }
-    if (!/android:fullBackupContent="@xml\/backup_rules"/.test(xml)) {
+    if (!appTagMatch || appAttrs["android:fullBackupContent"] !== "@xml/backup_rules") {
       addViolation(
         "LP-SEC-002",
         manifestPath,
@@ -1000,7 +1684,7 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
       );
     }
 
-    const activities = parseManifestActivities(xml);
+    const activities = parseManifestActivities(cleanXml);
     let mainActivityCount = 0;
     for (const activity of activities) {
       const label = activity.name ?? "<unnamed>";
@@ -1058,26 +1742,33 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
     );
   } else {
     const kt = fs.readFileSync(keystorePath, "utf8");
-    if (!/AUTH_BIOMETRIC_STRONG/.test(kt)) {
-      addViolation(
-        "LP-SEC-002",
-        keystorePath,
-        1,
-        "Device KEK must require Class 3 strong biometrics (AUTH_BIOMETRIC_STRONG).",
-        "Specify KeyProperties.AUTH_BIOMETRIC_STRONG in setUserAuthenticationParameters."
-      );
-    }
-    if (!/setUserAuthenticationParameters\s*\(\s*0\s*,/.test(kt)) {
-      addViolation(
-        "LP-SEC-002",
-        keystorePath,
-        1,
-        "Device KEK must enforce timeout = 0 (per-operation biometric authorization).",
-        "Pass 0 as the timeout parameter to setUserAuthenticationParameters(0, ...)."
-      );
-    }
     const keystoreCode = stripKotlinComments(kt);
-    if (!/SECURITY_LEVEL_STRONGBOX/.test(keystoreCode) || !/isInsideSecureHardware/.test(keystoreCode)) {
+    const keystoreNoStrings = maskKotlinLiterals(keystoreCode);
+    const authParamMatches = [...keystoreNoStrings.matchAll(/setUserAuthenticationParameters\s*\(([^)]*)\)/g)];
+    const validAuthParams =
+      authParamMatches.length > 0 &&
+      authParamMatches.every((m) => /^0\s*,\s*(?:KeyProperties\s*\.\s*)?AUTH_BIOMETRIC_STRONG$/.test(m[1].trim()));
+    if (!validAuthParams || /\bAUTH_DEVICE_CREDENTIAL\b/.test(keystoreNoStrings)) {
+      addViolation(
+        "LP-SEC-002",
+        keystorePath,
+        1,
+        "Device KEK must require Class 3 strong biometrics (AUTH_BIOMETRIC_STRONG) with timeout = 0.",
+        "Specify setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG) and never AUTH_DEVICE_CREDENTIAL."
+      );
+    }
+    for (const durMatch of keystoreNoStrings.matchAll(/setUserAuthenticationValidityDurationSeconds\s*\(([^)]*)\)/g)) {
+      if (durMatch[1].trim() !== "-1") {
+        addViolation(
+          "LP-SEC-002",
+          keystorePath,
+          lineNumberAt(keystoreNoStrings, durMatch.index ?? 0),
+          "Legacy API < 30 setUserAuthenticationValidityDurationSeconds must be -1 (per-operation auth).",
+          "Pass -1 to setUserAuthenticationValidityDurationSeconds(-1)."
+        );
+      }
+    }
+    if (!/\bSECURITY_LEVEL_STRONGBOX\b/.test(keystoreNoStrings) || !/\bisInsideSecureHardware\b/.test(keystoreNoStrings)) {
       addViolation(
         "LP-SEC-002",
         keystorePath,
@@ -1086,25 +1777,15 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
         "Enforce hardware-backed KeyInfo checks in KeystoreManager.kt."
       );
     }
-    const strongBoxStart = /fun\s+isStrongBoxBacked\s*\([^)]*\)\s*:\s*Boolean\s*\{/.exec(keystoreCode);
-    if (strongBoxStart) {
-      let depth = 1;
-      let idx = strongBoxStart.index + strongBoxStart[0].length;
-      while (idx < keystoreCode.length && depth > 0) {
-        if (keystoreCode[idx] === "{") depth++;
-        else if (keystoreCode[idx] === "}") depth--;
-        idx++;
-      }
-      const strongBoxBody = keystoreCode.slice(strongBoxStart.index, idx);
-      if (/isInsideSecureHardware/.test(strongBoxBody)) {
-        addViolation(
-          "LP-SEC-002",
-          keystorePath,
-          1,
-          "KeystoreManager.isStrongBoxBacked() must not fall back to isInsideSecureHardware on API 29-30.",
-          "Return false on API < 31 in isStrongBoxBacked()."
-        );
-      }
+    const strongBoxBody = extractKotlinFunctionBody(keystoreCode, /fun\s+isStrongBoxBacked\s*\([^)]*\)/);
+    if (!strongBoxBody.trim() || /\bisInsideSecureHardware\b/.test(maskKotlinLiterals(strongBoxBody))) {
+      addViolation(
+        "LP-SEC-002",
+        keystorePath,
+        1,
+        "KeystoreManager.isStrongBoxBacked() must exist and must not fall back to isInsideSecureHardware on API 29-30.",
+        "Return false on API < 31 in isStrongBoxBacked()."
+      );
     }
   }
 
@@ -1128,8 +1809,8 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
     }
   }
   for (const ktFile of [
-    ...walkFiles(path.join(androidAppDirRoot, "src", "main"), [".kt"]),
-    ...walkFiles(path.join(androidAppDirRoot, "src", "test"), [".kt"]),
+    ...walkFiles(path.join(androidAppDirRoot, "src", "main"), ANDROID_SRC_EXTS),
+    ...walkFiles(path.join(androidAppDirRoot, "src", "test"), ANDROID_SRC_EXTS),
   ]) {
     scanLines(
       addViolation,
@@ -1278,15 +1959,23 @@ export function checkAndroidInvariants(root = DEFAULT_ROOT, violations = [], opt
     );
   } else {
     const pairing = fs.readFileSync(pairingPath, "utf8");
-    if (!pairing.includes('"pairing_store.enc"') || !/wrapper\.protect\(plaintext\)/.test(pairing) ||
-        /\blegacyFile\.write(?:Text|Bytes)\(/.test(pairing)) {
+    const pairingCode = stripKotlinComments(pairing);
+    const pairingNoStrings = maskKotlinLiterals(pairingCode);
+    const hasPlaintextWrite =
+      /\blegacyFile\s*\.\s*(?:write\w*|append\w*|outputStream|bufferedWriter|printWriter|writer|copyTo)\s*\(/.test(pairingNoStrings) ||
+      /\bFile(?:OutputStream|Writer)\s*\(\s*legacyFile\b/.test(pairingNoStrings) ||
+      /\bFiles\s*\.\s*(?:write\w*|newOutputStream|newBufferedWriter|copy|move)\s*\([^)]*\blegacyFile\b/.test(pairingNoStrings) ||
+      /\.\s*write(?:Bytes|Text)?\s*\(\s*plaintext\b/.test(pairingNoStrings);
+    if (!pairingCode.includes('"pairing_store.enc"') ||
+        !/\bwrapper\s*\.\s*protect\s*\(\s*plaintext\s*\)/.test(pairingNoStrings) ||
+        hasPlaintextWrite) {
       addViolation("LP-SEC-002", pairingPath, 1, "Pairing store must be encrypted before writing.",
         "Write only the protected pairing data and read the plaintext format solely for migration.");
     }
     scanLines(
       addViolation,
       pairingPath,
-      stripKotlinComments(pairing),
+      pairingCode,
       sharedPrefsPattern,
       "LP-SEC-002",
       "Persist pairing and save policy only via encrypted pairing_store.enc, never SharedPreferences."
@@ -1347,7 +2036,7 @@ function scanTapjackingSurfaces(addViolation, androidAppDir) {
     { regex: /\bandroid\.content\.Context\b/, message: "ViewModels must not reference Context." },
     { regex: /\bBiometricPrompt\b/, message: "ViewModels must not use BiometricPrompt directly; use BiometricAuthenticator." },
   ];
-  for (const ktFile of walkFiles(androidAppDir, [".kt"])) {
+  for (const ktFile of walkFiles(androidAppDir, ANDROID_SRC_EXTS)) {
     const rel = path.relative(androidAppDir, ktFile).replace(/\\/g, "/");
     const code = stripKotlinComments(fs.readFileSync(ktFile, "utf8"));
     if (rel !== "ui/SecureAlertDialog.kt") {
@@ -1368,18 +2057,18 @@ function scanTapjackingSurfaces(addViolation, androidAppDir) {
 // ---------------------------------------------------------------------------
 export function checkAntiSlopRules(root = DEFAULT_ROOT, violations = []) {
   const addViolation = createReporter(root, violations);
-  const extFiles = walkFiles(path.join(root, "extension", "src"), [".ts"]);
+  const extFiles = walkFiles(path.join(root, "extension", "src"), EXT_SRC_EXTS);
   for (const file of extFiles) {
     const rel = path.relative(root, file).replace(/\\/g, "/");
     if (rel === "extension/src/shared/timers.ts") continue;
-    const text = fs.readFileSync(file, "utf8");
-    scanLines(
+    const cleaned = stripTsComments(fs.readFileSync(file, "utf8"));
+    scanMultiLine(
       addViolation,
       file,
-      text,
+      cleaned,
       [
-        { regex: /\b(?:window\.|globalThis\.)?setTimeout\s*\(/, message: "Direct setTimeout() is prohibited outside shared/timers.ts." },
-        { regex: /\b(?:window\.|globalThis\.)?setInterval\s*\(/, message: "Direct setInterval() is prohibited outside shared/timers.ts." },
+        { regex: /\bsetTimeout\b/g, message: "Direct setTimeout() is prohibited outside shared/timers.ts." },
+        { regex: /\bsetInterval\b/g, message: "Direct setInterval() is prohibited outside shared/timers.ts." },
       ],
       "LP-SLOP-001",
       "Use event-driven promises or UI-only helpers in extension/src/shared/timers.ts."
@@ -1391,62 +2080,94 @@ export function checkAntiSlopRules(root = DEFAULT_ROOT, violations = []) {
     return rel.includes("/src/") && !rel.startsWith("crates/e2e-tests/");
   });
 
+  const allowedAllowUnsafeFiles = new Set([
+    "crates/pc-helper/src/keystore.rs",
+    "crates/mobile-ffi/src/lib.rs",
+    "crates/mobile-ffi/src/error.rs",
+    "crates/extension-wasm/src/lib.rs",
+  ]);
+
   for (const file of rustProdFiles) {
     const rel = path.relative(root, file).replace(/\\/g, "/");
-    const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
+    const prodNoComments = stripRustComments(stripRustTestSection(fs.readFileSync(file, "utf8")));
 
-    scanLines(
+    scanMultiLine(
       addViolation,
       file,
-      prod,
+      prodNoComments,
       [
-        { regex: /\bstd::thread::sleep\b/, message: "Blocking std::thread::sleep in production Rust code is prohibited." },
-        { regex: /\btodo!\s*\(/, message: "Unfinished todo!() macro is prohibited in production code." },
-        { regex: /\bunimplemented!\s*\(/, message: "unimplemented!() macro is prohibited in production code." },
-        { regex: /\bdbg!\s*\(/, message: "dbg!() macro is prohibited in production code." },
+        { regex: /\b(?:std\s*::\s*)?thread\s*::\s*sleep(?:_ms)?\b/g, message: "Blocking std::thread::sleep in production Rust code is prohibited." },
+        { regex: /\buse\s+std\s*::\s*thread\s*::\s*\{[^}]*\bsleep\b/g, message: "Importing std::thread::sleep in production Rust code is prohibited." },
+        { regex: /\btodo\s*!\s*[(\[{]/g, message: "Unfinished todo!() macro is prohibited in production code." },
+        { regex: /\bunimplemented\s*!\s*[(\[{]/g, message: "unimplemented!() macro is prohibited in production code." },
+        { regex: /\bdbg\s*!\s*[(\[{]/g, message: "dbg!() macro is prohibited in production code." },
       ],
       "LP-SLOP-001",
       "Replace blocking sleeps/debug macros with async channels, proper error returns, or tracing::debug!."
     );
 
-    const isCliEntrypoint =
-      rel.endsWith("/main.rs") ||
+    const isCodegenOrPhoneSimCli =
+      (rel.startsWith("crates/phone-sim/") && rel.endsWith("/main.rs")) ||
       rel.endsWith("/bin/uniffi_bindgen.rs") ||
       rel.endsWith("/bin/export_ts_types.rs") ||
       rel.endsWith("/bin/wasm_bindgen_cli.rs");
-    if (!isCliEntrypoint && (rel.startsWith("crates/pc-helper/") || rel.startsWith("crates/localpass-core/") || rel.startsWith("crates/localpass-transport/") || rel.startsWith("crates/vault/") || rel.startsWith("crates/mobile-ffi/") || rel.startsWith("crates/extension-wasm/"))) {
-      scanLines(
+    if (!isCodegenOrPhoneSimCli && (rel.startsWith("crates/pc-helper/") || rel.startsWith("crates/localpass-core/") || rel.startsWith("crates/localpass-transport/") || rel.startsWith("crates/vault/") || rel.startsWith("crates/mobile-ffi/") || rel.startsWith("crates/extension-wasm/"))) {
+      scanMultiLine(
         addViolation,
         file,
-        prod,
+        prodNoComments,
         [
-          { regex: /\bprintln!\s*\(/, message: "println!() in non-entrypoint crate modules risks corrupting Native Messaging stdout framing." },
-          { regex: /\bprint!\s*\(/, message: "print!() in non-entrypoint crate modules risks corrupting Native Messaging stdout framing." },
+          { regex: /\bprintln\s*!\s*[(\[{]/g, message: "println!() in production crate modules (including pc-helper/src/main.rs) risks corrupting Native Messaging stdout framing." },
+          { regex: /\bprint\s*!\s*[(\[{]/g, message: "print!() in production crate modules (including pc-helper/src/main.rs) risks corrupting Native Messaging stdout framing." },
         ],
         "LP-SLOP-001",
         "Use tracing::* (stderr) or explicit Write targets instead of stdout println!/print!."
       );
     }
 
-    if (rel.startsWith("crates/mobile-ffi/src/") || rel.startsWith("crates/extension-wasm/src/")) {
-      scanLines(
+    if (rel !== "crates/pc-helper/src/keystore.rs") {
+      scanMultiLine(
         addViolation,
         file,
-        prod,
+        prodNoComments,
         [
-          { regex: /\bunsafe\s*\{/, message: "Hand-written unsafe blocks are prohibited in FFI/WASM bridge crates." },
-          { regex: /\bunsafe\s+(?:fn|impl|trait)\b/, message: "Hand-written unsafe fn/impl/trait declarations are prohibited in FFI/WASM bridge crates." },
+          { regex: /\bunsafe\s*\{/g, message: "Hand-written unsafe blocks are prohibited outside audited DPAPI FFI in crates/pc-helper/src/keystore.rs." },
+          { regex: /\bunsafe\s+(?:fn|impl|trait|extern)\b|\bunsafe\s*\(/g, message: "Hand-written unsafe fn/impl/trait/extern/attribute declarations are prohibited in production Rust crates." },
         ],
         "LP-SLOP-001",
-        "Keep FFI/WASM crates free of hand-written unsafe; rely solely on audited UniFFI/wasm-bindgen proc-macro scaffolding."
+        "Keep production Rust crates free of hand-written unsafe; rely solely on audited DPAPI FFI and proc-macro bridges."
+      );
+    } else {
+      const keystoreUnsafeBlocks = prodNoComments.match(/\bunsafe\s*\{/g) ?? [];
+      if (keystoreUnsafeBlocks.length > 4 || /\bunsafe\s+(?:fn|impl|trait|extern)\b|\bunsafe\s*\(/.test(prodNoComments)) {
+        addViolation(
+          "LP-SLOP-001",
+          file,
+          1,
+          "crates/pc-helper/src/keystore.rs exceeded the 4 audited DPAPI unsafe { ... } blocks.",
+          "Keep unsafe in keystore.rs strictly bounded to the 4 audited DPAPI FFI blocks."
+        );
+      }
+    }
+
+    if (!allowedAllowUnsafeFiles.has(rel)) {
+      scanMultiLine(
+        addViolation,
+        file,
+        prodNoComments,
+        [
+          { regex: /\b(?:allow|expect)\s*\([^)]*\bunsafe_code\b[^)]*\)/g, message: "#[allow(unsafe_code)] / #[expect(unsafe_code)] is prohibited outside the 4 audited FFI/WASM/DPAPI sites." },
+        ],
+        "LP-SLOP-001",
+        "Keep workspace unsafe_code = \"deny\" intact without #[allow(unsafe_code)] or #[expect(unsafe_code)]."
       );
     }
   }
 
   const allProdFiles = [
     ...rustProdFiles,
-    ...walkFiles(path.join(root, "extension", "src"), [".ts"]),
-    ...walkFiles(path.join(root, "android", "app", "src", "main"), [".kt"]),
+    ...walkFiles(path.join(root, "extension", "src"), EXT_SRC_EXTS),
+    ...walkFiles(path.join(root, "android", "app", "src", "main"), ANDROID_SRC_EXTS),
   ];
 
   for (const file of allProdFiles) {
@@ -1507,8 +2228,8 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
   const specPath = path.join(root, "spec", "protocol.md");
   const specText = fs.existsSync(specPath) ? fs.readFileSync(specPath, "utf8") : "";
   const rustCoreDir = path.join(root, "crates", "localpass-core", "src");
-  const rustCoreText = readDirAll(rustCoreDir, [".rs"], stripRustTestSection);
-  const rustVaultText = readDirAll(path.join(root, "crates", "vault", "src"), [".rs"], stripRustTestSection);
+  const rustCoreText = readDirAll(rustCoreDir, [".rs"], (s) => stripRustComments(stripRustTestSection(s)));
+  const rustVaultText = readDirAll(path.join(root, "crates", "vault", "src"), [".rs"], (s) => stripRustComments(stripRustTestSection(s)));
   const rustAllText = [rustCoreText, rustVaultText].join("\n");
   const mobileFfiTomlPath = path.join(root, "crates", "mobile-ffi", "Cargo.toml");
   const androidAppJavaDir = path.join(root, "android", "app", "src", "main", "java", "com", "localpass", "app");
@@ -1535,7 +2256,7 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
   if (!fs.existsSync(mobileFfiTomlPath)) {
     addViolation("LP-SPEC-001", mobileFfiTomlPath, 1, "Missing crates/mobile-ffi/Cargo.toml for Android UniFFI single-source-of-truth.", "Provide crates/mobile-ffi bridging localpass-core and localpass-vault.");
   } else {
-    const ffiToml = fs.readFileSync(mobileFfiTomlPath, "utf8");
+    const ffiToml = extractCargoProductionDepSections(fs.readFileSync(mobileFfiTomlPath, "utf8"));
     if (!/\blocalpass-core\b/.test(ffiToml) || !/\blocalpass-vault\b/.test(ffiToml)) {
       addViolation("LP-SPEC-001", mobileFfiTomlPath, 1, "crates/mobile-ffi/Cargo.toml must depend on localpass-core and localpass-vault.", "Bind mobile-ffi to localpass-core and localpass-vault.");
     }
@@ -1549,7 +2270,7 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
   if (!fs.existsSync(extWasmTomlPath)) {
     addViolation("LP-SPEC-001", extWasmTomlPath, 1, "Missing crates/extension-wasm/Cargo.toml for Extension WASM single-source-of-truth.", "Provide crates/extension-wasm depending on localpass-core.");
   } else {
-    const wasmToml = fs.readFileSync(extWasmTomlPath, "utf8");
+    const wasmToml = extractCargoProductionDepSections(fs.readFileSync(extWasmTomlPath, "utf8"));
     if (!/\blocalpass-core\b/.test(wasmToml)) {
       addViolation("LP-SPEC-001", extWasmTomlPath, 1, "crates/extension-wasm/Cargo.toml must depend on localpass-core.", "Bind localpass-wasm to localpass-core.");
     }
@@ -1557,7 +2278,7 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
 
   const extOriginPath = path.join(root, "extension", "src", "shared", "origin.ts");
   if (fs.existsSync(extOriginPath)) {
-    const extOrigin = fs.readFileSync(extOriginPath, "utf8");
+    const extOrigin = stripTsComments(fs.readFileSync(extOriginPath, "utf8"));
     if (!/wasm-runtime/.test(extOrigin) || /\bDEV_LOCALHOST_HOSTS\b/.test(extOrigin)) {
       addViolation("LP-SPEC-001", extOriginPath, 1, "extension/src/shared/origin.ts must delegate to localpass-wasm without manual origin/PSL logic.", "Delegate origin validation to getWasmBindings() in wasm-runtime.ts.");
     }
@@ -1565,7 +2286,7 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
 
   const extPwGenPath = path.join(root, "extension", "src", "shared", "password-generator.ts");
   if (fs.existsSync(extPwGenPath)) {
-    const extPwGen = fs.readFileSync(extPwGenPath, "utf8");
+    const extPwGen = stripTsComments(fs.readFileSync(extPwGenPath, "utf8"));
     if (!/wasm-runtime/.test(extPwGen) || /\bcountFromCounts\b/.test(extPwGen)) {
       addViolation("LP-SPEC-001", extPwGenPath, 1, "extension/src/shared/password-generator.ts must delegate to localpass-wasm without manual BigInt/CSPRNG logic.", "Delegate password policy and generation to getWasmBindings() in wasm-runtime.ts.");
     }
@@ -1593,7 +2314,7 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
 
   const extProtoPath = path.join(root, "extension", "src", "shared", "protocol.ts");
   if (fs.existsSync(extProtoPath)) {
-    const protoText = fs.readFileSync(extProtoPath, "utf8");
+    const protoText = stripTsComments(fs.readFileSync(extProtoPath, "utf8"));
     if (!/\.\/generated\/native-protocol\.js/.test(protoText) || /\bexport\s+(?:type|interface)\s+(?:NativeCommand|NativeResponse|FillAction|FillStatus)\b/.test(protoText)) {
       addViolation("LP-SPEC-001", extProtoPath, 1, "extension/src/shared/protocol.ts must re-export Native Messaging types from ./generated/native-protocol.js without manual duplicates.", "Re-export from ./generated/native-protocol.js.");
     }
@@ -1601,7 +2322,7 @@ export function checkSpecSync(root = DEFAULT_ROOT, violations = []) {
 
   const extSaveProtoPath = path.join(root, "extension", "src", "shared", "save-protocol.ts");
   if (fs.existsSync(extSaveProtoPath)) {
-    const saveProtoText = fs.readFileSync(extSaveProtoPath, "utf8");
+    const saveProtoText = stripTsComments(fs.readFileSync(extSaveProtoPath, "utf8"));
     if (!/\.\/generated\/native-protocol\.js/.test(saveProtoText) || /\bexport\s+type\s+(?:SaveMode|SaveStatus)\b/.test(saveProtoText)) {
       addViolation("LP-SPEC-001", extSaveProtoPath, 1, "extension/src/shared/save-protocol.ts must re-export SaveMode/SaveStatus from ./generated/native-protocol.js without manual duplicates.", "Re-export from ./generated/native-protocol.js.");
     }
@@ -1867,6 +2588,10 @@ function stripHashCommentsPerLine(text) {
       let inDouble = false;
       for (let i = 0; i < line.length; i++) {
         const ch = line[i];
+        if (ch === "\\" && inDouble && i + 1 < line.length) {
+          i++;
+          continue;
+        }
         if (ch === "'" && !inDouble) inSingle = !inSingle;
         else if (ch === '"' && !inSingle) inDouble = !inDouble;
         else if (ch === "#" && !inSingle && !inDouble) return line.slice(0, i);
@@ -2541,84 +3266,104 @@ export function checkCsprngAndTestRngGuardrails(root = DEFAULT_ROOT, violations 
     "Use OS-seeded java.security.SecureRandom for production randomness and never import or reference java.util.Random, kotlin.random.Random, or test RNG hooks in android/app/src/main/.";
 
   const extSrcDir = path.join(root, "extension", "src");
-  const extFiles = walkFiles(extSrcDir, [".ts"]);
+  const extFiles = walkFiles(extSrcDir, EXT_SRC_EXTS);
   const tsPatterns = [
     {
-      regex: /\bMath\s*\.\s*random\b/,
+      regex: /\bMath\s*\??\.\s*random\b/g,
       message: "Non-cryptographic Math.random is prohibited in production extension code.",
     },
     {
-      regex: /\bMath\s*\[\s*["'`]random["'`]\s*\]/,
+      regex: /\bMath\s*(?:\?\.\s*)?\[\s*["'`]random["'`]\s*\]/g,
       message: "Bracket-indexed Math['random'] is prohibited in production extension code.",
     },
     {
-      regex: /\{[^}]*\brandom\b[^}]*\}\s*=\s*(?:(?:globalThis|window)\s*\.\s*)?Math\b/,
+      regex: /\{[^}]*\brandom\b[^}]*\}\s*=\s*(?:(?:globalThis|self|window)\s*\??\.\s*)?Math\b/g,
       message: "Destructuring/aliasing Math.random is prohibited in production extension code.",
     },
     {
-      regex: /\bReflect\.get\s*\(\s*(?:(?:globalThis|window)\s*\.\s*)?Math\s*,\s*["'`]random["'`]\s*\)/,
+      regex: /\bReflect\s*\.\s*get\s*\(\s*(?:(?:globalThis|self|window)\s*\??\.\s*)?Math\s*,\s*["'`]random["'`]\s*\)/g,
       message: "Reflect.get(Math, 'random') is prohibited in production extension code.",
     },
     {
-      regex: /\b(?:TestRng|DeterministicRng|setTestRng|withTestRng)\b/,
+      regex: /\b(?:TestRng|DeterministicRng|setTestRng|withTestRng)\b/g,
       message: "Deterministic test RNG hooks are prohibited in production extension code.",
     },
     {
-      regex: /["'][^"']*test-rng[^"']*["']|\btest-rng\b/,
+      regex: /["'][^"']*test-rng[^"']*["']|\btest-rng\b/g,
       message: "Test RNG module references ('test-rng') are prohibited in production extension code.",
     },
     {
-      regex: /(?:import|export)\b[^;\r\n]*\bfrom\s+["'][^"']*(?:^|[/.])(?:tests|src\/test)(?:\/|["'])/,
+      regex: /(?:import|export)\b[^;\r\n]*\bfrom\s+["'][^"']*(?:^|[/.])(?:tests|src\/test)(?:\/|["'])/g,
       message: "Production extension code must not import or re-export from tests/ or src/test/.",
     },
     {
-      regex: /\b(?:import|require)\s*\(\s*["'][^"']*(?:^|[/.])(?:tests|src\/test)(?:\/|["'])\s*\)/,
+      regex: /\b(?:import|require)\s*\(\s*["'][^"']*(?:^|[/.])(?:tests|src\/test)(?:\/|["'])\s*\)/g,
       message: "Production extension code must not dynamically import or require from tests/ or src/test/.",
     },
   ];
 
   for (const file of extFiles) {
     const cleaned = stripTsComments(fs.readFileSync(file, "utf8"));
-    scanLines(addViolation, file, cleaned, tsPatterns, "LP-SEC-005", tsRemediation);
+    scanMultiLine(addViolation, file, cleaned, tsPatterns, "LP-SEC-005", tsRemediation);
   }
 
   const androidMainDir = path.join(root, "android", "app", "src", "main");
-  const ktFiles = walkFiles(androidMainDir, [".kt"]);
+  const ktFiles = walkFiles(androidMainDir, ANDROID_SRC_EXTS);
   const ktBasePatterns = [
     {
-      regex: /\bjava\.util\.Random\b/,
+      regex: /\bjava\.util\.Random\b/g,
       message: "java.util.Random (direct, aliased, or qualified) is prohibited in production Android code.",
     },
     {
-      regex: /\bkotlin\.random\.Random\b/,
+      regex: /\bkotlin\.random\.Random\b/g,
       message: "kotlin.random.Random (direct, aliased, or qualified) is prohibited in production Android code.",
     },
     {
-      regex: /\bRandom\.Default\b/,
+      regex: /\bRandom\.Default\b/g,
       message: "kotlin.random.Random.Default is prohibited in production Android code.",
     },
     {
-      regex: /\b(?:TestRng|DeterministicRng|setTestRng|withTestRng)\b/,
+      regex: /\b(?:java\.util\.concurrent\.)?ThreadLocalRandom\b/g,
+      message: "ThreadLocalRandom is non-cryptographic and prohibited in production Android code.",
+    },
+    {
+      regex: /\b(?:java\.util\.)?SplittableRandom\b/g,
+      message: "SplittableRandom is non-cryptographic and prohibited in production Android code.",
+    },
+    {
+      regex: /\b(?:java\.util\.random\.)?RandomGenerator(?:Factory)?\b/g,
+      message: "java.util.random.RandomGenerator is prohibited in production Android code; use SecureRandom.",
+    },
+    {
+      regex: /\bXorWowRandom\b/g,
+      message: "XorWowRandom is non-cryptographic and prohibited in production Android code.",
+    },
+    {
+      regex: /\b(?:java\.lang\.)?Math\s*(?:\.|::)\s*random\b/g,
+      message: "Math.random is non-cryptographic and prohibited in production Android code.",
+    },
+    {
+      regex: /\b(?:TestRng|DeterministicRng|setTestRng|withTestRng)\b/g,
       message: "Deterministic test RNG hooks are prohibited in production Android code.",
     },
     {
-      regex: /test-rng/,
+      regex: /test-rng/g,
       message: "Test RNG references ('test-rng') are prohibited in production Android code.",
     },
     {
-      regex: /^[ \t]*import[ \t]+[^\r\n]*(?:\.test\.|tests\/|src\/test\/)/,
+      regex: /^[ \t]*import[ \t]+[^\r\n]*(?:\.test\.|tests\/|src\/test\/)/gm,
       message: "Production Android code must not import from test packages or test directories.",
     },
     {
-      regex: /:\s*(?:java\.security\.)?SecureRandom\s*\(|object\s*:\s*(?:java\.security\.)?SecureRandom\b/,
+      regex: /:\s*(?:java\.security\.)?SecureRandom\s*\(|object\s*:\s*(?:java\.security\.)?SecureRandom\b/g,
       message: "Subclassing SecureRandom is prohibited in production Android code.",
     },
     {
-      regex: /\.setSeed\s*\(|\b(?:java\.security\.)?SecureRandom\s*\(\s*[^)\s]/,
+      regex: /\.setSeed\s*\(|\b(?:java\.security\.)?SecureRandom\s*\(\s*[^)\s]/g,
       message: "Seeding SecureRandom (setSeed or non-empty constructor arguments) is prohibited in production Android code.",
     },
     {
-      regex: /\bgenerateWithRandom\s*\(/,
+      regex: /\bgenerateWithRandom\s*\(/g,
       message: "Calling generateWithRandom(...) is prohibited in production Android code.",
     },
   ];
@@ -2626,42 +3371,64 @@ export function checkCsprngAndTestRngGuardrails(root = DEFAULT_ROOT, violations 
   for (const file of ktFiles) {
     const cleaned = stripKotlinComments(fs.readFileSync(file, "utf8"));
     const patterns = [...ktBasePatterns, {
-      regex: /\b(?:generateForTest|generateWithByteSourceForTest|[A-Za-z0-9_]*ForTest)\s*\(/,
+      regex: /\b(?:generateForTest|generateWithByteSourceForTest|[A-Za-z0-9_]*ForTest)\s*\(/g,
       message: "Calling *ForTest(...) helpers is prohibited in production Android code.",
     }];
     if (/^[ \t]*import[ \t]+java\.util\.\*/m.test(cleaned)) {
       patterns.push({
-        regex: /\bRandom\s*(?:\(|::|\.)|:\s*Random\b/,
+        regex: /\bRandom\s*(?:\(|::|\.)|:\s*Random\b/g,
         message: "Wildcard import java.util.* with Random usage is prohibited in production Android code.",
       });
     }
     if (/^[ \t]*import[ \t]+kotlin\.random\.\*/m.test(cleaned)) {
       patterns.push({
-        regex: /\bRandom\b/,
+        regex: /\bRandom\b/g,
         message: "Wildcard import kotlin.random.* with Random usage is prohibited in production Android code.",
       });
     }
-    scanLines(addViolation, file, cleaned, patterns, "LP-SEC-005", ktRemediation);
+    scanMultiLine(addViolation, file, cleaned, patterns, "LP-SEC-005", ktRemediation);
   }
 
-  const rustRngFiles = [
-    ...walkFiles(path.join(root, "crates", "extension-wasm", "src"), [".rs"]),
-    path.join(root, "crates", "localpass-core", "src", "password_gen.rs"),
-  ];
+  const rustRngFiles = walkFiles(path.join(root, "crates"), [".rs"]).filter((f) => {
+    const rel = path.relative(root, f).replace(/\\/g, "/");
+    return rel.includes("/src/") && !rel.startsWith("crates/e2e-tests/");
+  });
   const rustRngPatterns = [
-    { regex: /\b(?:SmallRng|StdRng|StepRng|SeedableRng|TestRng|DeterministicRng)\b/, message: "Non-CSPRNG or seedable RNG is prohibited in production Rust password generation / WASM code." },
-    { regex: /\bfor_test\b/, message: "Test-RNG helper ('for_test') is prohibited in production Rust password generation / WASM code." },
+    {
+      regex: /\b(?:SmallRng|StdRng|StepRng|SeedableRng|ThreadRng|TestRng|DeterministicRng|MockRng|ChaCha\d*Rng|XorShiftRng|Pcg\d*(?:Mcg)?|Hc128Rng|Isaac(?:64)?Rng|fastrand|oorandom|rand_(?:chacha|pcg|xorshift|hc|isaac))\b/g,
+      message: "Non-CSPRNG, userspace PRNG, or seedable RNG is prohibited in production Rust code.",
+    },
+    {
+      regex: /\b(?:thread_rng|from_seed|seed_from_u64)\b/g,
+      message: "thread_rng() / deterministic seed constructors are prohibited in production Rust code; use OsRng.",
+    },
+    {
+      regex: /\brand\s*::\s*(?:random|prelude)\b/g,
+      message: "rand::random / rand::prelude is prohibited in production Rust code; use OsRng.",
+    },
+    {
+      regex: /\buse\s+rand\s*::\s*\{[^}]*\brandom\b/g,
+      message: "Importing rand::random is prohibited in production Rust code; use OsRng.",
+    },
+    {
+      regex: /(?<!\.)\brandom\s*(?:::<[^>]+>)?\s*\(\s*\)/g,
+      message: "Unqualified random() call is prohibited in production Rust code; use OsRng.",
+    },
+    {
+      regex: /\bfor_test\b/g,
+      message: "Test-RNG helper ('for_test') is prohibited in production Rust code.",
+    },
   ];
   for (const file of rustRngFiles) {
     if (!fs.existsSync(file)) continue;
-    const prod = stripRustTestSection(fs.readFileSync(file, "utf8"));
-    scanLines(
+    const prod = stripRustComments(stripRustTestSection(fs.readFileSync(file, "utf8")));
+    scanMultiLine(
       addViolation,
       file,
       prod,
       rustRngPatterns,
       "LP-SEC-005",
-      "Use OsRng.try_fill_bytes() in production Rust/WASM password generation with zero test-RNG hooks."
+      "Use OsRng (and try_fill_bytes() on WASM/password generation) with zero non-OS or test RNG hooks."
     );
   }
 
@@ -2846,6 +3613,63 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
           lineNum,
           "build-extension-wasm.mjs invokes cargo without '--locked'.",
           "Pass '--locked' to every cargo invocation in scripts/build-extension-wasm.mjs."
+        );
+      }
+    }
+  }
+
+  // 11e. .github/dependabot.yml must configure cargo, npm (/extension), gradle (/android), and github-actions
+  const dependabotPath = path.join(root, ".github", "dependabot.yml");
+  if (!fs.existsSync(dependabotPath)) {
+    addViolation(
+      "LP-CI-001",
+      dependabotPath,
+      1,
+      "Missing .github/dependabot.yml for automated dependency and GitHub Actions updates.",
+      "Create .github/dependabot.yml with version: 2 covering cargo (/), npm (/extension), gradle (/android), and github-actions (/)."
+    );
+  } else {
+    const depText = stripHashCommentsPerLine(fs.readFileSync(dependabotPath, "utf8"));
+    if (!/^\s*version:\s*2\b/m.test(depText)) {
+      addViolation(
+        "LP-CI-001",
+        dependabotPath,
+        1,
+        ".github/dependabot.yml must declare version: 2.",
+        "Set version: 2 at the top of .github/dependabot.yml."
+      );
+    }
+    const updatesIdx = depText.search(/^\s*updates:\s*$/m);
+    const updatesBody = updatesIdx >= 0 ? depText.slice(updatesIdx) : "";
+    const firstItem = /^([ \t]*)-\s+/m.exec(updatesBody);
+    const itemSplitRe = new RegExp(`^${firstItem?.[1] ?? "  "}-\\s+`, "m");
+    const itemBlocks = updatesBody.split(itemSplitRe).slice(1);
+    const validIntervals = new Set(["daily", "weekly", "monthly", "quarterly", "semiannually", "yearly", "cron"]);
+    const parsedEntries = itemBlocks.map((block) => {
+      const eco = /^\s*package-ecosystem\s*:\s*["']?([A-Za-z0-9_-]+)["']?/m.exec(block)?.[1] ?? "";
+      const dir = /^\s*directory\s*:\s*["']?([^"'\r\n#]+?)["']?\s*$/m.exec(block)?.[1]?.trim() ?? "";
+      const interval = /^\s*interval\s*:\s*["']?([A-Za-z0-9_-]+)["']?/m.exec(block)?.[1] ?? "";
+      const limitMatch = /^\s*open-pull-requests-limit\s*:\s*(\d+)\b/m.exec(block);
+      const prLimitZero = limitMatch !== null && Number(limitMatch[1]) === 0;
+      return { eco, dir, interval, prLimitZero };
+    });
+    const requiredDependabotEntries = [
+      ["cargo", "/"],
+      ["npm", "/extension"],
+      ["gradle", "/android"],
+      ["github-actions", "/"],
+    ];
+    for (const [eco, dir] of requiredDependabotEntries) {
+      const matched = parsedEntries.find(
+        (e) => e.eco === eco && e.dir === dir && validIntervals.has(e.interval) && !e.prLimitZero
+      );
+      if (!matched) {
+        addViolation(
+          "LP-CI-001",
+          dependabotPath,
+          1,
+          `.github/dependabot.yml is missing a valid scheduled '${eco}' entry for directory '${dir}'.`,
+          `Configure package-ecosystem: "${eco}", directory: "${dir}", and a valid schedule.interval (with open-pull-requests-limit > 0) in .github/dependabot.yml.`
         );
       }
     }

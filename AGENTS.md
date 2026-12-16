@@ -8,7 +8,7 @@
    - Android MUST keep `allowBackup="false"`, `AUTH_BIOMETRIC_STRONG`, `timeout = 0`, and `BiometricPrompt.CryptoObject`.
 3. **No Slop**:
    - Do NOT add `setTimeout`/`setInterval` outside `extension/src/shared/timers.ts`.
-   - Do NOT use `println!`/`print!` in non-`main.rs` Rust modules (Native Messaging uses stdout).
+   - Do NOT use `println!`/`print!` in production Rust crates (except dedicated codegen/`phone-sim` CLI binaries; Native Messaging uses stdout).
    - Do NOT add `std::thread::sleep`, `todo!()`, `dbg!()`, `unsafe` (except justified DPAPI FFI), or `HACK:`/`FIXME:`/`workaround` comments.
    - Keep repository Markdown docs in English (except `README.ja.md`) and synchronized with `formal/*.tla` (`LP-DOC-001`/`LP-DOC-002`).
 4. **Promote Downward**: When fixing a recurring bug, enforce the fix in types, `scripts/guardrails.mjs`, property tests, or `formal/*.tla` rather than adding prose rules here.
