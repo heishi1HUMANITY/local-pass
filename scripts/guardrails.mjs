@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateHygiene } from "../formal/conformance/hygiene.mjs";
 import { validateSchema } from "../formal/conformance/schema.mjs";
+import { getAdapter } from "../formal/conformance/adapters/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(__dirname, "..");
@@ -2441,6 +2442,25 @@ export function checkConformanceHygiene(root = DEFAULT_ROOT, violations = []) {
     }
   }
 
+  const expectedTracesPath = path.join(conformanceDir, "runners", "android", "expected-traces.json");
+  if (fs.existsSync(expectedTracesPath)) {
+    try {
+      const expectedData = JSON.parse(fs.readFileSync(expectedTracesPath, "utf8"));
+      const hygiene = validateHygiene(expectedData);
+      for (const v of hygiene.violations) {
+        addViolation("LP-SEC-004", expectedTracesPath, 1, `[${v.rule}] ${v.path}: ${v.message}`, remediation);
+      }
+    } catch (err) {
+      addViolation(
+        "LP-SEC-004",
+        expectedTracesPath,
+        1,
+        `Invalid JSON in expected-traces.json: ${err.message}`,
+        remediation
+      );
+    }
+  }
+
   return violations;
 }
 
@@ -2601,6 +2621,14 @@ function stripHashCommentsPerLine(text) {
     .join("\n");
 }
 
+function stripPsComments(src) {
+  return src
+    .replace(/<#[\s\S]*?#>/g, (m) => m.replace(/[^\r\n]/g, " "))
+    .split(/\r?\n/)
+    .map((l) => stripHashCommentsPerLine(l))
+    .join("\n");
+}
+
 function extractVerifyAllModels(ps1Text) {
   const cleaned = stripHashCommentsPerLine(ps1Text);
   const startMatch = /\$models\s*=\s*@\(/i.exec(cleaned);
@@ -2622,12 +2650,14 @@ function extractVerifyAllModels(ps1Text) {
   return { foundBlock: true, models };
 }
 
-function extractCiTlaModels(ymlText) {
+function extractYamlJobBlock(ymlText, jobName) {
   const lines = ymlText.split(/\r?\n/);
   let startIdx = -1;
   let jobIndent = 0;
+  const escaped = jobName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const headerRe = new RegExp(`^([ \\t]*)${escaped}:\\s*(?:#.*)?$`);
   for (let i = 0; i < lines.length; i++) {
-    const match = /^([ \t]*)formal-tla:\s*(?:#.*)?$/.exec(lines[i]);
+    const match = headerRe.exec(lines[i]);
     if (match) {
       startIdx = i;
       jobIndent = match[1].length;
@@ -2635,7 +2665,7 @@ function extractCiTlaModels(ymlText) {
     }
   }
   if (startIdx < 0) {
-    return { foundJob: false, models: new Set() };
+    return null;
   }
   let endIdx = lines.length;
   for (let i = startIdx + 1; i < lines.length; i++) {
@@ -2645,7 +2675,15 @@ function extractCiTlaModels(ymlText) {
       break;
     }
   }
-  const jobBlock = stripHashCommentsPerLine(lines.slice(startIdx, endIdx).join("\n")).replace(/\\\r?\n/g, " ");
+  return lines.slice(startIdx, endIdx).join("\n");
+}
+
+function extractCiTlaModels(ymlText) {
+  const rawBlock = extractYamlJobBlock(ymlText, "formal-tla");
+  if (rawBlock === null) {
+    return { foundJob: false, models: new Set() };
+  }
+  const jobBlock = stripHashCommentsPerLine(rawBlock).replace(/\\\r?\n/g, " ");
   const models = new Set();
   for (const match of jobBlock.matchAll(/\bfor\s+[A-Za-z_]\w*\s+in\s+([^;\r\n]+)/g)) {
     for (const rawToken of match[1].trim().split(/\s+/)) {
@@ -2659,6 +2697,54 @@ function extractCiTlaModels(ymlText) {
     models.add(match[1]);
   }
   return { foundJob: true, models };
+}
+
+function extractAndroidConformanceTraces(root) {
+  const testDir = path.join(root, "android", "app", "src", "test");
+  const found = [];
+  for (const file of walkFiles(testDir, [".kt"])) {
+    const cleaned = stripKotlinComments(fs.readFileSync(file, "utf8"));
+    let idx = 0;
+    while (idx < cleaned.length) {
+      const start = cleaned.indexOf("ConformanceTraceBuilder(", idx);
+      if (start < 0) break;
+      let cursor = start + "ConformanceTraceBuilder(".length;
+      let depth = 1;
+      let inString = false;
+      while (cursor < cleaned.length && depth > 0) {
+        const ch = cleaned[cursor];
+        if (ch === '"' && cleaned[cursor - 1] !== "\\") {
+          inString = !inString;
+        } else if (!inString) {
+          if (ch === "(") depth++;
+          else if (ch === ")") depth--;
+        }
+        cursor++;
+      }
+      const argsText = cleaned.slice(start + "ConformanceTraceBuilder(".length, cursor - 1);
+      const line = cleaned.slice(0, start).split(/\r?\n/).length;
+
+      const traceIdNamed = /\btraceId\s*=\s*"([^"]+)"/.exec(argsText)?.[1] ?? null;
+      const modelNamed = /\bmodel\s*=\s*"([^"]+)"/.exec(argsText)?.[1] ?? null;
+      const featureNamed = /\bfeature\s*=\s*"([^"]+)"/.exec(argsText)?.[1] ?? null;
+
+      let traceId = traceIdNamed;
+      let model = modelNamed;
+      let feature = featureNamed;
+      if (!traceId || !model || !feature) {
+        const positional = [...argsText.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+        if (!traceId && positional[0]) traceId = positional[0];
+        if (!model && positional[1]) model = positional[1];
+        if (!feature && positional[2]) feature = positional[2];
+      }
+
+      if (traceId && model && feature) {
+        found.push({ traceId, model, feature, file, line });
+      }
+      idx = cursor;
+    }
+  }
+  return found;
 }
 
 function splitMarkdownTableRow(line) {
@@ -2884,6 +2970,160 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
     }
     return cfgPropsCache.get(filePath);
   };
+
+  const expectedInventoryPath = path.join(root, "formal", "conformance", "runners", "android", "expected-traces.json");
+  if (!fs.existsSync(expectedInventoryPath)) {
+    addViolation(
+      "LP-DOC-001",
+      expectedInventoryPath,
+      1,
+      "Missing formal/conformance/runners/android/expected-traces.json.",
+      "Maintain expected-traces.json synchronized with Android ConformanceTraceBuilder tests."
+    );
+  } else {
+    let inventory;
+    try {
+      inventory = JSON.parse(fs.readFileSync(expectedInventoryPath, "utf8"));
+    } catch (err) {
+      addViolation(
+        "LP-DOC-001",
+        expectedInventoryPath,
+        1,
+        `Invalid JSON in expected-traces.json: ${err.message}`,
+        "Fix JSON syntax in formal/conformance/runners/android/expected-traces.json."
+      );
+      inventory = null;
+    }
+    if (inventory !== null) {
+      if (inventory.schemaVersion !== "1.0.0" || inventory.runner !== "android" || !Array.isArray(inventory.traces) || inventory.traces.length === 0) {
+        addViolation(
+          "LP-DOC-001",
+          expectedInventoryPath,
+          1,
+          "expected-traces.json must declare schemaVersion '1.0.0', runner 'android', and a non-empty traces array.",
+          "Update formal/conformance/runners/android/expected-traces.json."
+        );
+      } else {
+        const expectedMap = new Map();
+        const hasAdaptersIndex = fs.existsSync(path.join(root, "formal", "conformance", "adapters", "index.mjs"));
+        for (const entry of inventory.traces) {
+          if (!entry || typeof entry.traceId !== "string" || typeof entry.model !== "string" || typeof entry.feature !== "string") {
+            addViolation(
+              "LP-DOC-001",
+              expectedInventoryPath,
+              1,
+              "Every entry in expected-traces.json must specify string traceId, model, and feature.",
+              "Fix malformed trace entry in formal/conformance/runners/android/expected-traces.json."
+            );
+            continue;
+          }
+          if (expectedMap.has(entry.traceId)) {
+            addViolation(
+              "LP-DOC-001",
+              expectedInventoryPath,
+              1,
+              `Duplicate traceId '${entry.traceId}' in expected-traces.json.`,
+              "Ensure each traceId in formal/conformance/runners/android/expected-traces.json is unique."
+            );
+            continue;
+          }
+          expectedMap.set(entry.traceId, entry);
+          if (!formalModels.has(entry.model)) {
+            addViolation(
+              "LP-DOC-001",
+              expectedInventoryPath,
+              1,
+              `expected-traces.json entry '${entry.traceId}' references unknown TLA+ model '${entry.model}'.`,
+              "Reference an existing formal/*.tla model in expected-traces.json."
+            );
+          }
+          if (hasAdaptersIndex && getAdapter(entry.model) === null) {
+            addViolation(
+              "LP-DOC-001",
+              expectedInventoryPath,
+              1,
+              `expected-traces.json entry '${entry.traceId}' references model '${entry.model}' with no registered TLA+ trace adapter.`,
+              "Register a TLA+ adapter in formal/conformance/adapters/index.mjs or fix the model name."
+            );
+          }
+        }
+
+        const kotlinTraces = extractAndroidConformanceTraces(root);
+        const kotlinMap = new Map();
+        for (const kt of kotlinTraces) {
+          if (kotlinMap.has(kt.traceId)) {
+            addViolation(
+              "LP-DOC-001",
+              kt.file,
+              kt.line,
+              `Duplicate Android ConformanceTraceBuilder traceId '${kt.traceId}'.`,
+              "Use a unique traceId per Android conformance trace."
+            );
+            continue;
+          }
+          kotlinMap.set(kt.traceId, kt);
+          const inv = expectedMap.get(kt.traceId);
+          if (!inv) {
+            addViolation(
+              "LP-DOC-001",
+              kt.file,
+              kt.line,
+              `Android conformance trace '${kt.traceId}' is missing from formal/conformance/runners/android/expected-traces.json.`,
+              "Add the trace entry to formal/conformance/runners/android/expected-traces.json."
+            );
+          } else if (inv.model !== kt.model || inv.feature !== kt.feature) {
+            addViolation(
+              "LP-DOC-001",
+              kt.file,
+              kt.line,
+              `Android conformance trace '${kt.traceId}' metadata mismatch vs expected-traces.json (expected ${inv.model}/${inv.feature}, got ${kt.model}/${kt.feature}).`,
+              "Synchronize model and feature between Android conformance tests and expected-traces.json."
+            );
+          }
+        }
+        for (const [traceId] of expectedMap) {
+          if (!kotlinMap.has(traceId)) {
+            addViolation(
+              "LP-DOC-001",
+              expectedInventoryPath,
+              1,
+              `expected-traces.json entry '${traceId}' is not emitted by any Android *ConformanceTest.kt.`,
+              "Emit the trace in Android conformance tests or remove the stale entry from expected-traces.json."
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (fs.existsSync(ciPath)) {
+    const ciText = fs.readFileSync(ciPath, "utf8");
+    const fcBlock = extractYamlJobBlock(ciText, "formal-conformance");
+    if (!fcBlock || !/validate-android-traces\.mjs/.test(stripHashCommentsPerLine(fcBlock))) {
+      addViolation(
+        "LP-DOC-001",
+        ciPath,
+        1,
+        ".github/workflows/ci.yml formal-conformance job must invoke validate-android-traces.mjs.",
+        "Invoke formal/conformance/runners/android/validate-android-traces.mjs in the formal-conformance job."
+      );
+    }
+  }
+
+  if (fs.existsSync(verifyAllPath)) {
+    const verifyText = stripPsComments(fs.readFileSync(verifyAllPath, "utf8"));
+    const verifyLibPath = path.join(root, "scripts", "verify-all-lib.ps1");
+    const verifyLibText = fs.existsSync(verifyLibPath) ? stripPsComments(fs.readFileSync(verifyLibPath, "utf8")) : "";
+    if (!/validate-android-traces\.mjs/.test(verifyText) && !/validate-android-traces\.mjs/.test(verifyLibText)) {
+      addViolation(
+        "LP-DOC-001",
+        verifyAllPath,
+        1,
+        "scripts/verify-all.ps1 must invoke validate-android-traces.mjs to validate fresh Android traces.",
+        "Invoke formal/conformance/runners/android/validate-android-traces.mjs in scripts/verify-all.ps1."
+      );
+    }
+  }
 
   const threatModelPath = path.join(root, "docs", "security", "THREAT_MODEL.md");
   const pentestArtifacts = [
@@ -3531,6 +3771,21 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
           );
         }
       }
+
+      const collapsedYml = lines.map((l) => stripHashCommentsPerLine(l)).join("\n").replace(/\\\r?\n/g, " ");
+      for (const ymlLine of collapsedYml.split(/\r?\n/)) {
+        if (/validate-android-traces\.mjs\b/.test(ymlLine)) {
+          if (!/--expected-git-rev\b/.test(ymlLine) || !/--expected-build-id\b/.test(ymlLine)) {
+            addViolation(
+              "LP-CI-001",
+              file,
+              1,
+              "validate-android-traces.mjs invocation in workflow must pass both --expected-git-rev and --expected-build-id.",
+              "Pass --expected-git-rev and --expected-build-id to validate-android-traces.mjs."
+            );
+          }
+        }
+      }
     }
   }
 
@@ -3540,10 +3795,10 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
     for (const entry of fs.readdirSync(scriptsDir)) {
       if (!/^verify-.*\.ps1$/i.test(entry) && entry.toLowerCase() !== "install-native-host.ps1") continue;
       const file = path.join(scriptsDir, entry);
-      const content = fs.readFileSync(file, "utf8");
+      const content = stripPsComments(fs.readFileSync(file, "utf8"));
       const lines = content.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
-        const cleanedLine = stripHashCommentsPerLine(lines[i]).replace(
+        const cleanedLine = lines[i].replace(
           /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g,
           '""'
         );
@@ -3564,6 +3819,31 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
             `Cargo command missing '--locked' in script: ${cleanedLine.trim()}`,
             "Pass '--locked' to cargo build/test/clippy/check/run/bench."
           );
+        }
+      }
+      if (/^verify-.*\.ps1$/i.test(entry)) {
+        const collapsedPs = content.replace(/`\r?\n/g, " ");
+        for (const match of collapsedPs.matchAll(/validate-android-traces\.mjs\b/g)) {
+          const lineStart = collapsedPs.lastIndexOf("\n", match.index) + 1;
+          const linePrefix = collapsedPs.slice(lineStart, match.index);
+          if (/^\s*(?:throw|Write-(?:Host|Output|Error|Warning))\b/i.test(linePrefix)) {
+            continue;
+          }
+          const rest = collapsedPs.slice(match.index);
+          const before = collapsedPs.slice(Math.max(0, match.index - 120), match.index);
+          const inArgArray = /@\(\s*(?:[^)]*)$/.test(before);
+          const endIdx = inArgArray ? rest.indexOf(")") : rest.search(/[;\r\n]/);
+          const stmt = endIdx >= 0 ? rest.slice(0, endIdx) : rest;
+          if (!/--expected-git-rev\b/.test(stmt) || !/--expected-build-id\b/.test(stmt)) {
+            const lineNum = collapsedPs.slice(0, match.index).split(/\r?\n/).length;
+            addViolation(
+              "LP-CI-001",
+              file,
+              lineNum,
+              "validate-android-traces.mjs invocation in verification script must pass both --expected-git-rev and --expected-build-id.",
+              "Pass --expected-git-rev and --expected-build-id to validate-android-traces.mjs."
+            );
+          }
         }
       }
       // Also inspect array-built CargoArgs and security invariants in install-native-host.ps1 / uninstall-native-host.ps1

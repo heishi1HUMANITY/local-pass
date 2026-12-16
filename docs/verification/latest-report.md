@@ -1,7 +1,8 @@
 # LocalPass Verification Report
 
-- **Generated (UTC)**: `2026-12-16T00:06:20.491Z`
-- **Overall Gate**: **PASS** (461.97s)
+- **Generated (UTC)**: `2026-12-16T04:05:40.379Z`
+- **Profile**: `full`
+- **Overall Gate**: **PASS** (532.33s)
 - **State Machine Artifact**: [docs/verification/state-chart.md](state-chart.md)
 - **TLA+ Coverage Report**: [docs/verification/tla-coverage-report.md](tla-coverage-report.md)
 - **Formal TLA+ Spec**: [formal/LocalPassProtocol.tla](../../formal/LocalPassProtocol.tla)
@@ -10,15 +11,16 @@
 
 | Layer | Check | Status | Details |
 | :--- | :--- | :--- | :--- |
-| **Layer 2 (Guardrails)** | `node scripts/guardrails.mjs` | **PASS** | `LP-ARCH-001/002`, `LP-SEC-001/002/003/004/005`, `LP-SLOP-001`, `LP-SPEC-001`, `LP-DOC-001/002`, `LP-CI-001` |
+| **Layer 2 (Guardrails)** | `node scripts/guardrails.mjs` | **PASS** | guardrails.mjs + check-licenses.mjs + 84 unit tests across 5 suites |
 | **Layer 1/2 (Rust Format)** | `cargo fmt --all -- --check` | **PASS** | Workspace formatting |
 | **Layer 1/2 (Rust Clippy)** | `cargo clippy --locked --workspace --all-targets -- -D warnings` | **PASS** | `unsafe_code = "deny"`, correctness/suspicious/todo/dbg denied |
-| **Layer 3 (Rust Tests)** | `cargo test --locked --workspace` | **PASS** | 159 passed, 0 failed across unit, property, state-machine, and binary E2E suites |
+| **Layer 3 (Rust Tests)** | `cargo test --locked --workspace` | **PASS** | 200 passed, 0 failed across workspace and ts-export drift suites |
 | **Layer 1 (TS Strict)** | `npm.cmd run typecheck` | **PASS** | `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters` |
 | **Layer 1 (Ext Bundle)** | `npm.cmd run build` | **PASS** | Bundled MV3 extension in `extension/dist/` |
-| **Layer 3 (Ext Tests)** | `npm.cmd test` | **PASS** | 136 passed, 0 failed across unit, property, and conformance suites |
-| **Formal TLA+ Model Checks** | `tlc2.TLC` (14 specs, v1.7.4) | **PASS** | 14/14 TLA+ models + 59 generation matrix checks + counting oracle passed with TLC v1.7.4 ([tla-coverage-report.md](tla-coverage-report.md)) |
-| **Implementation Conformance** | Bidirectional TLA+ Conformance | **PASS** | self-test.mjs (15 fixtures, 4 bundles) + Rust scenario runner + Extension conformance; Android (18 traces validated) |
+| **Layer 3 (Ext Tests)** | `npm.cmd test` | **PASS** | 136 passed, 0 failed (0 skipped) across unit, property, and conformance suites |
+| **Layer 3 (Android Tests)** | `gradlew.bat -p android testDebugUnitTest` | **PASS** | 179 passed, 0 failed (0 skipped) across 37 Gradle JUnit suites |
+| **Formal TLA+ Model Checks** | `tlc2.TLC` (14 specs, TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)) | **PASS** | 14/14 TLA+ models + 59/59 generation matrix checks + 2480 policy oracle checks passed (TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)) ([tla-coverage-report.md](tla-coverage-report.md)) |
+| **Implementation Conformance** | Bidirectional TLA+ Conformance | **PASS** | self-test (15 fixtures, 4 bundles / 11 scenarios) + Rust runner (11/4 scenarios/bundles) + Extension conformance + Android (18/18 fresh traces validated) |
 
 ## 2. Feature Coverage Matrix
 
@@ -32,4 +34,4 @@
 | **FEAT-06** (Transport LAN/BLE) | `LocalPassTransport.tla`, `localpass-core` / `localpass-transport` TCP/BLE tests, `property_invariants::prop_ble_chunk_roundtrip_any_mtu`, `prop_ble_chunk_rejects_corrupted_seq_without_panic`, `tla_conformance::feat04_05_06_vault_backup_transport_traces_conform`, `Feat040506ConformanceTest` |
 | **FEAT-07** (Android App Autofill) | `LocalPassAndroidAutofill.tla`, `NativeAppBindingTest`, `NativeFieldPolicyTest`, `SensitiveSurfaceCoordinatorTest`, `SensitiveWindowTest`, `Feat0107ConformanceTest`, `LP-SEC-002` |
 | **FEAT-08** (Password Save & Update) | `LocalPassPasswordSave.tla`, `LocalPassPasswordSaveIngress.tla`, `LocalPassPasswordSaveAdmission.tla`, `crates/localpass-core/src/save.rs`, `crates/pc-helper/tests/integration_tests.rs`, `extension/tests/background-save.test.ts`, `extension/tests/content-save.test.ts`, `extension/tests/save-policy.test.ts`, `conformance-scenarios.test.ts`, `tla_conformance::feat08_password_save_cross_model_traces_conform`, `Feat08ConformanceTest`, `LP-SEC-001/002/003/004`, `LP-SPEC-001` |
-| **FEAT-09** (Password Generation) | `LocalPassPasswordGenerationFlow.tla`, `LocalPassPasswordGenerationWrite.tla`, `LocalPassPasswordGenerationSave.tla`, `check_generation_models.py` (59/59), `password_generation_policy_check.py` (2,480 policies), `extension/tests/password-generator.test.ts`, `extension/tests/background-generate.test.ts`, `extension/tests/content-generate.test.ts`, `PasswordGeneratorTest`, `GeneratedDraftControllerTest`, `PasswordHistoryTest`, `VaultWriterTest`, `LP-SEC-005` |
+| **FEAT-09** (Password Generation) | `LocalPassPasswordGenerationFlow.tla`, `LocalPassPasswordGenerationWrite.tla`, `LocalPassPasswordGenerationSave.tla`, `check_generation_models.py`, `password_generation_policy_check.py`, `extension/tests/password-generator.test.ts`, `extension/tests/background-generate.test.ts`, `extension/tests/content-generate.test.ts`, `PasswordGeneratorTest`, `GeneratedDraftControllerTest`, `PasswordHistoryTest`, `VaultWriterTest`, `LP-SEC-005` |

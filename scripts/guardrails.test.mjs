@@ -889,6 +889,43 @@ INVARIANTS
     @{ name = "AlphaModel"; deadlock = $false },
     @{ name = "BetaModel"; deadlock = $true }
 )
+node formal/conformance/runners/android/validate-android-traces.mjs --expected-git-rev $gitRev --expected-build-id $buildId
+`
+  );
+
+  writeFixtureFile(
+    root,
+    "formal/conformance/runners/android/expected-traces.json",
+    JSON.stringify(
+      {
+        schemaVersion: "1.0.0",
+        runner: "android",
+        traces: [
+          {
+            traceId: "android-alpha-01",
+            model: "AlphaModel",
+            feature: "FEAT-01",
+          },
+        ],
+      },
+      null,
+      2
+    )
+  );
+
+  writeFixtureFile(
+    root,
+    "android/app/src/test/java/com/localpass/app/conformance/AlphaConformanceTest.kt",
+    `package com.localpass.app.conformance
+class AlphaConformanceTest {
+    fun run() {
+        ConformanceTraceBuilder(
+            traceId = "android-alpha-01",
+            model = "AlphaModel",
+            feature = "FEAT-01"
+        ).writeToDisk()
+    }
+}
 `
   );
 
@@ -917,6 +954,10 @@ INVARIANTS
     runs-on: ubuntu-latest
     steps:
       - run: node formal/conformance/self-test.mjs
+      - run: |
+          node formal/conformance/runners/android/validate-android-traces.mjs \\
+            --expected-git-rev "\${GIT_REV}" \\
+            --expected-build-id "\${BUILD_ID}"
 `
   );
 
@@ -2656,4 +2697,91 @@ updates:
       (root) => assert.ok(checkSupplyChainGuardrails(root).some((v) => v.ruleId === "LP-CI-001"), badDep)
     );
   }
+});
+
+test("LP-DOC-001 enforces Android expected-traces.json parity and validator wiring", () => {
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      fs.rmSync(path.join(root, "formal/conformance/runners/android/expected-traces.json"));
+    },
+    (root) => assert.ok(checkDocAndModelIntegrity(root).some((v) => v.ruleId === "LP-DOC-001" && v.message.includes("expected-traces.json")))
+  );
+
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      writeFixtureFile(
+        root,
+        "android/app/src/test/java/com/localpass/app/conformance/ExtraConformanceTest.kt",
+        `package com.localpass.app.conformance
+class ExtraConformanceTest {
+    fun run() {
+        ConformanceTraceBuilder("android-extra-99", "AlphaModel", "FEAT-01").writeToDisk()
+    }
+}
+`
+      );
+    },
+    (root) => assert.ok(checkDocAndModelIntegrity(root).some((v) => v.ruleId === "LP-DOC-001" && v.message.includes("android-extra-99")))
+  );
+
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      writeFixtureFile(
+        root,
+        "scripts/verify-all.ps1",
+        `$models = @(
+    @{ name = "AlphaModel"; deadlock = $false },
+    @{ name = "BetaModel"; deadlock = $true }
+)
+`
+      );
+    },
+    (root) => assert.ok(checkDocAndModelIntegrity(root).some((v) => v.ruleId === "LP-DOC-001" && v.message.includes("validate-android-traces.mjs")))
+  );
+});
+
+test("LP-CI-001 enforces --expected-git-rev and --expected-build-id on validate-android-traces.mjs", () => {
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "scripts/verify-all.ps1",
+        `node formal/conformance/runners/android/validate-android-traces.mjs --json\n`
+      );
+    },
+    (root) => assert.ok(checkSupplyChainGuardrails(root).some((v) => v.ruleId === "LP-CI-001"))
+  );
+
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "scripts/verify-all.ps1",
+        `node formal/conformance/runners/android/validate-android-traces.mjs \`
+  --expected-git-rev $gitRev \`
+  --expected-build-id $buildId
+`
+      );
+    },
+    (root) => assert.ok(!checkSupplyChainGuardrails(root).some((v) => v.rel === "scripts/verify-all.ps1"))
+  );
+
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        ".github/workflows/ci.yml",
+        `jobs:
+  formal-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node formal/conformance/runners/android/validate-android-traces.mjs
+`
+      );
+    },
+    (root) => assert.ok(checkSupplyChainGuardrails(root).some((v) => v.ruleId === "LP-CI-001" && v.rel === ".github/workflows/ci.yml"))
+  );
 });
