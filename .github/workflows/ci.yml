@@ -21,6 +21,8 @@ jobs:
       - run: node scripts/guardrails.mjs
       - run: node --test scripts/guardrails.test.mjs
       - run: node --test scripts/pentest-installer.test.mjs
+      - run: node --test formal/conformance/runners/android/validate-android-traces.test.mjs
+      - run: node --test scripts/verify-gate.test.mjs
 
   supply-chain-audit:
     name: Supply-Chain Audit (cargo-deny / npm audit / Licenses)
@@ -90,6 +92,7 @@ jobs:
       - run: cargo check --locked --target wasm32-unknown-unknown -p localpass-core -p localpass-wasm
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p localpass-pc-helper --features ts-export
+      - run: node --test scripts/verify-gate.test.mjs
 
   extension-qa:
     name: MV3 Extension QA (Strict TS / Build / Tests)
@@ -242,5 +245,18 @@ jobs:
           node --test .test-dist/conformance-autofill.test.mjs .test-dist/conformance-scenarios.test.mjs
       - name: Android conformance trace generation & TLC validation
         run: |
-          ./android/gradlew -p android testDebugUnitTest --tests "com.localpass.app.conformance.*" --no-daemon
-          node formal/conformance/runners/android/validate-android-traces.mjs
+          LOCALPASS_REQUIRE_REAL_TLC=1 node --test formal/conformance/runners/android/validate-android-traces.test.mjs
+          rm -rf android/app/build/conformance-traces
+          BUILD_ID="build:ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$(date -u +%Y%m%dT%H%M%SZ)"
+          GIT_REV="git:$(git rev-parse HEAD)"
+          LOCALPASS_CONFORMANCE_BUILD_ID="${BUILD_ID}" \
+          LOCALPASS_CONFORMANCE_GIT_REV="${GIT_REV}" \
+          ./android/gradlew -p android testDebugUnitTest --rerun --tests "com.localpass.app.conformance.*" \
+            "-Plocalpass.conformance.buildId=${BUILD_ID}" \
+            "-Plocalpass.conformance.gitRev=${GIT_REV}" \
+            "-Dlocalpass.conformance.buildId=${BUILD_ID}" \
+            "-Dlocalpass.conformance.gitRev=${GIT_REV}" \
+            --no-daemon
+          node formal/conformance/runners/android/validate-android-traces.mjs \
+            --expected-git-rev "${GIT_REV}" \
+            --expected-build-id "${BUILD_ID}"

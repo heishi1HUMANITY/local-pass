@@ -90,10 +90,48 @@ android {
         }
     }
 
+    val conformanceTraceDirRaw = System.getProperty("localpass.conformance.traceDir")
+        ?: (findProperty("localpass.conformance.traceDir") as String?)
+        ?: System.getenv("LOCALPASS_CONFORMANCE_TRACE_DIR")
+    val conformanceBuildId = (System.getProperty("localpass.conformance.buildId")
+        ?: (findProperty("localpass.conformance.buildId") as String?)
+        ?: System.getenv("LOCALPASS_CONFORMANCE_BUILD_ID"))?.trim()?.takeIf { it.isNotEmpty() }
+    val conformanceGitRev = (System.getProperty("localpass.conformance.gitRev")
+        ?: (findProperty("localpass.conformance.gitRev") as String?)
+        ?: System.getenv("LOCALPASS_CONFORMANCE_GIT_REV"))?.trim()?.takeIf { it.isNotEmpty() }
+    val resolvedConformanceTraceDir = conformanceTraceDirRaw
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { raw ->
+            val candidate = File(raw)
+            if (candidate.isAbsolute) candidate else File(repoRoot, raw)
+        }
+        ?: layout.buildDirectory.dir("conformance-traces").get().asFile
+
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.all {
             it.systemProperty("jna.library.path", ffiLibDir)
+            it.systemProperty("localpass.conformance.traceDir", resolvedConformanceTraceDir.absolutePath)
+            if (conformanceBuildId != null) {
+                it.systemProperty("localpass.conformance.buildId", conformanceBuildId)
+            }
+            if (conformanceGitRev != null) {
+                it.systemProperty("localpass.conformance.gitRev", conformanceGitRev)
+            }
+            it.inputs.property("localpass.conformance.buildId", conformanceBuildId ?: "")
+            it.inputs.property("localpass.conformance.gitRev", conformanceGitRev ?: "")
+            it.doFirst {
+                if (resolvedConformanceTraceDir.exists()) {
+                    resolvedConformanceTraceDir.listFiles { file ->
+                        file.isFile && file.name.endsWith(".json", ignoreCase = true)
+                    }?.forEach { file ->
+                        if (!file.delete()) {
+                            throw org.gradle.api.GradleException("Failed to clear stale conformance trace: ${file.absolutePath}")
+                        }
+                    }
+                }
+            }
             it.testLogging {
                 exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
             }

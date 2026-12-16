@@ -3,6 +3,8 @@ package com.localpass.app.conformance
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.Instant
+import java.util.UUID
 
 enum class TraceDecision(val wire: String) {
     ALLOW("allow"),
@@ -101,6 +103,18 @@ class ConformanceTraceBuilder(
 
     fun buildJson(): JSONObject {
         require(events.isNotEmpty()) { "Trace '$traceId' must contain at least one event" }
+        val reservedKeys = setOf("runner", "gitRev", "buildId", "generatedAtUtc")
+        val conflictingKey = metadata.keys.firstOrNull { it in reservedKeys }
+        require(conflictingKey == null) {
+            "Trace '$traceId' metadata cannot override reserved provenance key '$conflictingKey'"
+        }
+        val mergedMetadata = LinkedHashMap<String, Any?>(metadata.size + 4)
+        mergedMetadata.putAll(metadata)
+        mergedMetadata["runner"] = "android-junit"
+        mergedMetadata["gitRev"] = ConformanceTraceWriter.currentGitRev()
+        mergedMetadata["buildId"] = ConformanceTraceWriter.currentBuildId()
+        mergedMetadata["generatedAtUtc"] = Instant.now().toString()
+
         return JSONObject().apply {
             put("schemaVersion", "1.0.0")
             put("traceId", traceId)
@@ -109,9 +123,7 @@ class ConformanceTraceBuilder(
             if (initialState.isNotEmpty()) {
                 put("initialState", mapToJson(initialState))
             }
-            if (metadata.isNotEmpty()) {
-                put("metadata", mapToJson(metadata))
-            }
+            put("metadata", mapToJson(mergedMetadata))
             put("events", JSONArray().apply {
                 events.forEach { put(it.toJson()) }
             })
@@ -122,11 +134,53 @@ class ConformanceTraceBuilder(
 }
 
 object ConformanceTraceWriter {
-    private val initializedDirs = mutableSetOf<String>()
+    private val writtenTraceIds = mutableSetOf<String>()
+    private val jvmStartEpochMs = System.currentTimeMillis()
+    private val jvmRunToken = UUID.randomUUID().toString().replace("-", "").substring(0, 8)
+    private val hex40Regex = Regex("^[0-9a-fA-F]{40}$")
+
+    fun normalizeGitRev(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return "git:unspecified"
+        }
+        val stripped = if (trimmed.startsWith("git:")) trimmed.removePrefix("git:") else trimmed
+        val normalized = if (hex40Regex.matches(stripped)) stripped.lowercase() else stripped
+        return "git:$normalized"
+    }
+
+    fun normalizeBuildId(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return "run:jvm-$jvmRunToken-$jvmStartEpochMs"
+        }
+        return if (trimmed.startsWith("build:") || trimmed.startsWith("run:")) {
+            trimmed
+        } else {
+            "build:$trimmed"
+        }
+    }
+
+    fun currentGitRev(): String {
+        val prop = System.getProperty("localpass.conformance.gitRev")
+        val env = System.getenv("LOCALPASS_CONFORMANCE_GIT_REV")
+        return normalizeGitRev(if (!prop.isNullOrBlank()) prop else env)
+    }
+
+    fun currentBuildId(): String {
+        val prop = System.getProperty("localpass.conformance.buildId")
+        val env = System.getenv("LOCALPASS_CONFORMANCE_BUILD_ID")
+        return normalizeBuildId(if (!prop.isNullOrBlank()) prop else env)
+    }
 
     fun resolveTraceDir(): File {
         val override = System.getProperty("localpass.conformance.traceDir")
-        if (!override.isNullOrBlank()) {
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: System.getenv("LOCALPASS_CONFORMANCE_TRACE_DIR")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        if (override != null) {
             return File(override)
         }
         val androidAppBuild = File("build")
@@ -146,10 +200,9 @@ object ConformanceTraceWriter {
         if (!dir.exists()) {
             dir.mkdirs()
         }
-        val key = dir.canonicalPath
-        if (initializedDirs.add(key)) {
-            dir.listFiles { file -> file.isFile && file.name.endsWith(".json") }
-                ?.forEach { it.delete() }
+        val dedupeKey = "${dir.canonicalPath}::$traceId"
+        if (!writtenTraceIds.add(dedupeKey)) {
+            throw IllegalStateException("Duplicate conformance traceId '$traceId' written in same run")
         }
         val out = File(dir, "$traceId.json")
         out.writeText(traceJson.toString(2) + "\n", Charsets.UTF_8)

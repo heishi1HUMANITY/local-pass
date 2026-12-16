@@ -1,0 +1,96 @@
+{
+  "schemaVersion": "1.0.0",
+  "runner": "android",
+  "traces": [
+    {
+      "traceId": "android-feat01-qr-pairing-sas-reject",
+      "model": "LocalPassPairing",
+      "feature": "FEAT-01"
+    },
+    {
+      "traceId": "android-feat01-qr-pairing-success",
+      "model": "LocalPassPairing",
+      "feature": "FEAT-01"
+    },
+    {
+      "traceId": "android-feat02-autofill-approval",
+      "model": "LocalPassAutofill",
+      "feature": "FEAT-02"
+    },
+    {
+      "traceId": "android-feat02-autofill-deny",
+      "model": "LocalPassAutofill",
+      "feature": "FEAT-02"
+    },
+    {
+      "traceId": "android-feat03-cross-origin-skew-reject",
+      "model": "LocalPassOriginReplay",
+      "feature": "FEAT-03"
+    },
+    {
+      "traceId": "android-feat03-origin-replay-valid",
+      "model": "LocalPassOriginReplay",
+      "feature": "FEAT-03"
+    },
+    {
+      "traceId": "android-feat04-vault-key-loss-recovery",
+      "model": "LocalPassVault",
+      "feature": "FEAT-04"
+    },
+    {
+      "traceId": "android-feat04-vault-unlock-write-relock",
+      "model": "LocalPassVault",
+      "feature": "FEAT-04"
+    },
+    {
+      "traceId": "android-feat05-backup-session-expiry",
+      "model": "LocalPassBackup",
+      "feature": "FEAT-05"
+    },
+    {
+      "traceId": "android-feat06-ble-reassembly-reset",
+      "model": "LocalPassTransport",
+      "feature": "FEAT-06"
+    },
+    {
+      "traceId": "android-feat06-save-over-ble-rejected",
+      "model": "LocalPassTransport",
+      "feature": "FEAT-06"
+    },
+    {
+      "traceId": "android-feat07-native-autofill-expiry",
+      "model": "LocalPassAndroidAutofill",
+      "feature": "FEAT-07"
+    },
+    {
+      "traceId": "android-feat07-native-autofill-success",
+      "model": "LocalPassAndroidAutofill",
+      "feature": "FEAT-07"
+    },
+    {
+      "traceId": "android-feat07-native-autofill-target-change",
+      "model": "LocalPassAndroidAutofill",
+      "feature": "FEAT-07"
+    },
+    {
+      "traceId": "android-feat08-browser-local-save",
+      "model": "LocalPassPasswordSaveAdmission",
+      "feature": "FEAT-08"
+    },
+    {
+      "traceId": "android-feat08-remote-save-cancel",
+      "model": "LocalPassPasswordSave",
+      "feature": "FEAT-08"
+    },
+    {
+      "traceId": "android-feat08-remote-save-commit",
+      "model": "LocalPassPasswordSave",
+      "feature": "FEAT-08"
+    },
+    {
+      "traceId": "android-feat08-save-admission",
+      "model": "LocalPassPasswordSaveAdmission",
+      "feature": "FEAT-08"
+    }
+  ]
+}
