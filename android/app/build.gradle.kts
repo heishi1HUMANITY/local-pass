@@ -171,7 +171,7 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
 
     // CameraX + ZXing for QR pairing
-    val cameraXVersion = "1.4.0"
+    val cameraXVersion = "1.7.0"
     implementation("androidx.camera:camera-core:$cameraXVersion")
     implementation("androidx.camera:camera-camera2:$cameraXVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
