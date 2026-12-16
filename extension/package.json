@@ -10,7 +10,7 @@
     "test": "node build.mjs --test && node --test .test-dist/*.test.mjs"
   },
   "devDependencies": {
-    "@types/chrome": "^0.0.287",
+    "@types/chrome": "^0.3.10",
     "@types/node": "^22.10.2",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
