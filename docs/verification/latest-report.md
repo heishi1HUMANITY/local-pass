@@ -1,7 +1,7 @@
 # LocalPass Verification Report
 
-- **Generated (UTC)**: `2026-12-12T04:28:38.682Z`
-- **Overall Gate**: **PASS** (444.87s)
+- **Generated (UTC)**: `2026-12-16T00:06:20.491Z`
+- **Overall Gate**: **PASS** (461.97s)
 - **State Machine Artifact**: [docs/verification/state-chart.md](state-chart.md)
 - **TLA+ Coverage Report**: [docs/verification/tla-coverage-report.md](tla-coverage-report.md)
 - **Formal TLA+ Spec**: [formal/LocalPassProtocol.tla](../../formal/LocalPassProtocol.tla)

@@ -11,6 +11,7 @@ import {
   checkConformanceHygiene,
   checkCsprngAndTestRngGuardrails,
   checkExtensionGuardrails,
+  checkExtensionSenderAuth,
   checkRustCrateBoundaries,
   checkSupplyChainGuardrails,
   checkDocAndModelIntegrity,
@@ -1403,9 +1404,36 @@ test("LP-SEC-005 passes on the real repository", () => {
   assert.deepEqual(violations, []);
 });
 
+function writeValidDependabot(root) {
+  writeFixtureFile(
+    root,
+    ".github/dependabot.yml",
+    `version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "npm"
+    directory: "/extension"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "gradle"
+    directory: "/android"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+`
+  );
+}
+
 test("LP-CI-001 flags unpinned GitHub Actions, unlocked cargo commands, and npm install in verify scripts", () => {
   withTempFixture(
     (root) => {
+      writeValidDependabot(root);
       writeFixtureFile(
         root,
         ".github/workflows/bad.yml",
@@ -1436,6 +1464,7 @@ test("LP-CI-001 flags unpinned GitHub Actions, unlocked cargo commands, and npm 
 test("LP-CI-001 allows 40-hex SHA pinned actions, --locked cargo commands, cargo fmt, and npm ci", () => {
   withTempFixture(
     (root) => {
+      writeValidDependabot(root);
       writeFixtureFile(
         root,
         ".github/workflows/good.yml",
@@ -1472,6 +1501,7 @@ test("LP-CI-001 passes on the real repository", () => {
 test("LP-CI-001 catches workflow npm install, raw gradle, cargo +toolchain, .gitignore Cargo.lock, and runner/installer --locked omissions", () => {
   withTempFixture(
     (root) => {
+      writeValidDependabot(root);
       writeFixtureFile(root, ".gitignore", "target/\nCargo.lock\n");
       writeFixtureFile(
         root,
@@ -2191,4 +2221,439 @@ test("LP-SEC-002 keeps feature ViewModels free of platform types", () => {
     writeFixtureFile(root, base + "SaveViewModel.kt", "class A { suspend fun x() = currentCoroutineContext() }\n");
     assert.equal(checkAndroidInvariants(root).some((v) => v.rel.endsWith("SaveViewModel.kt")), false);
   });
+});
+
+
+test("LP-ARCH-001 catches TOML ordering, target, features, resolved path, comment-spoof, and pc-helper/vault bypasses", () => {
+  const cases = [
+    ["[dev-dependencies]\ntempfile = \"1\"\n[dependencies]\nlocalpass-vault = { path = \"../vault\" }\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["[dev-dependencies]\ntempfile = \"1\"\n[target.'cfg(unix)'.dependencies]\nlocalpass-vault = { path = \"../vault\" }\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["[target.'cfg(unix)']\ndependencies = { localpass-vault = { path = \"../vault\" } }\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["[build-dependencies]\nlocalpass-vault = { path = \"../vault\" }\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["[dependencies.localpass-vault]\npath = \"../vault\"\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["dependencies = { localpass-vault = { path = \"../vault\" } }\n[package]\nname = \"localpass-pc-helper\"\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["[features]\nleak = [\"dep:localpass-vault\"]\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["# [dev-dependencies]\n[dependencies]\nfoo = \"\\\"#[dev-dependencies]\"\nlocalpass-vault = { path = \"../vault\" }\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["[dependencies]\nv = { path = \"../../crates/vault\" }\n", "crates/pc-helper/Cargo.toml", "localpass-vault"],
+    ["[dependencies]\nlocalpass-phone-sim = { path = \"../phone-sim\" }\n", "crates/pc-helper/Cargo.toml", "localpass-phone-sim"],
+    ["[dependencies]\nlocalpass-pc-helper = { path = \"../pc-helper\" }\n", "crates/vault/Cargo.toml", "localpass-pc-helper"],
+  ];
+  for (const [toml, relPath, expected] of cases) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, relPath, toml),
+      (root) => {
+        const violations = checkRustCrateBoundaries(root);
+        assert.ok(violations.some((v) => v.ruleId === "LP-ARCH-001" && v.message.includes(expected)), `${relPath}: ${toml}`);
+      }
+    );
+  }
+  assert.deepEqual(checkRustCrateBoundaries(REPO_ROOT), []);
+});
+
+test("LP-SEC-001 and LP-ARCH-002 reject template-literal, multi-line, bracket, Reflect, manifest, and cross-context bypasses", () => {
+  const validManifest = {
+    manifest_version: 3,
+    permissions: ["nativeMessaging", "activeTab", "tabs", "storage", "scripting"],
+    host_permissions: ["http://localhost/*", "http://127.0.0.1/*"],
+    content_scripts: [{ matches: ["https://*/*"], js: ["content.js"] }],
+    content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  };
+  for (const [label, manifest] of [
+    ["externally_connectable", { ...validManifest, externally_connectable: { matches: ["https://example.com/*"] } }],
+    ["sandbox", { ...validManifest, sandbox: { pages: ["sandbox.html"] } }],
+    ["content_scripts world main", { ...validManifest, content_scripts: [{ matches: ["https://*/*"], world: "main" }] }],
+    ["match_about_blank", { ...validManifest, content_scripts: [{ matches: ["https://*/*"], match_about_blank: true }] }],
+    ["match_origin_as_fallback", { ...validManifest, content_scripts: [{ matches: ["https://*/*"], match_origin_as_fallback: true }] }],
+    ["include_globs", { ...validManifest, content_scripts: [{ matches: ["https://*/*"], include_globs: ["*"] }] }],
+  ]) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, "extension/manifest.json", JSON.stringify(manifest)),
+      (root) => assert.ok(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-SEC-001"), label)
+    );
+  }
+
+  for (const code of [
+    "const s = `${navigator./**/clipboard.writeText('x')}`;",
+    "const s = `${chrome./**/storage.local}`;",
+    "const x = navigator\n  .clipboard;",
+    "const x = navigator\n  ['clipboard'];",
+    "const {\n  clipboard\n} = navigator;",
+    "const x = Reflect.get(\n  navigator,\n  'clipboard'\n);",
+    "el['innerHTML'] = '<img src=x>';",
+    "el.insertAdjacentHTML('beforeend', '<p>x</p>');",
+    "Reflect.set(el, 'innerHTML', '<p>x</p>');",
+    "const f = Function('return 1');",
+    "globalThis['eval']('1');",
+  ]) {
+    withTempFixture(
+      (root) => {
+        writeFixtureFile(root, "extension/manifest.json", JSON.stringify(validManifest));
+        writeFixtureFile(root, "extension/src/content-bad.ts", code);
+      },
+      (root) => assert.ok(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-SEC-001"), code)
+    );
+  }
+
+  for (const [relPath, code] of [
+    ["extension/src/content-bad.ts", "const m = import(\n  '../popup/popup.js'\n);"],
+    ["extension/src/content-bad.ts", "import '../background.js';"],
+    ["extension/src/content-bad.ts", "const t = chrome['tabs'];"],
+    ["extension/src/popup/popup.ts", "import { x } from '../background.js';"],
+    ["extension/src/popup/popup.ts", "import '../background-core.js';"],
+  ]) {
+    withTempFixture(
+      (root) => {
+        writeFixtureFile(root, "extension/manifest.json", JSON.stringify(validManifest));
+        writeFixtureFile(root, relPath, code);
+      },
+      (root) => assert.ok(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-ARCH-002"), `${relPath}: ${code}`)
+    );
+  }
+});
+
+test("LP-SEC-003 strips comments and enforces sender auth in background.ts, background-core.ts, and background-save.ts", () => {
+  const validBg = `
+const verifiedPopup = sender.id === chrome.runtime.id && sender.tab === undefined &&
+  sender.url === chrome.runtime.getURL("popup.html");
+if (req.type === "LOCALPASS_SET_PREFERENCES" && verifiedPopup) {}
+controller.handleMessage(req, { isPopupContext: verifiedPopup });
+`;
+  const validCore = `
+if (sender.isPopupContext !== true || sender.tab?.id == null) {
+  return { ok: false, errorCode: "FORBIDDEN_SENDER" };
+}
+`;
+  const validSave = `
+const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL("popup.html");
+if (!popup) return { ok: false };
+`;
+
+  withTempFixture((root) => {
+    writeFixtureFile(root, "extension/src/background.ts", validBg);
+    writeFixtureFile(root, "extension/src/background-core.ts", validCore);
+    writeFixtureFile(root, "extension/src/background-save.ts", validSave);
+  }, (root) => assert.deepEqual(checkExtensionSenderAuth(root), []));
+
+  for (const [rel, content] of [
+    ["extension/src/background.ts", `/* ${validBg} */\n`],
+    ["extension/src/background.ts", validBg.replace("&& sender.tab === undefined", "|| sender.tab === undefined")],
+    ["extension/src/background.ts", validBg.replace("&& verifiedPopup)", ")")],
+    ["extension/src/background-core.ts", `/* ${validCore} */\n`],
+    ["extension/src/background-save.ts", `/* ${validSave} */\n`],
+    ["extension/src/background-save.ts", validSave.replace("if (!popup) return", "if (false && !popup) return")],
+  ]) {
+    withTempFixture((root) => {
+      writeFixtureFile(root, "extension/src/background.ts", validBg);
+      writeFixtureFile(root, "extension/src/background-core.ts", validCore);
+      writeFixtureFile(root, "extension/src/background-save.ts", validSave);
+      writeFixtureFile(root, rel, content);
+    }, (root) => assert.ok(checkExtensionSenderAuth(root).some((v) => v.ruleId === "LP-SEC-003"), `${rel}: ${content}`));
+  }
+  assert.deepEqual(checkExtensionSenderAuth(REPO_ROOT), []);
+});
+
+test("LP-SEC-002 catches comment-hidden manifest/Keystore/PairingStore bypasses and template literal code", () => {
+  withTempFixture(createValidAndroidFixture, (root) => {
+    const manifestPath = path.join(root, "android/app/src/main/AndroidManifest.xml");
+    const xml = fs.readFileSync(manifestPath, "utf8").replace('android:allowBackup="false"', '<!-- android:allowBackup="false" -->');
+    fs.writeFileSync(manifestPath, xml);
+    assert.ok(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002" && v.message.includes("allowBackup")));
+  });
+
+  for (const kt of [
+    `class KeystoreManager {
+      // setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+      fun isStrongBoxBacked(): Boolean = false
+      fun check() { keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX; keyInfo.isInsideSecureHardware }
+    }`,
+    `class KeystoreManager {
+      fun build() { builder.setUserAuthenticationParameters(30, KeyProperties.AUTH_BIOMETRIC_STRONG) }
+      fun isStrongBoxBacked(): Boolean = false
+      fun check() { keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX; keyInfo.isInsideSecureHardware }
+    }`,
+    `class KeystoreManager {
+      fun build() { builder.setUserAuthenticationParameters(0, 3) }
+      fun isStrongBoxBacked(): Boolean = false
+      fun check() { keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX; keyInfo.isInsideSecureHardware }
+    }`,
+    `class KeystoreManager {
+      fun build() {
+        builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        builder.setUserAuthenticationValidityDurationSeconds(30)
+      }
+      fun isStrongBoxBacked(): Boolean = false
+      fun check() { keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX; keyInfo.isInsideSecureHardware }
+    }`,
+    `class KeystoreManager {
+      fun build() { builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG) }
+      fun check() { keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX; keyInfo.isInsideSecureHardware }
+    }`,
+  ]) {
+    withTempFixture(createValidAndroidFixture, (root) => {
+      writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/crypto/KeystoreManager.kt", kt);
+      assert.ok(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002"), kt);
+    });
+  }
+
+  for (const pairingKt of [
+    `class PairingStore { fun x() { val name = "\${Build.MANUFACTURER ?: "Android"}"; val f = "pairing_store.enc"; wrapper.protect(plaintext); "\${legacyFile.writeBytes(plaintext)}" } }`,
+    `class PairingStore { fun x() { val f = "pairing_store.enc"; wrapper.protect(plaintext); legacyFile.outputStream().write(plaintext) } }`,
+    `class PairingStore { fun x() { val f = "pairing_store.enc"; wrapper.protect(plaintext); tmp.writeBytes(plaintext) } }`,
+  ]) {
+    withTempFixture(createValidAndroidFixture, (root) => {
+      writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/vault/PairingStore.kt", pairingKt);
+      assert.ok(checkAndroidInvariants(root).some((v) => v.ruleId === "LP-SEC-002" && v.rel.endsWith("PairingStore.kt")), pairingKt);
+    });
+  }
+});
+
+test("LP-SLOP-001 and LP-SEC-005 enforce Rust-wide CSPRNG, pc-helper/src/main.rs stdout ban, raw-string test immunity, and workspace unsafe", () => {
+  for (const rs of [
+    `const _S: &str = r#"\n#[cfg(test)]\nmod fake {\n"#;\npub fn prod() { todo!(); }\nconst _E: &str = r#"\n}\n"#;\n`,
+    `#[cfg(test)]\nmod tests;\npub fn prod() { todo!(); }\n`,
+    `pub fn prod() { unsafe { } }\n`,
+    `#[allow(unsafe_code)]\npub fn prod() {}\n`,
+  ]) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, "crates/localpass-core/src/lib.rs", rs),
+      (root) => assert.ok(checkAntiSlopRules(root).some((v) => v.ruleId === "LP-SLOP-001"), rs)
+    );
+  }
+
+  for (const rs of [
+    `fn main() { println!("leak"); }\n`,
+    `fn main() { println /*c*/ !("leak"); }\n`,
+    `fn main() { print!["leak"]; }\n`,
+  ]) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, "crates/pc-helper/src/main.rs", rs),
+      (root) => assert.ok(checkAntiSlopRules(root).some((v) => v.ruleId === "LP-SLOP-001" && v.rel === "crates/pc-helper/src/main.rs"), rs)
+    );
+  }
+
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/src/content.ts", "const a = `${globalThis./**/setTimeout(fn, 1)}`;\nconst b = `${Math./**/random()}`;\nconst c = Math\n  .random();\n");
+    },
+    (root) => {
+      assert.ok(checkAntiSlopRules(root).some((v) => v.ruleId === "LP-SLOP-001"));
+      assert.ok(checkCsprngAndTestRngGuardrails(root).some((v) => v.ruleId === "LP-SEC-005"));
+    }
+  );
+
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "crates/pc-helper/src/keystore.rs", "#[cfg(test)]\nmod tests {\n  fn t() { let _ = rand::thread_rng(); }\n}\n");
+    },
+    (root) => assert.deepEqual(checkCsprngAndTestRngGuardrails(root), [])
+  );
+  for (const badRng of [
+    "pub fn bad() { let _ = rand::thread_rng(); }\n",
+    "pub fn bad() { let _ = ThreadRng::default(); }\n",
+    "pub fn bad() { let _ = StdRng::seed_from_u64(1); }\n",
+    "pub fn bad() -> u32 { rand::random() }\n",
+  ]) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, "crates/pc-helper/src/fill.rs", badRng),
+      (root) => assert.ok(checkCsprngAndTestRngGuardrails(root).some((v) => v.ruleId === "LP-SEC-005"), badRng)
+    );
+  }
+
+  for (const badKt of [
+    "import java.util.concurrent.ThreadLocalRandom\nfun x() = ThreadLocalRandom.current().nextInt()\n",
+    "import java.util.SplittableRandom\nfun x() = SplittableRandom().nextInt()\n",
+    "fun x() = Math::random\n",
+  ]) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, "android/app/src/main/java/com/localpass/app/Rng.kt", badKt),
+      (root) => assert.ok(checkCsprngAndTestRngGuardrails(root).some((v) => v.ruleId === "LP-SEC-005"), badKt)
+    );
+  }
+
+  assert.deepEqual(checkAntiSlopRules(REPO_ROOT), []);
+  assert.deepEqual(checkCsprngAndTestRngGuardrails(REPO_ROOT), []);
+});
+
+test("LP-CI-001 validates .github/dependabot.yml ecosystems, directories, and schedules", () => {
+  withTempFixture(
+    (root) => {},
+    (root) => assert.ok(checkSupplyChainGuardrails(root).some((v) => v.ruleId === "LP-CI-001" && v.message.includes("dependabot.yml")))
+  );
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        ".github/dependabot.yml",
+        `version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "gradle"
+    directory: "/android"
+    schedule:
+      interval: "weekly"
+  # - package-ecosystem: "github-actions"
+  #   directory: "/"
+`
+      );
+    },
+    (root) => {
+      const violations = checkSupplyChainGuardrails(root);
+      assert.ok(violations.some((v) => v.message.includes("'npm'") && v.message.includes("'/extension'")));
+      assert.ok(violations.some((v) => v.message.includes("'github-actions'")));
+    }
+  );
+});
+
+test("Regression tests for Stage 5 carbon-impl findings (MAJOR-1..4, MINOR-5..7)", () => {
+  const validManifest = {
+    manifest_version: 3,
+    permissions: ["nativeMessaging", "activeTab", "tabs", "storage", "scripting"],
+    host_permissions: ["http://localhost/*", "http://127.0.0.1/*"],
+    content_scripts: [{ matches: ["https://*/*"], js: ["content.js"] }],
+    content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  };
+
+  // MAJOR-1: TS RegExp literal /[/*]/ and /\/*/ must not mask subsequent code as a /* comment.
+  for (const rxCode of [
+    "const slashOrStar = /[/*]/;\nnavigator.clipboard.writeText('x');\n/* end */",
+    "const esc = /\\/*/;\nchrome.storage.local.set({ a: 1 });\n/* end */",
+    "const rx = /[/*]/;\nsetTimeout(fn, 10);\n/* end */",
+  ]) {
+    withTempFixture(
+      (root) => {
+        writeFixtureFile(root, "extension/manifest.json", JSON.stringify(validManifest));
+        writeFixtureFile(root, "extension/src/content-rx.ts", rxCode);
+      },
+      (root) => {
+        const v = [...checkExtensionGuardrails(root), ...checkAntiSlopRules(root)];
+        assert.ok(v.length > 0, rxCode);
+      }
+    );
+  }
+
+  // MAJOR-2: Rust lifetime 'r"..." / 'r#"..."# must not desynchronize raw-string lexing.
+  for (const rsCode of [
+    `const _: &str = stringify!('r"\\"/*");\nprintln!("leak");\nunsafe { }\nlet _ = rand::thread_rng();\nconst _: &str = stringify!("*/");\n`,
+    `const _: &str = stringify!('r#"x");\nconst _s: &str = "#;\n#[cfg(test)]\nmod fake {\n";\npub fn prod() { todo!(); }\nconst _e: &str = "}";\n`,
+  ]) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, "crates/localpass-core/src/lib.rs", rsCode),
+      (root) => {
+        const v = [...checkAntiSlopRules(root), ...checkCsprngAndTestRngGuardrails(root)];
+        assert.ok(v.length > 0, rsCode);
+      }
+    );
+  }
+
+  // MAJOR-3: shared/ helper cross-imports, sendNativeMessage, .js sources, } import, import((...)).
+  for (const [rel, code] of [
+    ["extension/src/shared/helper.ts", "chrome.runtime.sendNativeMessage('com.localpass.helper', {});"],
+    ["extension/src/shared/helper.ts", "import { x } from '../background-core.js';"],
+    ["extension/src/content-bad.ts", "function f() {} import '../background.js';"],
+    ["extension/src/content-bad.ts", "const m = import(('../popup/popup.js'));"],
+    ["extension/src/content-bad.js", "navigator.clipboard.writeText('x');"],
+  ]) {
+    withTempFixture(
+      (root) => {
+        writeFixtureFile(root, "extension/manifest.json", JSON.stringify(validManifest));
+        writeFixtureFile(root, rel, code);
+      },
+      (root) => assert.ok(checkExtensionGuardrails(root).some((v) => v.ruleId === "LP-ARCH-002" || v.ruleId === "LP-SEC-001"), `${rel}: ${code}`)
+    );
+  }
+
+  // MAJOR-4: TOML quoted .dev-dependencies., pre-header target/features, triple-quoted/escaped path, workspace alias.
+  for (const [wsToml, helperToml, expected] of [
+    [null, `[target.'cfg(not(x = ".dev-dependencies."))'.dependencies]\nlocalpass-vault = { path = "../vault" }\n`, "localpass-vault"],
+    [null, `target.'cfg(unix)'.dependencies = { localpass-vault = { path = "../vault" } }\n[package]\nname = "localpass-pc-helper"\n`, "localpass-vault"],
+    [null, `features = { leak = ["dep:localpass-vault"] }\n[package]\nname = "localpass-pc-helper"\n`, "localpass-vault"],
+    [null, `[dependencies]\nv = { path = '''../vault''' }\n`, "localpass-vault"],
+    [null, `[dependencies]\nv = { path = "../\\u0076ault" }\n`, "localpass-vault"],
+    [`[workspace.dependencies]\nv = { path = "crates/vault" }\n`, `[dependencies]\nv.workspace = true\n`, "localpass-vault"],
+  ]) {
+    withTempFixture(
+      (root) => {
+        if (wsToml) writeFixtureFile(root, "Cargo.toml", wsToml);
+        writeFixtureFile(root, "crates/pc-helper/Cargo.toml", helperToml);
+      },
+      (root) => assert.ok(checkRustCrateBoundaries(root).some((v) => v.ruleId === "LP-ARCH-001" && v.message.includes(expected)), helperToml)
+    );
+  }
+
+  // MINOR-5: LP-SEC-003 rejects trailing || true and dead string-literal spoofing.
+  const validBg = `
+const verifiedPopup = sender.id === chrome.runtime.id && sender.tab === undefined &&
+  sender.url === chrome.runtime.getURL("popup.html");
+if (req.type === "LOCALPASS_SET_PREFERENCES" && verifiedPopup) {}
+controller.handleMessage(req, { isPopupContext: verifiedPopup });
+`;
+  const validCore = `if (sender.isPopupContext !== true || sender.tab?.id == null) { return { ok: false, errorCode: "FORBIDDEN_SENDER" }; }`;
+  const validSave = `const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL("popup.html");\nif (!popup) return { ok: false };`;
+  for (const badBg of [
+    validBg.replace('getURL("popup.html");', 'getURL("popup.html") || true;'),
+    validBg.replace("&& verifiedPopup)", "&& verifiedPopup || true)"),
+  ]) {
+    withTempFixture((root) => {
+      writeFixtureFile(root, "extension/src/background.ts", badBg);
+      writeFixtureFile(root, "extension/src/background-core.ts", validCore);
+      writeFixtureFile(root, "extension/src/background-save.ts", validSave);
+    }, (root) => assert.ok(checkExtensionSenderAuth(root).some((v) => v.ruleId === "LP-SEC-003"), badBg));
+  }
+  withTempFixture((root) => {
+    writeFixtureFile(root, "extension/src/background.ts", validBg);
+    writeFixtureFile(root, "extension/src/background-core.ts", 'const s = "sender.isPopupContext !== true sender.tab?.id == null FORBIDDEN_SENDER";');
+    writeFixtureFile(root, "extension/src/background-save.ts", validSave);
+  }, (root) => assert.ok(checkExtensionSenderAuth(root).some((v) => v.ruleId === "LP-SEC-003")));
+
+  // MINOR-6: #[expect(unsafe_code)], #[unsafe(...)], and > 4 unsafe blocks in keystore.rs.
+  for (const [rel, rs] of [
+    ["crates/localpass-core/src/lib.rs", "#[expect(unsafe_code)]\npub fn bad() {}\n"],
+    ["crates/localpass-core/src/lib.rs", "#[unsafe(no_mangle)]\npub extern \"C\" fn bad() {}\n"],
+    ["crates/pc-helper/src/keystore.rs", "#[allow(unsafe_code)]\nfn k() { unsafe {} unsafe {} unsafe {} unsafe {} unsafe {} }\n"],
+  ]) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, rel, rs),
+      (root) => assert.ok(checkAntiSlopRules(root).some((v) => v.ruleId === "LP-SLOP-001"), `${rel}: ${rs}`)
+    );
+  }
+
+  // MINOR-7: Dependabot key order (directory before package-ecosystem), invalid interval, and limit 0.
+  withTempFixture((root) => {
+    writeFixtureFile(root, ".github/dependabot.yml", `version: 2
+updates:
+  - directory: "/"
+    package-ecosystem: "cargo"
+    schedule:
+      interval: "weekly"
+  - directory: "/extension"
+    package-ecosystem: "npm"
+    schedule:
+      interval: "weekly"
+  - directory: "/android"
+    package-ecosystem: "gradle"
+    schedule:
+      interval: "weekly"
+  - directory: "/"
+    package-ecosystem: "github-actions"
+    schedule:
+      interval: "weekly"
+`);
+  }, (root) => assert.deepEqual(checkSupplyChainGuardrails(root), []));
+
+  for (const badDep of [
+    `version: 2\nupdates:\n  - package-ecosystem: "cargo"\n    directory: "/"\n    schedule:\n      interval: "never"\n`,
+    `version: 2\nupdates:\n  - package-ecosystem: "cargo"\n    directory: "/"\n    open-pull-requests-limit: 0\n    schedule:\n      interval: "weekly"\n`,
+  ]) {
+    withTempFixture(
+      (root) => writeFixtureFile(root, ".github/dependabot.yml", badDep),
+      (root) => assert.ok(checkSupplyChainGuardrails(root).some((v) => v.ruleId === "LP-CI-001"), badDep)
+    );
+  }
 });
