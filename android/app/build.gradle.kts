@@ -141,7 +141,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
 
     // UniFFI JNA runtime (16 KB page-size compatible)
-    implementation("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
 
     // Display-only Unicode/IDNA formatting in UI
     implementation("com.ibm.icu:icu4j:76.1")
@@ -153,7 +153,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20260719")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
-    testImplementation("net.java.dev.jna:jna:5.17.0")
+    testImplementation("net.java.dev.jna:jna:5.19.1")
 
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
