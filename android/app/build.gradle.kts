@@ -147,12 +147,12 @@ dependencies {
     implementation("com.ibm.icu:icu4j:76.1")
 
     // Coroutines
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     // Unit testing
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20260719")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
     testImplementation("net.java.dev.jna:jna:5.17.0")
 
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
