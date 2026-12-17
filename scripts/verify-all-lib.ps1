@@ -376,71 +376,50 @@ function Convert-ChangedFilesToVerificationScope {
         [string[]]$ChangedFiles = @()
     )
 
-    $rust = $false
-    $extension = $false
-    $android = $false
-    $formal = $false
-    $conformance = $false
-
-    foreach ($raw in $ChangedFiles) {
-        if (-not $raw) { continue }
-        $rel = ($raw.Trim() -replace '\\', '/').TrimStart('/')
-        if (-not $rel) { continue }
-
-        if ($rel -match '^spec/' -or
-            $rel -eq 'scripts/verify-all.ps1' -or
-            $rel -eq 'scripts/verify-all-lib.ps1' -or
-            $rel -eq 'scripts/generate-qa-report.mjs') {
-            $rust = $true
-            $extension = $true
-            $android = $true
-            $formal = $true
-            $conformance = $true
-            continue
-        }
-
-        if ($rel -eq 'Cargo.toml' -or $rel -eq 'Cargo.lock' -or $rel -eq 'deny.toml' -or $rel -match '^crates/') {
-            $rust = $true
-        }
-        if ($rel -match '^crates/localpass-core/') {
-            $extension = $true
-            $android = $true
-        }
-        if ($rel -match '^crates/vault/' -or $rel -match '^crates/mobile-ffi/' -or $rel -match '^android/' -or $rel -match '^scripts/build-android-ffi\.') {
-            $android = $true
-        }
-        if ($rel -match '^crates/extension-wasm/' -or
-            $rel -match '^crates/pc-helper/' -or
-            $rel -match '^extension/' -or
-            $rel -eq 'scripts/build-extension-wasm.mjs') {
-            $extension = $true
-        }
-        if ($rel -match '^formal/[^/]+\.(?:tla|cfg|py)$') {
-            $formal = $true
-            $conformance = $true
-        }
-        if ($rel -match '^formal/conformance/') {
-            $conformance = $true
-            if ($rel -match '^formal/conformance/runners/rust/') { $rust = $true }
-            if ($rel -match '^formal/conformance/runners/android/') { $android = $true }
-        }
-        if ($rel -match '^android/app/src/test/.*/conformance/') {
-            $conformance = $true
-        }
-        if ($rel -match '^crates/e2e-tests/') {
-            $conformance = $true
+    $resolverScript = Join-Path $PSScriptRoot "resolve-verification-scope.mjs"
+    $cleanList = @()
+    foreach ($f in $ChangedFiles) {
+        if ($null -ne $f -and $f.Trim() -ne "") {
+            $cleanList += $f.Trim()
         }
     }
 
+    $jsonInput = ConvertTo-Json -InputObject @($cleanList) -Compress
+    if (-not $jsonInput) { $jsonInput = "[]" }
+    if ($cleanList.Count -eq 1 -and -not $jsonInput.StartsWith("[")) {
+        $jsonInput = "[$jsonInput]"
+    }
+
+    $tmpJson = $null
+    try {
+        if ($jsonInput.Length -gt 6000) {
+            $tmpJson = Join-Path ([System.IO.Path]::GetTempPath()) ("lp-scope-" + [guid]::NewGuid().ToString("N") + ".json")
+            [System.IO.File]::WriteAllText($tmpJson, $jsonInput, (New-Object System.Text.UTF8Encoding($false)))
+            $res = Invoke-ExternalCommand -FilePath "node" -Arguments @($resolverScript, "--files-file", $tmpJson)
+        } else {
+            $res = Invoke-ExternalCommand -FilePath "node" -Arguments @($resolverScript, "--files-json", $jsonInput)
+        }
+    } finally {
+        if ($tmpJson -and (Test-Path -LiteralPath $tmpJson)) {
+            Remove-Item -LiteralPath $tmpJson -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($res.ExitCode -ne 0) {
+        throw "resolve-verification-scope.mjs failed: $($res.Combined)"
+    }
+    $parsed = $res.StdOut | ConvertFrom-Json
+
     return [pscustomobject]@{
-        ChangedFiles = @($ChangedFiles)
-        Guardrails   = $true
-        Rust         = $rust
-        Extension    = $extension
-        Android      = $android
-        Formal       = $formal
-        Conformance  = $conformance
-        FullFallback = $false
+        ChangedFiles = @($parsed.changedFiles)
+        Guardrails   = [bool]$parsed.guardrails
+        SupplyChain  = [bool]$parsed.supplyChain
+        Rust         = [bool]$parsed.rust
+        Extension    = [bool]$parsed.extension
+        Android      = [bool]$parsed.android
+        Formal       = [bool]$parsed.formal
+        Conformance  = [bool]$parsed.conformance
+        FullFallback = [bool]$parsed.fullFallback
     }
 }
 
@@ -463,6 +442,7 @@ function Get-AffectedVerificationScope {
             return [pscustomobject]@{
                 ChangedFiles = @()
                 Guardrails   = $true
+                SupplyChain  = $true
                 Rust         = $true
                 Extension    = $true
                 Android      = $true

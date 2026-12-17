@@ -809,3 +809,33 @@ test("LP-DOC-001 validates FEATURE_MAP Quick Feature Index line ranges and modul
     }
   );
 });
+
+test("LP-CI-001 enforces single-source delegation to scripts/resolve-verification-scope.mjs", () => {
+  withTempFixture(
+    (root) => {
+      writeValidDependabot(root);
+      writeFixtureFile(root, "scripts/resolve-verification-scope.mjs", "export {};\n");
+      writeFixtureFile(
+        root,
+        ".github/workflows/ci.yml",
+        `jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "inline scope"
+  rust-qa:
+    if: needs.guardrails.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --locked
+`
+      );
+      writeFixtureFile(root, "scripts/verify-all-lib.ps1", "function Convert-ChangedFilesToVerificationScope {}\n");
+    },
+    (root) => {
+      const violations = checkSupplyChainGuardrails(root);
+      assert.ok(violations.some((v) => v.ruleId === "LP-CI-001" && v.rel === ".github/workflows/ci.yml"));
+      assert.ok(violations.some((v) => v.ruleId === "LP-CI-001" && v.rel === "scripts/verify-all-lib.ps1"));
+    }
+  );
+});
