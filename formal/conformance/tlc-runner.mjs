@@ -1,5 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -113,15 +114,50 @@ export function parseTlcOutput(stdout, stderr) {
   };
 }
 
+function buildTraceTlcArgs({ tmpDir, metaDir, formalDir, jarPath, allowDeadlock, cfgPath, tlaPath }) {
+  return [
+    "-Xmx256m",
+    "-XX:+UseParallelGC",
+    "-XX:TieredStopAtLevel=1",
+    `-Djava.io.tmpdir=${tmpDir}`,
+    `-DTLA-Library=${formalDir}`,
+    "-cp",
+    jarPath,
+    "tlc2.TLC",
+    "-nowarning",
+    "-workers",
+    "1",
+    "-metadir",
+    metaDir,
+    ...(allowDeadlock ? ["-deadlock"] : []),
+    "-config",
+    cfgPath,
+    tlaPath,
+  ];
+}
+
+function makeSpawnErrorResult(durationMs, message, stdout = "", stderr = "") {
+  return {
+    ok: false,
+    exitCode: -1,
+    durationMs,
+    stdout,
+    stderr,
+    parsed: {
+      ok: false,
+      isDeadlock: false,
+      violatedInvariant: null,
+      propertyViolated: false,
+      parseError: true,
+      lastTraceIdx: null,
+      stats: { statesGenerated: null, distinctStates: null, depth: null },
+      diagnostic: `Failed to execute Java/TLC: ${message}`,
+    },
+  };
+}
+
 /**
- * Run TLC on a TLA+ module + config in an isolated temporary directory.
- * @param {object} opts
- * @param {string} opts.moduleName
- * @param {string} opts.tlaContent
- * @param {string} opts.cfgContent
- * @param {string} [opts.formalDir]
- * @param {boolean} [opts.allowDeadlock]
- * @param {number} [opts.timeoutMs]
+ * Run TLC on a TLA+ module + config in an isolated temporary directory (synchronous).
  */
 export function runTlcModule({
   moduleName,
@@ -142,22 +178,15 @@ export function runTlcModule({
   fs.writeFileSync(tlaPath, tlaContent, "utf8");
   fs.writeFileSync(cfgPath, cfgContent, "utf8");
 
-  const args = [
-    `-Djava.io.tmpdir=${tmpDir}`,
-    `-DTLA-Library=${formalDir}`,
-    "-cp",
-    jarPath,
-    "tlc2.TLC",
-    "-nowarning",
-    "-workers",
-    "1",
-    "-metadir",
+  const args = buildTraceTlcArgs({
+    tmpDir,
     metaDir,
-    ...(allowDeadlock ? ["-deadlock"] : []),
-    "-config",
+    formalDir,
+    jarPath,
+    allowDeadlock,
     cfgPath,
     tlaPath,
-  ];
+  });
 
   const start = Date.now();
   try {
@@ -168,23 +197,7 @@ export function runTlcModule({
     });
     const durationMs = Date.now() - start;
     if (res.error) {
-      return {
-        ok: false,
-        exitCode: -1,
-        durationMs,
-        stdout: res.stdout ?? "",
-        stderr: res.stderr ?? "",
-        parsed: {
-          ok: false,
-          isDeadlock: false,
-          violatedInvariant: null,
-          propertyViolated: false,
-          parseError: true,
-          lastTraceIdx: null,
-          stats: { statesGenerated: null, distinctStates: null, depth: null },
-          diagnostic: `Failed to execute Java/TLC: ${res.error.message}`,
-        },
-      };
+      return makeSpawnErrorResult(durationMs, res.error.message, res.stdout ?? "", res.stderr ?? "");
     }
     const parsed = parseTlcOutput(res.stdout ?? "", res.stderr ?? "");
     return {
@@ -197,6 +210,93 @@ export function runTlcModule({
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run TLC on a TLA+ module + config asynchronously for bounded parallel batch checks.
+ */
+export async function runTlcModuleAsync({
+  moduleName,
+  tlaContent,
+  cfgContent,
+  formalDir = FORMAL_DIR,
+  allowDeadlock = false,
+  timeoutMs = 30000,
+}) {
+  const javaPath = resolveJavaPath();
+  const jarPath = resolveTlcJarPath();
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "lp-tlc-"));
+  const metaDir = path.join(tmpDir, "meta");
+  await fsp.mkdir(metaDir, { recursive: true });
+
+  const tlaPath = path.join(tmpDir, `${moduleName}.tla`);
+  const cfgPath = path.join(tmpDir, `${moduleName}.cfg`);
+  await Promise.all([
+    fsp.writeFile(tlaPath, tlaContent, "utf8"),
+    fsp.writeFile(cfgPath, cfgContent, "utf8"),
+  ]);
+
+  const args = buildTraceTlcArgs({
+    tmpDir,
+    metaDir,
+    formalDir,
+    jarPath,
+    allowDeadlock,
+    cfgPath,
+    tlaPath,
+  });
+
+  const start = Date.now();
+  try {
+    return await new Promise((resolve) => {
+      const child = spawn(javaPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+      const outChunks = [];
+      const errChunks = [];
+      let timedOut = false;
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+      }, timeoutMs);
+
+      child.stdout.on("data", (chunk) => outChunks.push(chunk));
+      child.stderr.on("data", (chunk) => errChunks.push(chunk));
+
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const stdout = Buffer.concat(outChunks).toString("utf8");
+        const stderr = Buffer.concat(errChunks).toString("utf8");
+        resolve(makeSpawnErrorResult(Date.now() - start, err.message, stdout, stderr));
+      });
+
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const durationMs = Date.now() - start;
+        const stdout = Buffer.concat(outChunks).toString("utf8");
+        const stderr = Buffer.concat(errChunks).toString("utf8");
+        if (timedOut) {
+          resolve(makeSpawnErrorResult(durationMs, `TLC timed out after ${timeoutMs}ms`, stdout, stderr));
+          return;
+        }
+        const parsed = parseTlcOutput(stdout, stderr);
+        resolve({
+          ok: parsed.ok && code === 0,
+          exitCode: code ?? -1,
+          durationMs,
+          stdout,
+          stderr,
+          parsed,
+        });
+      });
+    });
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -220,6 +320,7 @@ export function runExistingModel({
   const cfgPath = path.join(formalDir, `${modelName}.cfg`);
 
   const args = [
+    "-XX:+UseParallelGC",
     `-Djava.io.tmpdir=${tmpDir}`,
     `-DTLA-Library=${formalDir}`,
     "-cp",

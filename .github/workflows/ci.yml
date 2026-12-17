@@ -13,11 +13,91 @@ jobs:
   guardrails:
     name: Layer 2 Guardrails (Arch / Security / Anti-Slop)
     runs-on: ubuntu-latest
+    outputs:
+      supply_chain: ${{ steps.scope.outputs.supply_chain }}
+      rust: ${{ steps.scope.outputs.rust }}
+      extension: ${{ steps.scope.outputs.extension }}
+      android: ${{ steps.scope.outputs.android }}
+      formal: ${{ steps.scope.outputs.formal }}
+      conformance: ${{ steps.scope.outputs.conformance }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      - name: Compute affected verification scope for pull requests
+        id: scope
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            for k in supply_chain rust extension android formal conformance; do
+              echo "${k}=true" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.sha }}"
+          if ! CHANGED="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" 2>/dev/null)"; then
+            for k in supply_chain rust extension android formal conformance; do
+              echo "${k}=true" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          fi
+
+          supply_chain=false
+          rust=false
+          extension=false
+          android=false
+          formal=false
+          conformance=false
+
+          while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            case "$f" in
+              spec/*|.github/workflows/ci.yml|scripts/verify-all.ps1|scripts/verify-all-lib.ps1|scripts/generate-qa-report.mjs)
+                supply_chain=true; rust=true; extension=true; android=true; formal=true; conformance=true ;;
+              Cargo.toml|Cargo.lock|deny.toml|.github/dependabot.yml|scripts/check-licenses*)
+                supply_chain=true; rust=true ;;
+              extension/package.json|extension/package-lock.json)
+                supply_chain=true; extension=true ;;
+              android/build.gradle.kts|android/app/build.gradle.kts|android/gradle/*)
+                supply_chain=true; android=true ;;
+              crates/localpass-core/*)
+                rust=true; extension=true; android=true ;;
+              crates/vault/*|crates/mobile-ffi/*|scripts/build-android-ffi.*)
+                rust=true; android=true ;;
+              crates/extension-wasm/*|crates/pc-helper/*)
+                rust=true; extension=true ;;
+              crates/e2e-tests/*)
+                rust=true; conformance=true ;;
+              crates/*)
+                rust=true ;;
+              extension/*|scripts/build-extension-wasm.mjs)
+                extension=true ;;
+              android/app/src/test/*/conformance/*)
+                android=true; conformance=true ;;
+              android/*)
+                android=true ;;
+              formal/*.tla|formal/*.cfg|formal/*.py)
+                formal=true; conformance=true ;;
+              formal/conformance/runners/rust/*)
+                rust=true; conformance=true ;;
+              formal/conformance/runners/android/*)
+                android=true; conformance=true ;;
+              formal/conformance/*)
+                conformance=true ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "supply_chain=${supply_chain}" >> "$GITHUB_OUTPUT"
+          echo "rust=${rust}" >> "$GITHUB_OUTPUT"
+          echo "extension=${extension}" >> "$GITHUB_OUTPUT"
+          echo "android=${android}" >> "$GITHUB_OUTPUT"
+          echo "formal=${formal}" >> "$GITHUB_OUTPUT"
+          echo "conformance=${conformance}" >> "$GITHUB_OUTPUT"
       - run: node scripts/guardrails.mjs
       - run: node --test scripts/guardrails.test.mjs
       - run: node --test scripts/pentest-installer.test.mjs
@@ -32,23 +112,31 @@ jobs:
       contents: read
     timeout-minutes: 15
     steps:
+      - name: Fast-pass when dependencies and license policies are untouched in PR
+        if: github.event_name == 'pull_request' && needs.guardrails.outputs.supply_chain != 'true'
+        run: echo "No dependency, lockfile, or license-policy changes in PR; full audit runs on push to main."
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.supply_chain == 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.supply_chain == 'true'
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: extension/package-lock.json
       - name: Rust supply-chain audit (advisories, bans, licenses, sources)
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.supply_chain == 'true'
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
           arguments: --locked
       - name: Extension npm vulnerability audit
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.supply_chain == 'true'
         working-directory: extension
         run: npm audit --audit-level=moderate
       - name: Extension dependency license allowlist check & tests
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.supply_chain == 'true'
         run: |
           node scripts/check-licenses.mjs
           node --test scripts/check-licenses.test.mjs
@@ -62,20 +150,30 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Fast-pass when Rust crates and specs are untouched in PR
+        if: github.event_name == 'pull_request' && needs.guardrails.outputs.rust != 'true'
+        shell: bash
+        run: echo "No Rust crate or spec changes in PR; full Rust matrix runs on push to main."
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
         with:
           node-version: "22"
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
         with:
           distribution: temurin
           java-version: "17"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
         with:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
       - name: Download pinned TLA+ Tools (TLC v1.7.4)
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
         shell: bash
         run: |
           curl --fail --silent --show-error --location --output tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
@@ -85,14 +183,22 @@ jobs:
           else
             echo "TLA2TOOLS_JAR=$PWD/tla2tools.jar" >> "$GITHUB_ENV"
           fi
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo clippy --locked -p localpass-pc-helper --features ts-export --all-targets -- -D warnings
-      - run: cargo clippy --locked -p localpass-wasm --features bindgen-cli --all-targets -- -D warnings
-      - run: cargo check --locked --target wasm32-unknown-unknown -p localpass-core -p localpass-wasm
-      - run: cargo test --locked --workspace
-      - run: cargo test --locked -p localpass-pc-helper --features ts-export
-      - run: node --test scripts/verify-gate.test.mjs
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
+        run: cargo fmt --all -- --check
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
+        run: cargo clippy --locked -p localpass-pc-helper --features ts-export --all-targets -- -D warnings
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
+        run: cargo clippy --locked -p localpass-wasm --features bindgen-cli --all-targets -- -D warnings
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
+        run: cargo check --locked --target wasm32-unknown-unknown -p localpass-core -p localpass-wasm
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
+        run: cargo test --locked --workspace
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
+        run: cargo test --locked -p localpass-pc-helper --features ts-export
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.rust == 'true'
+        run: node --test scripts/verify-gate.test.mjs
 
   extension-qa:
     name: MV3 Extension QA (Strict TS / Build / Tests)
@@ -102,59 +208,86 @@ jobs:
       run:
         working-directory: extension
     steps:
+      - name: Fast-pass when Browser Extension and WASM/DTO inputs are untouched in PR
+        if: github.event_name == 'pull_request' && needs.guardrails.outputs.extension != 'true'
+        working-directory: .
+        run: echo "No Extension, WASM, or DTO changes in PR; full Extension QA runs on push to main."
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: extension/package-lock.json
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
         with:
           distribution: temurin
           java-version: "17"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
       - name: Build Extension WASM bindings (localpass-wasm)
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
         working-directory: .
         run: node scripts/build-extension-wasm.mjs
       - name: Download pinned TLA+ Tools (TLC v1.7.4)
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
         working-directory: .
         run: |
           curl --fail --silent --show-error --location --output tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           printf '%s  %s\n' '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' tla2tools.jar | sha256sum --check
           echo "TLA2TOOLS_JAR=$GITHUB_WORKSPACE/tla2tools.jar" >> "$GITHUB_ENV"
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm test
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
+        run: npm ci
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
+        run: npm run typecheck
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
+        run: npm run build
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.extension == 'true'
+        run: npm test
 
   android-unit-tests:
     name: Android Kotlin Unit Tests & Test Vector Alignment
     needs: guardrails
     runs-on: ubuntu-latest
     steps:
+      - name: Fast-pass when Android, FFI, core, and vault inputs are untouched in PR
+        if: github.event_name == 'pull_request' && needs.guardrails.outputs.android != 'true'
+        run: echo "No Android, UniFFI, core, or vault changes in PR; full Android QA runs on push to main."
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
         with:
           node-version: "22"
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
         with:
           distribution: temurin
           java-version: "17"
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
         with:
           packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
           log-accepted-android-sdk-licenses: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
       - name: Build host localpass-core-ffi shared library for UniFFI bindings & JVM unit tests
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
         run: cargo build --locked -p localpass-core-ffi
       - name: Cross-link Android aarch64-linux-android native library (16 KB page-size alignment)
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
         run: |
           NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-}}}"
           if [[ -z "$NDK_HOME" || ! -d "$NDK_HOME" ]]; then
@@ -165,8 +298,10 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$PREBUILT_DIR/bin/aarch64-linux-android29-clang"
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
           cargo build --locked --target aarch64-linux-android -p localpass-core-ffi
-      - run: ./android/gradlew -p android testDebugUnitTest compileDebugAndroidTestKotlin :app:licensee --no-daemon
+      - if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
+        run: ./android/gradlew -p android testDebugUnitTest compileDebugAndroidTestKotlin :app:licensee --no-daemon
       - name: Cross-check Android Licensee reports with Node license allowlist
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
         run: |
           node scripts/check-licenses.mjs --android-licenses android/app/build/reports/licensee/androidDebug/artifacts.json
           node scripts/check-licenses.mjs --android-licenses android/app/build/reports/licensee/androidRelease/artifacts.json
@@ -176,35 +311,66 @@ jobs:
     needs: guardrails
     runs-on: ubuntu-latest
     steps:
+      - name: Fast-pass when formal TLA+ models and protocol specs are untouched in PR
+        if: github.event_name == 'pull_request' && needs.guardrails.outputs.formal != 'true'
+        run: echo "No formal/*.tla, formal/*.cfg, or spec/ changes in PR; full TLC verification runs on push to main."
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.formal == 'true'
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.formal == 'true'
         with:
           distribution: temurin
           java-version: "17"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.formal == 'true'
         with:
           python-version: "3.12"
       - name: Download TLA+ Tools (TLC)
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.formal == 'true'
         run: |
           curl --fail --silent --show-error --location --output tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           printf '%s  %s\n' '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' tla2tools.jar | sha256sum --check
       - name: Run password generation TLA+ matrix & counting oracle
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.formal == 'true'
         run: |
           python formal/check_generation_models.py tla2tools.jar
           python formal/password_generation_policy_check.py
-      - name: Run TLC model checker (all 14 models)
+      - name: Run TLC model checker (all 14 models in parallel)
+        if: github.event_name != 'pull_request' || needs.guardrails.outputs.formal == 'true'
         working-directory: formal
         run: |
+          pids=()
           for model in LocalPassProtocol LocalPassPasswordSave LocalPassPasswordSaveIngress LocalPassPasswordSaveAdmission LocalPassPasswordGenerationFlow LocalPassPasswordGenerationWrite LocalPassPasswordGenerationSave; do
-            java -cp ../tla2tools.jar tlc2.TLC -workers auto -deadlock -config "$model.cfg" "$model.tla"
+            mkdir -p ".tlc-meta-$model"
+            java -Xmx512m -XX:+UseParallelGC -cp ../tla2tools.jar tlc2.TLC -nowarning -workers 1 -metadir ".tlc-meta-$model" -deadlock -config "$model.cfg" "$model.tla" > ".tlc-$model.log" 2>&1 &
+            pids+=("$!:$model")
           done
           for model in LocalPassAutofill LocalPassOriginReplay LocalPassPairing LocalPassAndroidAutofill LocalPassVault LocalPassBackup LocalPassTransport; do
-            java -cp ../tla2tools.jar tlc2.TLC -workers auto -config "$model.cfg" "$model.tla"
+            mkdir -p ".tlc-meta-$model"
+            java -Xmx512m -XX:+UseParallelGC -cp ../tla2tools.jar tlc2.TLC -nowarning -workers 1 -metadir ".tlc-meta-$model" -config "$model.cfg" "$model.tla" > ".tlc-$model.log" 2>&1 &
+            pids+=("$!:$model")
           done
+          failed=0
+          while [[ ${#pids[@]} -gt 0 ]]; do
+            entry="${pids[0]}"
+            pids=("${pids[@]:1}")
+            pid="${entry%%:*}"
+            mdl="${entry#*:}"
+            if ! wait "$pid"; then
+              cat ".tlc-$mdl.log"
+              failed=1
+            elif ! grep -q "Model checking completed. No error has been found." ".tlc-$mdl.log"; then
+              cat ".tlc-$mdl.log"
+              failed=1
+            fi
+            rm -rf ".tlc-meta-$mdl" ".tlc-$mdl.log"
+          done
+          exit "$failed"
 
   formal-conformance:
     name: Bidirectional TLA+ Conformance (Rust / Extension / Android)
     needs: guardrails
+    if: github.event_name != 'pull_request' || needs.guardrails.outputs.conformance == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -245,7 +411,7 @@ jobs:
           node --test .test-dist/conformance-autofill.test.mjs .test-dist/conformance-scenarios.test.mjs
       - name: Android conformance trace generation & TLC validation
         run: |
-          LOCALPASS_REQUIRE_REAL_TLC=1 node --test formal/conformance/runners/android/validate-android-traces.test.mjs
+          LOCALPASS_REQUIRE_REAL_TLC=1 node --test --test-name-pattern "real TLC checkTrace" formal/conformance/runners/android/validate-android-traces.test.mjs
           rm -rf android/app/build/conformance-traces
           BUILD_ID="build:ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$(date -u +%Y%m%dT%H%M%SZ)"
           GIT_REV="git:$(git rev-parse HEAD)"

@@ -6,12 +6,13 @@ import { fileURLToPath } from "node:url";
 import { validateHygiene } from "./hygiene.mjs";
 import {
   createReferenceRunner,
-  deriveAndVerifyScenarios,
+  deriveAndVerifyScenariosAsync,
+  loadAndVerifyCommittedScenarioBundles,
   runScenario,
   runScenarioBundle,
 } from "./scenario-runner.mjs";
 import { validateSchema } from "./schema.mjs";
-import { checkTrace, formatTraceReport } from "./trace-checker.mjs";
+import { checkTracesParallel, formatTraceReport } from "./trace-checker.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, "fixtures");
@@ -57,13 +58,16 @@ function runHygieneUnitTests() {
   return { hygieneChecks: secretCases.length + 1 };
 }
 
-function runDirection1FixtureTests() {
+async function runDirection1FixtureTests() {
   const files = fs.readdirSync(FIXTURES_DIR).filter((f) => f.endsWith(".json")).sort();
+  const traces = files.map((file) => loadJson(path.join(FIXTURES_DIR, file)));
+  const reports = await checkTracesParallel(traces);
   const results = [];
 
-  for (const file of files) {
-    const trace = loadJson(path.join(FIXTURES_DIR, file));
-    const report = checkTrace(trace);
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const trace = traces[i];
+    const report = reports[i];
     const isNegative = file.startsWith("neg-");
 
     if (!isNegative) {
@@ -104,8 +108,10 @@ function runDirection1FixtureTests() {
   return results;
 }
 
-function runDirection2ScenarioTests() {
-  const bundles = deriveAndVerifyScenarios({ writeFiles: true });
+async function runDirection2ScenarioTests({ regenerate = false } = {}) {
+  const bundles = regenerate
+    ? await deriveAndVerifyScenariosAsync({ writeFiles: true })
+    : loadAndVerifyCommittedScenarioBundles();
   const conformingRunner = createReferenceRunner({ target: "rust" });
   const bundleReports = bundles.map((b) => runScenarioBundle(b, conformingRunner));
   for (const r of bundleReports) {
@@ -134,11 +140,12 @@ function runDirection2ScenarioTests() {
   };
 }
 
-function main() {
+async function main() {
+  const regenerate = process.argv.slice(2).includes("--regenerate");
   const start = Date.now();
   const hygiene = runHygieneUnitTests();
-  const fixtures = runDirection1FixtureTests();
-  const scenarios = runDirection2ScenarioTests();
+  const fixtures = await runDirection1FixtureTests();
+  const scenarios = await runDirection2ScenarioTests({ regenerate });
   const durationMs = Date.now() - start;
 
   const summary = {
@@ -151,4 +158,7 @@ function main() {
   console.log(JSON.stringify(summary, null, 2));
 }
 
-main();
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

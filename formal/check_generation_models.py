@@ -54,7 +54,7 @@ def run(case):
     if witness:
         cfg=cfg.replace("INVARIANTS ", "INVARIANTS "+witness+" ")
     (here/"test.cfg").write_text(cfg)
-    p=subprocess.run([java,"-Xmx256m","-XX:+UseParallelGC",f"-Djava.io.tmpdir={here}","-cp",jar,"tlc2.TLC","-workers","1","-deadlock","-config","test.cfg",name+".tla"],cwd=here,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace")
+    p=subprocess.run([java,"-Xmx256m","-XX:+UseParallelGC","-XX:TieredStopAtLevel=1",f"-Djava.io.tmpdir={here}","-cp",jar,"tlc2.TLC","-workers","1","-deadlock","-config","test.cfg",name+".tla"],cwd=here,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace")
     log=p.stdout
     (here/"result.log").write_text(log,encoding="utf-8")
     ok=(p.returncode==0 and "No error has been found" in log) if expect=="PASS" else (p.returncode in (12,13) and re.search(r"(?:Invariant|property) "+expect+r" is violated",log) is not None)
@@ -62,7 +62,12 @@ def run(case):
     print(("OK" if ok else "FAIL"), label, p.returncode, *detail, flush=True)
     return ok
 print(work, flush=True)
-with ThreadPoolExecutor(max_workers=2) as pool:
+workers = int(os.environ.get("LOCALPASS_TLC_WORKERS") or min(8, max(2, os.cpu_count() or 4)))
+with ThreadPoolExecutor(max_workers=workers) as pool:
     results=list(pool.map(run,cases))
 print(f"{sum(results)}/{len(results)} checks returned their expected result")
-sys.exit(0 if all(results) else 1)
+if all(results):
+    import shutil
+    shutil.rmtree(work, ignore_errors=True)
+    sys.exit(0)
+sys.exit(1)

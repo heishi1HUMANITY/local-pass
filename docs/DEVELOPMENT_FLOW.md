@@ -32,9 +32,10 @@ This repository follows the **Inverted Pyramid** engineering model: invest prima
 
 1. Identify target `FEAT-xx` in `docs/FEATURE_MAP.md`.
 2. Make minimal, boundary-respecting changes (never duplicate crypto/origin logic; never add workaround comments or raw timers).
-3. Run the single unified gate:
+3. Run the verification gate (`-Profile affected` during scoped ticket iteration to skip unaffected layers, or `-Profile full` for cross-cutting/formal/release verification):
    ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1
+   powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1 -Profile affected
+   powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1 -Profile full
    ```
 4. **Promote Downward Rule (Codebase Gardening)**:
    Whenever a bug or agent mistake occurs, resolve it at the lowest feasible pyramid layer:
@@ -48,7 +49,7 @@ This repository follows the **Inverted Pyramid** engineering model: invest prima
 ## 3. Artifact-First Code Review
 
 Reviewers inspect verification artifacts before reading line-by-line diffs:
-- [docs/verification/latest-report.md](verification/latest-report.md): Auto-generated pass/fail report from `scripts/verify-all.ps1` across guardrails, Clippy, Rust unit/property/state-machine/E2E/conformance tests, extension build/tests, Android JUnit unit tests and fresh trace inventory validation, all 14 TLC v1.7.4 TLA+ models, and bidirectional TLA+ conformance checks (with `-Profile no-android` clearly marked as a scoped `PARTIAL` run rather than a full `PASS`).
+- [docs/verification/latest-report.md](verification/latest-report.md): Auto-generated pass/fail report from `scripts/verify-all.ps1` across guardrails, Clippy, Rust unit/property/state-machine/E2E/conformance tests, extension build/tests, Android JUnit unit tests and fresh trace inventory validation, all 14 TLC v1.7.4 TLA+ models, and bidirectional TLA+ conformance checks (with `-Profile affected` and `-Profile no-android` clearly marked as scoped `SCOPED PASS` / `PARTIAL` runs rather than an unqualified `full` `PASS`).
 - [docs/verification/tla-coverage-report.md](verification/tla-coverage-report.md): Live TLC v1.7.4 state-space metrics and requirement-by-requirement coverage across all 14 TLA+ models (`FEAT-01` through `FEAT-09`).
 - [docs/verification/state-chart.md](verification/state-chart.md): Verified protocol & approval gate state transitions.
 - [docs/security/THREAT_MODEL.md](security/THREAT_MODEL.md): Architecture-level threat model across all 4 trust boundaries, STRIDE traceability, and Rust FFI/WASM boundary contracts.

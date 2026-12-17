@@ -2,6 +2,24 @@ name: Distribution
 on:
   pull_request:
     branches: [main]
+    paths:
+      - '.github/workflows/distribution.yml'
+      - 'docs/DISTRIBUTION.md'
+      - 'scripts/install-native-host.ps1'
+      - 'scripts/uninstall-native-host.ps1'
+      - 'scripts/build-android-ffi.ps1'
+      - 'scripts/build-android-ffi.sh'
+      - 'scripts/build-extension-wasm.mjs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/*/Cargo.toml'
+      - 'extension/manifest.json'
+      - 'extension/build.mjs'
+      - 'extension/package.json'
+      - 'extension/package-lock.json'
+      - 'android/build.gradle.kts'
+      - 'android/app/build.gradle.kts'
+      - 'android/gradle/**'
   push:
     tags: ['v*']
 permissions:
@@ -84,6 +102,7 @@ jobs:
           path: localpass-android-preview.zip
           if-no-files-found: error
   supply-chain-audit:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
