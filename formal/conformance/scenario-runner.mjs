@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateHygiene } from "./hygiene.mjs";
 import { SCHEMA_VERSION, validateSchema } from "./schema.mjs";
-import { checkTrace } from "./trace-checker.mjs";
+import { checkTrace, checkTracesParallel } from "./trace-checker.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const SCENARIOS_DIR = path.join(__dirname, "scenarios");
@@ -570,6 +570,165 @@ export function deriveAndVerifyScenarios(options = {}) {
         fs.writeFileSync(outPath, nextContent, "utf8");
       }
     }
+  }
+
+  return bundles;
+}
+
+/**
+ * Parallel async variant of deriveAndVerifyScenarios.
+ */
+export async function deriveAndVerifyScenariosAsync(options = {}) {
+  const writeFiles = options.writeFiles !== false;
+  const outDir = options.outDir ?? SCENARIOS_DIR;
+  const formalDir = options.formalDir;
+  const blueprints = buildBlueprintScenarios();
+
+  const flatItems = [];
+  for (const group of blueprints) {
+    for (const sc of group.scenarios) {
+      const schemaRes = validateSchema(sc.trace);
+      if (!schemaRes.ok) {
+        throw new Error(
+          `Scenario "${sc.scenarioId}" failed schema validation: ${schemaRes.errors[0].message}`
+        );
+      }
+      const hygieneRes = validateHygiene(sc.trace);
+      if (!hygieneRes.ok) {
+        throw new Error(
+          `Scenario "${sc.scenarioId}" failed hygiene validation: ${hygieneRes.violations[0].message}`
+        );
+      }
+      flatItems.push({ group, sc });
+    }
+  }
+
+  const tlcResults = await checkTracesParallel(
+    flatItems.map((item) => item.sc.trace),
+    { formalDir }
+  );
+
+  const byModel = new Map();
+  for (let i = 0; i < flatItems.length; i++) {
+    const { group, sc } = flatItems[i];
+    const tlcRes = tlcResults[i];
+    if (!tlcRes.ok) {
+      throw new Error(
+        `Scenario "${sc.scenarioId}" is not a valid ${group.model} trace: ${tlcRes.summary}`
+      );
+    }
+    if (!byModel.has(group.model)) {
+      byModel.set(group.model, []);
+    }
+    byModel.get(group.model).push({
+      scenarioId: sc.scenarioId,
+      category: sc.category,
+      description: sc.description,
+      tlcStatesGenerated: tlcRes.tlcStats?.statesGenerated ?? null,
+      trace: sc.trace,
+      expectedOutcomes: sc.trace.events.map((ev, idx) => ({
+        step: idx,
+        action: ev.action,
+        expectedDecision: ev.decision,
+        expectedState: ev.expectedState ?? null,
+      })),
+    });
+  }
+
+  if (writeFiles) {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+
+  const bundles = [];
+  for (const group of blueprints) {
+    const bundle = {
+      schemaVersion: SCHEMA_VERSION,
+      model: group.model,
+      feature: group.feature,
+      tlcVerified: true,
+      scenarios: byModel.get(group.model) ?? [],
+    };
+    bundles.push(bundle);
+    if (writeFiles) {
+      const outPath = path.join(outDir, `${group.model}.scenarios.json`);
+      const nextContent = JSON.stringify(bundle, null, 2) + "\n";
+      const existingContent = fs.existsSync(outPath)
+        ? fs.readFileSync(outPath, "utf8").replace(/\r\n/g, "\n")
+        : null;
+      if (existingContent !== nextContent) {
+        fs.writeFileSync(outPath, nextContent, "utf8");
+      }
+    }
+  }
+  return bundles;
+}
+
+/**
+ * Load committed scenario bundles under formal/conformance/scenarios/ and verify
+ * schema, secret hygiene, and exact structural alignment against buildBlueprintScenarios()
+ * without re-spawning 11 TLC JVMs or rewriting tracked files on disk.
+ */
+export function loadAndVerifyCommittedScenarioBundles(options = {}) {
+  const outDir = options.outDir ?? SCENARIOS_DIR;
+  const blueprints = buildBlueprintScenarios();
+  const bundles = [];
+
+  for (const group of blueprints) {
+    const bundlePath = path.join(outDir, `${group.model}.scenarios.json`);
+    if (!fs.existsSync(bundlePath)) {
+      throw new Error(
+        `Committed scenario bundle missing: ${bundlePath}. Run with --regenerate to derive via TLC.`
+      );
+    }
+    const diskBundle = JSON.parse(fs.readFileSync(bundlePath, "utf8"));
+    if (
+      diskBundle.schemaVersion !== SCHEMA_VERSION ||
+      diskBundle.model !== group.model ||
+      diskBundle.feature !== group.feature ||
+      diskBundle.tlcVerified !== true ||
+      !Array.isArray(diskBundle.scenarios) ||
+      diskBundle.scenarios.length !== group.scenarios.length
+    ) {
+      throw new Error(
+        `Scenario bundle header/count drift in ${bundlePath}. Run with --regenerate to sync via TLC.`
+      );
+    }
+    const hygieneBundle = validateHygiene(diskBundle);
+    if (!hygieneBundle.ok) {
+      throw new Error(
+        `Scenario bundle hygiene violation in ${bundlePath}: ${hygieneBundle.violations[0].message}`
+      );
+    }
+
+    for (let i = 0; i < group.scenarios.length; i++) {
+      const bp = group.scenarios[i];
+      const diskSc = diskBundle.scenarios[i];
+      const schemaRes = validateSchema(diskSc?.trace);
+      if (!schemaRes.ok) {
+        throw new Error(
+          `Scenario "${bp.scenarioId}" failed schema validation in ${bundlePath}: ${schemaRes.errors[0].message}`
+        );
+      }
+      const expectedOutcomes = bp.trace.events.map((ev, idx) => ({
+        step: idx,
+        action: ev.action,
+        expectedDecision: ev.decision,
+        expectedState: ev.expectedState ?? null,
+      }));
+      if (
+        diskSc.scenarioId !== bp.scenarioId ||
+        diskSc.category !== bp.category ||
+        JSON.stringify(diskSc.trace) !== JSON.stringify(bp.trace) ||
+        JSON.stringify(diskSc.expectedOutcomes) !== JSON.stringify(expectedOutcomes) ||
+        typeof diskSc.tlcStatesGenerated !== "number" ||
+        diskSc.tlcStatesGenerated <= 0
+      ) {
+        throw new Error(
+          `Scenario "${bp.scenarioId}" in ${bundlePath} drifted from blueprint. Run with --regenerate to re-verify via TLC.`
+        );
+      }
+    }
+    bundles.push(diskBundle);
   }
 
   return bundles;

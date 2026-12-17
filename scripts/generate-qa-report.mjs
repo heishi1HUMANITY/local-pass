@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
-const ALLOWED_PROFILES = new Set(["full", "no-android"]);
+const ALLOWED_PROFILES = new Set(["full", "no-android", "affected"]);
 const ALLOWED_STATUSES = new Set(["PASS", "FAIL", "PARTIAL", "NOT_RUN", "SKIPPED", "UNKNOWN"]);
 const ALLOWED_VALUE_FLAGS = new Set([
   "--profile",
@@ -72,7 +72,7 @@ const getOpt = (name, fallback) => (parsedArgs.has(name) ? parsedArgs.get(name) 
 
 const profile = getOpt("profile", "full");
 if (!ALLOWED_PROFILES.has(profile)) {
-  console.error(`[qa-report] Invalid --profile "${profile}"; expected "full" or "no-android"`);
+  console.error(`[qa-report] Invalid --profile "${profile}"; expected "full", "no-android", or "affected"`);
   process.exit(2);
 }
 
@@ -149,6 +149,26 @@ if (profile === "full") {
     nonAndroidPass && androidExcluded && conformanceScoped
       ? "PARTIAL (scoped: no-android — NOT a full PASS)"
       : "FAIL";
+} else if (profile === "affected") {
+  const optionalStatuses = [
+    fmtStatus,
+    clippyStatus,
+    rustTestsStatus,
+    extTypecheckStatus,
+    extBuildStatus,
+    extTestStatus,
+    androidTestsStatus,
+    tlaStatus,
+  ];
+  const allowedAffectedLayer = new Set(["PASS", "SKIPPED"]);
+  const allowedAffectedConformance = new Set(["PASS", "PARTIAL", "SKIPPED"]);
+  const validAffected =
+    guardrailsStatus === "PASS" &&
+    optionalStatuses.every((s) => allowedAffectedLayer.has(s)) &&
+    allowedAffectedConformance.has(conformanceStatus);
+  overallGate = validAffected
+    ? "SCOPED PASS (profile: affected — NOT a full PASS)"
+    : "FAIL";
 }
 
 const tlaCheckLabel = tlaModelCount

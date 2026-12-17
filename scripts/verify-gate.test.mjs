@@ -264,3 +264,114 @@ test("verify-all-lib.ps1 Assert-ReportOverallGate rejects FAIL report under full
     assert.notEqual(assertRes.status, 0);
   });
 });
+
+test("generate-qa-report.mjs and Assert-ReportOverallGate enforce strict affected profile semantics", () => {
+  withTempDir((dir) => {
+    const out = path.join(dir, "affected-report.md");
+
+    const affectedPass = runReport([
+      "--profile", "affected",
+      "--guardrails", "PASS",
+      "--fmt", "SKIPPED",
+      "--clippy", "SKIPPED",
+      "--rust-tests", "SKIPPED",
+      "--ext-typecheck", "PASS",
+      "--ext-build", "PASS",
+      "--ext-tests", "PASS",
+      "--android-tests", "SKIPPED",
+      "--tla-status", "SKIPPED",
+      "--conformance-status", "SKIPPED",
+      "--out", out,
+    ]);
+    assert.equal(affectedPass.status, 0);
+    const reportText = fs.readFileSync(out, "utf8");
+    assert.match(reportText, /\*\*Overall Gate\*\*:\s*\*\*SCOPED PASS \(profile: affected — NOT a full PASS\)\*\*/);
+
+    const psGateOk = runPs(`
+      $ErrorActionPreference = 'Stop'
+      . '${LIB_PS1}'
+      Assert-ReportOverallGate -ReportPath '${out}' -Profile 'affected'
+    `);
+    assert.equal(psGateOk.status, 0, psGateOk.stderr);
+
+    // Must never satisfy full profile gate assertion
+    const psFullReject = runPs(`
+      $ErrorActionPreference = 'Stop'
+      . '${LIB_PS1}'
+      Assert-ReportOverallGate -ReportPath '${out}' -Profile 'full'
+    `);
+    assert.notEqual(psFullReject.status, 0);
+
+    // affected profile must FAIL if guardrails is SKIPPED or any executed layer is FAIL/NOT_RUN
+    for (const [flag, val] of [
+      ["--guardrails", "SKIPPED"],
+      ["--ext-tests", "FAIL"],
+      ["--android-tests", "NOT_RUN"],
+    ]) {
+      const badArgs = [
+        "--profile", "affected",
+        "--guardrails", "PASS",
+        "--fmt", "SKIPPED",
+        "--clippy", "SKIPPED",
+        "--rust-tests", "SKIPPED",
+        "--ext-typecheck", "PASS",
+        "--ext-build", "PASS",
+        "--ext-tests", "PASS",
+        "--android-tests", "SKIPPED",
+        "--tla-status", "SKIPPED",
+        "--conformance-status", "SKIPPED",
+        "--out", out,
+      ];
+      badArgs[badArgs.indexOf(flag) + 1] = val;
+      assert.equal(runReport(badArgs).status, 0);
+      assert.match(fs.readFileSync(out, "utf8"), /\*\*Overall Gate\*\*:\s*\*\*FAIL\*\*/);
+    }
+  });
+});
+
+test("verify-all-lib.ps1 Convert-ChangedFilesToVerificationScope and npm lockfile stamp helpers map dependencies accurately", () => {
+  withTempDir((dir) => {
+    const extDir = path.join(dir, "extension");
+    fs.mkdirSync(path.join(extDir, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(extDir, "package-lock.json"), '{"lockfileVersion":3,"name":"t"}\n', "utf8");
+    fs.writeFileSync(path.join(extDir, "node_modules", ".package-lock.json"), "{}\n", "utf8");
+
+    const psRes = runPs(`
+      $ErrorActionPreference = 'Stop'
+      . '${LIB_PS1}'
+
+      $docsOnly = Convert-ChangedFilesToVerificationScope -ChangedFiles @('docs/DEVELOPMENT_FLOW.md', 'scripts/guardrails.mjs')
+      if ($docsOnly.Rust -or $docsOnly.Extension -or $docsOnly.Android -or $docsOnly.Formal -or $docsOnly.Conformance -or -not $docsOnly.Guardrails) {
+        throw "Docs/guardrails change should only trigger Guardrails"
+      }
+
+      $extOnly = Convert-ChangedFilesToVerificationScope -ChangedFiles @('extension/src/popup/popup.ts')
+      if (-not $extOnly.Extension -or $extOnly.Rust -or $extOnly.Android -or $extOnly.Formal) {
+        throw "Extension-only change mapped incorrectly"
+      }
+
+      $coreChange = Convert-ChangedFilesToVerificationScope -ChangedFiles @('crates/localpass-core/src/origin.rs')
+      if (-not ($coreChange.Rust -and $coreChange.Extension -and $coreChange.Android) -or $coreChange.Formal) {
+        throw "localpass-core change must trigger Rust, Extension, and Android"
+      }
+
+      $specChange = Convert-ChangedFilesToVerificationScope -ChangedFiles @('spec/protocol.md')
+      if (-not ($specChange.Rust -and $specChange.Extension -and $specChange.Android -and $specChange.Formal -and $specChange.Conformance)) {
+        throw "spec/ change must trigger all layers"
+      }
+
+      if (Test-ExtensionNodeModulesCurrent -ExtDir '${extDir}') {
+        throw "Expected un-stamped node_modules to report false"
+      }
+      Save-ExtensionNodeModulesStamp -ExtDir '${extDir}'
+      if (-not (Test-ExtensionNodeModulesCurrent -ExtDir '${extDir}')) {
+        throw "Expected stamped node_modules to report true"
+      }
+      [System.IO.File]::WriteAllText('${path.join(extDir, "package-lock.json")}', '{"lockfileVersion":3,"name":"changed"}')
+      if (Test-ExtensionNodeModulesCurrent -ExtDir '${extDir}') {
+        throw "Expected modified package-lock.json to invalidate stamp"
+      }
+    `);
+    assert.equal(psRes.status, 0, `${psRes.stderr}\n${psRes.stdout}`);
+  });
+});

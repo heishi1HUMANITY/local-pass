@@ -1,5 +1,63 @@
 Set-StrictMode -Version Latest
 
+function Test-IsWindowsPlatform {
+    if ($env:OS -eq "Windows_NT") {
+        return $true
+    }
+    if ($PSVersionTable.PSVersion.Major -ge 6 -and $IsWindows) {
+        return $true
+    }
+    return $false
+}
+
+function Resolve-NpmExe {
+    if (Test-IsWindowsPlatform) {
+        return "npm.cmd"
+    }
+    return "npm"
+}
+
+function Resolve-PythonExe {
+    foreach ($cand in @("python", "python3")) {
+        $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+        if ($cmd) {
+            return $cmd.Source
+        }
+    }
+    return "python"
+}
+
+function Resolve-GradlewPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot
+    )
+    if (Test-IsWindowsPlatform) {
+        return (Join-Path $RepoRoot "android\gradlew.bat")
+    }
+    return (Join-Path $RepoRoot "android/gradlew")
+}
+
+function Escape-ProcessArguments {
+    param(
+        [string[]]$Arguments = @()
+    )
+    $escapedArgs = @()
+    foreach ($arg in $Arguments) {
+        if ($null -eq $arg -or $arg -eq "") {
+            $escapedArgs += '""'
+        } elseif ($arg -match '[\s"]') {
+            $q = $arg -replace '(\\*)"', '$1$1\"'
+            $q = $q -replace '(\\+)$', '$1$1'
+            $escapedArgs += ('"' + $q + '"')
+        } else {
+            $escapedArgs += $arg
+        }
+    }
+    return ($escapedArgs -join " ")
+}
+
 function Invoke-ExternalCommand {
     [CmdletBinding()]
     param(
@@ -10,7 +68,9 @@ function Invoke-ExternalCommand {
         [Parameter(Mandatory = $false)]
         [string]$WorkingDirectory = "",
         [Parameter(Mandatory = $false)]
-        [switch]$StreamOutput
+        [switch]$StreamOutput,
+        [Parameter(Mandatory = $false)]
+        [switch]$ShowOutputOnFailure
     )
 
     $resolvedExe = $FilePath
@@ -32,22 +92,7 @@ function Invoke-ExternalCommand {
     if ($WorkingDirectory) {
         $psi.WorkingDirectory = $WorkingDirectory
     }
-
-    $escapedArgs = @()
-    foreach ($arg in $Arguments) {
-        if ($null -eq $arg) {
-            $escapedArgs += '""'
-        } elseif ($arg -eq "") {
-            $escapedArgs += '""'
-        } elseif ($arg -match '[\s"]') {
-            $q = $arg -replace '(\\*)"', '$1$1\"'
-            $q = $q -replace '(\\+)$', '$1$1'
-            $escapedArgs += ('"' + $q + '"')
-        } else {
-            $escapedArgs += $arg
-        }
-    }
-    $psi.Arguments = ($escapedArgs -join " ")
+    $psi.Arguments = Escape-ProcessArguments -Arguments $Arguments
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
@@ -63,7 +108,8 @@ function Invoke-ExternalCommand {
     $exitCode = $proc.ExitCode
     $proc.Dispose()
 
-    if ($StreamOutput) {
+    $shouldPrint = $StreamOutput -or ($ShowOutputOnFailure -and $exitCode -ne 0)
+    if ($shouldPrint) {
         if ($stdout) { Write-Host $stdout.TrimEnd("`r", "`n") }
         if ($stderr) { Write-Host $stderr.TrimEnd("`r", "`n") }
     }
@@ -78,13 +124,7 @@ function Invoke-ExternalCommand {
 }
 
 function Get-JavaExeNames {
-    $isWin = $false
-    if ($env:OS -eq "Windows_NT") {
-        $isWin = $true
-    } elseif ($PSVersionTable.PSVersion.Major -ge 6 -and $IsWindows) {
-        $isWin = $true
-    }
-    if ($isWin) {
+    if (Test-IsWindowsPlatform) {
         return @{ Java = "java.exe"; Javac = "javac.exe" }
     }
     return @{ Java = "java"; Javac = "javac" }
@@ -137,7 +177,15 @@ function Resolve-JavaExe {
     }
     $cmd = Get-Command java -ErrorAction SilentlyContinue
     if ($cmd -and $cmd.Source) {
-        $binDir = Split-Path -Parent $cmd.Source
+        $resolvedCmd = $cmd.Source
+        $item = Get-Item -LiteralPath $resolvedCmd -ErrorAction SilentlyContinue
+        if ($item -and $item.Target) {
+            $targetPath = if ($item.Target -is [array]) { $item.Target[0] } else { $item.Target }
+            if (Test-Path -LiteralPath $targetPath) {
+                $resolvedCmd = (Resolve-Path -LiteralPath $targetPath).Path
+            }
+        }
+        $binDir = Split-Path -Parent $resolvedCmd
         $maybeHome = Split-Path -Parent $binDir
         if ($maybeHome) {
             $candidates.Add($maybeHome)
@@ -181,7 +229,7 @@ function Resolve-AndroidSdk {
     if ($env:ANDROID_HOME) { $candidates.Add($env:ANDROID_HOME) }
     if ($env:ANDROID_SDK_ROOT) { $candidates.Add($env:ANDROID_SDK_ROOT) }
 
-    $localProps = Join-Path $RepoRoot "android\local.properties"
+    $localProps = Join-Path (Join-Path $RepoRoot "android") "local.properties"
     if (Test-Path -LiteralPath $localProps -PathType Leaf) {
         $lines = Get-Content -LiteralPath $localProps -Encoding UTF8
         foreach ($line in $lines) {
@@ -258,6 +306,351 @@ function New-ConformanceBuildId {
     $utc = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
     $suffix = [guid]::NewGuid().ToString("N").Substring(0, 8)
     return "build:$utc-$PID-$suffix"
+}
+
+function Get-ExtensionLockfileSha256 {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ExtDir
+    )
+    $lockPath = Join-Path $ExtDir "package-lock.json"
+    if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
+        return $null
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($lockPath)
+        $hashBytes = $sha.ComputeHash($bytes)
+        return ([System.BitConverter]::ToString($hashBytes) -replace "-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Test-ExtensionNodeModulesCurrent {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ExtDir
+    )
+    $nodeModules = Join-Path $ExtDir "node_modules"
+    $npmMarker = Join-Path $nodeModules ".package-lock.json"
+    $stampPath = Join-Path $nodeModules ".lp-lock-sha256"
+    if (-not (Test-Path -LiteralPath $npmMarker -PathType Leaf)) {
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $stampPath -PathType Leaf)) {
+        return $false
+    }
+    $expected = Get-ExtensionLockfileSha256 -ExtDir $ExtDir
+    if (-not $expected) {
+        return $false
+    }
+    $actual = (Get-Content -LiteralPath $stampPath -Raw -Encoding UTF8).Trim().ToLowerInvariant()
+    return ($actual -eq $expected)
+}
+
+function Save-ExtensionNodeModulesStamp {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ExtDir
+    )
+    $nodeModules = Join-Path $ExtDir "node_modules"
+    if (-not (Test-Path -LiteralPath $nodeModules -PathType Container)) {
+        return
+    }
+    $hash = Get-ExtensionLockfileSha256 -ExtDir $ExtDir
+    if ($hash) {
+        $stampPath = Join-Path $nodeModules ".lp-lock-sha256"
+        [System.IO.File]::WriteAllText($stampPath, "$hash`n", (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
+
+function Convert-ChangedFilesToVerificationScope {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [string[]]$ChangedFiles = @()
+    )
+
+    $rust = $false
+    $extension = $false
+    $android = $false
+    $formal = $false
+    $conformance = $false
+
+    foreach ($raw in $ChangedFiles) {
+        if (-not $raw) { continue }
+        $rel = ($raw.Trim() -replace '\\', '/').TrimStart('/')
+        if (-not $rel) { continue }
+
+        if ($rel -match '^spec/' -or
+            $rel -eq 'scripts/verify-all.ps1' -or
+            $rel -eq 'scripts/verify-all-lib.ps1' -or
+            $rel -eq 'scripts/generate-qa-report.mjs') {
+            $rust = $true
+            $extension = $true
+            $android = $true
+            $formal = $true
+            $conformance = $true
+            continue
+        }
+
+        if ($rel -eq 'Cargo.toml' -or $rel -eq 'Cargo.lock' -or $rel -eq 'deny.toml' -or $rel -match '^crates/') {
+            $rust = $true
+        }
+        if ($rel -match '^crates/localpass-core/') {
+            $extension = $true
+            $android = $true
+        }
+        if ($rel -match '^crates/vault/' -or $rel -match '^crates/mobile-ffi/' -or $rel -match '^android/' -or $rel -match '^scripts/build-android-ffi\.') {
+            $android = $true
+        }
+        if ($rel -match '^crates/extension-wasm/' -or
+            $rel -match '^crates/pc-helper/' -or
+            $rel -match '^extension/' -or
+            $rel -eq 'scripts/build-extension-wasm.mjs') {
+            $extension = $true
+        }
+        if ($rel -match '^formal/[^/]+\.(?:tla|cfg|py)$') {
+            $formal = $true
+            $conformance = $true
+        }
+        if ($rel -match '^formal/conformance/') {
+            $conformance = $true
+            if ($rel -match '^formal/conformance/runners/rust/') { $rust = $true }
+            if ($rel -match '^formal/conformance/runners/android/') { $android = $true }
+        }
+        if ($rel -match '^android/app/src/test/.*/conformance/') {
+            $conformance = $true
+        }
+        if ($rel -match '^crates/e2e-tests/') {
+            $conformance = $true
+        }
+    }
+
+    return [pscustomobject]@{
+        ChangedFiles = @($ChangedFiles)
+        Guardrails   = $true
+        Rust         = $rust
+        Extension    = $extension
+        Android      = $android
+        Formal       = $formal
+        Conformance  = $conformance
+        FullFallback = $false
+    }
+}
+
+function Get-AffectedVerificationScope {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot,
+        [Parameter(Mandatory = $false)]
+        [string]$BaseRef = "origin/main"
+    )
+
+    $changedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+
+    $mbRes = Invoke-ExternalCommand -FilePath "git" -Arguments @("merge-base", $BaseRef, "HEAD") -WorkingDirectory $RepoRoot
+    if ($mbRes.ExitCode -ne 0) {
+        # Fallback if BaseRef is absent locally (e.g. detached/shallow clone): try HEAD~1, otherwise fail closed to all layers
+        $mbRes = Invoke-ExternalCommand -FilePath "git" -Arguments @("rev-parse", "HEAD~1") -WorkingDirectory $RepoRoot
+        if ($mbRes.ExitCode -ne 0) {
+            return [pscustomobject]@{
+                ChangedFiles = @()
+                Guardrails   = $true
+                Rust         = $true
+                Extension    = $true
+                Android      = $true
+                Formal       = $true
+                Conformance  = $true
+                FullFallback = $true
+            }
+        }
+    }
+
+    $baseSha = $mbRes.StdOut.Trim()
+    $gitQueries = @(
+        @("diff", "--name-only", "$baseSha..HEAD"),
+        @("diff", "--name-only"),
+        @("diff", "--name-only", "--cached"),
+        @("ls-files", "--others", "--exclude-standard")
+    )
+
+    foreach ($q in $gitQueries) {
+        $qRes = Invoke-ExternalCommand -FilePath "git" -Arguments $q -WorkingDirectory $RepoRoot
+        if ($qRes.ExitCode -ne 0) {
+            return [pscustomobject]@{
+                ChangedFiles = @()
+                Guardrails   = $true
+                Rust         = $true
+                Extension    = $true
+                Android      = $true
+                Formal       = $true
+                Conformance  = $true
+                FullFallback = $true
+            }
+        }
+        foreach ($line in ($qRes.StdOut -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if ($trimmed -and $trimmed -ne "docs/verification/latest-report.md") {
+                [void]$changedSet.Add($trimmed)
+            }
+        }
+    }
+
+    $fileArray = New-Object string[] $changedSet.Count
+    $changedSet.CopyTo($fileArray)
+    return Convert-ChangedFilesToVerificationScope -ChangedFiles $fileArray
+}
+
+function Invoke-ParallelTlaModels {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$JavaExe,
+        [Parameter(Mandatory = $true)]
+        [string]$TlcJar,
+        [Parameter(Mandatory = $true)]
+        [string]$FormalDir,
+        [Parameter(Mandatory = $true)]
+        [array]$Models,
+        [Parameter(Mandatory = $false)]
+        [int]$MaxConcurrency = 0,
+        [Parameter(Mandatory = $false)]
+        [switch]$VerboseOutput
+    )
+
+    $cpuCount = [Math]::Max(2, [Environment]::ProcessorCount)
+    if ($MaxConcurrency -le 0) {
+        $MaxConcurrency = [Math]::Min(6, [Math]::Max(2, [int][Math]::Floor($cpuCount / 2)))
+    }
+    $workersPerTlc = if ($MaxConcurrency -ge 4) { "1" } else { "2" }
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("lp-tlc-gate-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    [void](New-Item -ItemType Directory -Path $tempRoot -Force)
+
+    $running = New-Object System.Collections.ArrayList
+    $resultsByModel = @{}
+    $nextIdx = 0
+
+    try {
+        while ($nextIdx -lt $Models.Count -or $running.Count -gt 0) {
+            while ($nextIdx -lt $Models.Count -and $running.Count -lt $MaxConcurrency) {
+                $m = $Models[$nextIdx]
+                $nextIdx++
+                $modelTmp = Join-Path $tempRoot $m.name
+                $metaDir = Join-Path $modelTmp "meta"
+                [void](New-Item -ItemType Directory -Path $metaDir -Force)
+
+                $tlcArgs = @(
+                    "-Xmx512m",
+                    "-XX:+UseParallelGC",
+                    "-Djava.io.tmpdir=$modelTmp",
+                    "-cp", $TlcJar,
+                    "tlc2.TLC",
+                    "-nowarning",
+                    "-workers", $workersPerTlc,
+                    "-metadir", $metaDir
+                )
+                if ($m.deadlock) { $tlcArgs += "-deadlock" }
+                $tlcArgs += @("-config", "$($m.name).cfg", "$($m.name).tla")
+
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $JavaExe
+                $psi.WorkingDirectory = $FormalDir
+                $psi.UseShellExecute = $false
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.CreateNoWindow = $true
+                $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+                $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+                $psi.Arguments = Escape-ProcessArguments -Arguments $tlcArgs
+
+                $proc = New-Object System.Diagnostics.Process
+                $proc.StartInfo = $psi
+                [void]$proc.Start()
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+
+                [void]$running.Add([pscustomobject]@{
+                    Model   = $m.name
+                    Process = $proc
+                    OutTask = $outTask
+                    ErrTask = $errTask
+                })
+            }
+
+            $finishedIdx = -1
+            for ($i = 0; $i -lt $running.Count; $i++) {
+                if ($running[$i].Process.HasExited) {
+                    $finishedIdx = $i
+                    break
+                }
+            }
+
+            if ($finishedIdx -lt 0) {
+                [void]$running[0].Process.WaitForExit(50)
+                continue
+            }
+
+            $slot = $running[$finishedIdx]
+            $running.RemoveAt($finishedIdx)
+            $slot.Process.WaitForExit()
+            [System.Threading.Tasks.Task]::WaitAll(@([System.Threading.Tasks.Task]$slot.OutTask, [System.Threading.Tasks.Task]$slot.ErrTask))
+            $combined = ($slot.OutTask.Result + "`n" + $slot.ErrTask.Result).Trim()
+            $exitCode = $slot.Process.ExitCode
+            $slot.Process.Dispose()
+
+            $resultsByModel[$slot.Model] = [pscustomobject]@{
+                Model    = $slot.Model
+                ExitCode = $exitCode
+                Combined = $combined
+            }
+        }
+    } finally {
+        foreach ($rem in $running) {
+            try {
+                if (-not $rem.Process.HasExited) { $rem.Process.Kill() }
+                $rem.Process.Dispose()
+            } catch {}
+        }
+        if (Test-Path -LiteralPath $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $tlcVersion = "version not reported"
+    $modelsPassed = 0
+    foreach ($m in $Models) {
+        $res = $resultsByModel[$m.name]
+        if ($VerboseOutput) {
+            Write-Host "  -> Checked $($m.name):" -ForegroundColor Gray
+            $tlcLines = $res.Combined -split "`r?`n" | Where-Object {
+                $_ -match "TLC2 Version|states generated|distinct states|depth|Model checking completed|Error:"
+            }
+            foreach ($tl in $tlcLines) {
+                Write-Host "     $tl"
+            }
+        }
+        if ($res.ExitCode -ne 0 -or ($res.Combined -notmatch "Model checking completed\.\s*No error has been found\.")) {
+            Write-Host $res.Combined
+            throw "TLC model check failed for $($m.name)"
+        }
+        if ($tlcVersion -eq "version not reported") {
+            $tlcVersion = Parse-TlcVersion -OutputText $res.Combined
+        }
+        $modelsPassed++
+    }
+
+    return [pscustomobject]@{
+        ModelsPassed = $modelsPassed
+        TlcVersion   = $tlcVersion
+    }
 }
 
 function Parse-NodeTestCounts {
@@ -432,7 +825,9 @@ function Invoke-AndroidUnitTests {
         [Parameter(Mandatory = $false)]
         [string]$TraceDir = "",
         [Parameter(Mandatory = $false)]
-        [string]$ResultsDir = ""
+        [string]$ResultsDir = "",
+        [Parameter(Mandatory = $false)]
+        [switch]$StreamOutput
     )
 
     if (-not $TraceDir) {
@@ -462,11 +857,13 @@ function Invoke-AndroidUnitTests {
         "-Plocalpass.conformance.traceDir=$TraceDir",
         "-Dlocalpass.conformance.buildId=$BuildId",
         "-Dlocalpass.conformance.gitRev=$GitRev",
-        "-Dlocalpass.conformance.traceDir=$TraceDir",
-        "--no-daemon"
+        "-Dlocalpass.conformance.traceDir=$TraceDir"
     )
+    if ($env:CI -eq "true" -or $env:LOCALPASS_GRADLE_NO_DAEMON -eq "1") {
+        $gradleArgs += "--no-daemon"
+    }
 
-    $res = Invoke-ExternalCommand -FilePath $GradlewPath -Arguments $gradleArgs -WorkingDirectory $RepoRoot -StreamOutput
+    $res = Invoke-ExternalCommand -FilePath $GradlewPath -Arguments $gradleArgs -WorkingDirectory $RepoRoot -StreamOutput:$StreamOutput -ShowOutputOnFailure
     if ($res.ExitCode -ne 0) {
         throw "Android unit tests failed (exit code $($res.ExitCode))"
     }
@@ -499,7 +896,7 @@ function Assert-ReportOverallGate {
         [Parameter(Mandatory = $true)]
         [string]$ReportPath,
         [Parameter(Mandatory = $true)]
-        [ValidateSet("full", "no-android")]
+        [ValidateSet("full", "no-android", "affected")]
         [string]$Profile
     )
     if (-not (Test-Path -LiteralPath $ReportPath -PathType Leaf)) {
@@ -510,9 +907,13 @@ function Assert-ReportOverallGate {
         if ($content -notmatch '\*\*Overall Gate\*\*:\s*\*\*PASS\*\*') {
             throw "Verification report does not record Overall Gate: PASS for full profile ($ReportPath)"
         }
-    } else {
+    } elseif ($Profile -eq "no-android") {
         if ($content -notmatch '\*\*Overall Gate\*\*:\s*\*\*PARTIAL\s*\(scoped:\s*no-android') {
             throw "Verification report does not record Overall Gate: PARTIAL (scoped: no-android) ($ReportPath)"
+        }
+    } else {
+        if ($content -notmatch '\*\*Overall Gate\*\*:\s*\*\*SCOPED PASS\s*\(profile:\s*affected') {
+            throw "Verification report does not record Overall Gate: SCOPED PASS (profile: affected) ($ReportPath)"
         }
     }
 }

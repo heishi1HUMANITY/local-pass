@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkTrace, formatTraceReport } from "../../trace-checker.mjs";
+import { checkTrace, checkTracesParallel, formatTraceReport } from "../../trace-checker.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../../../..");
@@ -107,7 +107,7 @@ export function loadExpectedInventory(inventoryPath = DEFAULT_INVENTORY_PATH) {
  * Validate Android conformance traces against the complete expected inventory,
  * git revision / build ID provenance, timestamp freshness, and TLA+ trace checker.
  */
-export function validateAndroidTraces(options = {}) {
+function prepareAndroidTraceValidation(options = {}) {
   const traceDir = path.resolve(options.traceDir ?? DEFAULT_TRACE_DIR);
   const inventoryPath = path.resolve(options.inventoryPath ?? DEFAULT_INVENTORY_PATH);
   const maxAgeSeconds = options.maxAgeSeconds ?? 3600;
@@ -199,6 +199,7 @@ export function validateAndroidTraces(options = {}) {
     }
   }
 
+  const pendingChecks = [];
   for (const entry of expectedEntries) {
     const fileName = `${entry.traceId}.json`;
     if (!actualJsonFiles.has(fileName)) {
@@ -285,12 +286,20 @@ export function validateAndroidTraces(options = {}) {
       }
     }
 
-    const report = checkTraceFn(trace);
+    pendingChecks.push({ trace, entryValid });
+  }
+
+  return { result, expectedEntries, pendingChecks, checkTraceFn };
+}
+
+function finalizeAndroidValidation({ result, expectedEntries }, pendingChecks, reports) {
+  for (let i = 0; i < pendingChecks.length; i++) {
+    const report = reports[i];
+    let entryValid = pendingChecks[i].entryValid;
     result.reports.push(report);
     if (!report.ok) {
       entryValid = false;
     }
-
     if (entryValid) {
       result.passed++;
     } else {
@@ -310,6 +319,22 @@ export function validateAndroidTraces(options = {}) {
 
   result.exitCode = result.ok ? 0 : 1;
   return result;
+}
+
+export function validateAndroidTraces(options = {}) {
+  const pre = prepareAndroidTraceValidation(options);
+  if (!pre.pendingChecks) return pre;
+  const reports = pre.pendingChecks.map((item) => pre.checkTraceFn(item.trace));
+  return finalizeAndroidValidation(pre, pre.pendingChecks, reports);
+}
+
+export async function validateAndroidTracesAsync(options = {}) {
+  const pre = prepareAndroidTraceValidation(options);
+  if (!pre.pendingChecks) return pre;
+  const reports = options.checkTraceFn
+    ? await Promise.all(pre.pendingChecks.map((item) => Promise.resolve(options.checkTraceFn(item.trace))))
+    : await checkTracesParallel(pre.pendingChecks.map((item) => item.trace));
+  return finalizeAndroidValidation(pre, pre.pendingChecks, reports);
 }
 
 export function formatValidationReport(result) {
@@ -400,13 +425,19 @@ if (isMain()) {
     process.exit(2);
   }
 
-  const result = validateAndroidTraces(opts);
-  if (opts.json) {
-    console.log(JSON.stringify(result, null, 2));
-  } else if (result.ok) {
-    console.log(formatValidationReport(result));
-  } else {
-    console.error(formatValidationReport(result));
-  }
-  process.exit(result.exitCode);
+  validateAndroidTracesAsync(opts)
+    .then((result) => {
+      if (opts.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else if (result.ok) {
+        console.log(formatValidationReport(result));
+      } else {
+        console.error(formatValidationReport(result));
+      }
+      process.exit(result.exitCode);
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exit(2);
+    });
 }

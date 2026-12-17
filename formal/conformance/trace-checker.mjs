@@ -1,26 +1,19 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAdapter } from "./adapters/index.mjs";
 import { validateHygiene } from "./hygiene.mjs";
 import { validateSchema } from "./schema.mjs";
-import { FORMAL_DIR, runTlcModule } from "./tlc-runner.mjs";
+import { FORMAL_DIR, runTlcModule, runTlcModuleAsync } from "./tlc-runner.mjs";
 
 function sanitizeModuleId(traceId) {
   const clean = String(traceId).replace(/[^A-Za-z0-9_]/g, "_");
   return `TraceCheck_${clean.slice(0, 40)}`;
 }
 
-/**
- * Direction 1: Validate an implementation trace against schema, secret hygiene,
- * and the target TLA+ model using TLC v1.7.4.
- *
- * @param {object} trace
- * @param {{ formalDir?: string, timeoutMs?: number }} [options]
- */
-export function checkTrace(trace, options = {}) {
-  const formalDir = options.formalDir ?? FORMAL_DIR;
+function prepareTraceSpec(trace) {
   const traceId = typeof trace?.traceId === "string" ? trace.traceId : "unknown";
   const model = typeof trace?.model === "string" ? trace.model : "unknown";
   const feature = typeof trace?.feature === "string" ? trace.feature : "unknown";
@@ -29,19 +22,21 @@ export function checkTrace(trace, options = {}) {
   if (!schemaResult.ok) {
     const first = schemaResult.errors[0];
     return {
-      ok: false,
-      traceId,
-      model,
-      feature,
-      phase: "schema",
-      divergingStep: null,
-      divergingEvent: null,
-      expectedConstraint: `Canonical trace schema v1.0.0: ${first.path} -> ${first.message}`,
-      tlcDiagnostic: null,
-      schemaErrors: schemaResult.errors,
-      hygieneViolations: [],
-      tlcStats: null,
-      summary: `Schema validation failed for "${traceId}" (${schemaResult.errors.length} error(s)): ${first.path} ${first.message}`,
+      earlyReport: {
+        ok: false,
+        traceId,
+        model,
+        feature,
+        phase: "schema",
+        divergingStep: null,
+        divergingEvent: null,
+        expectedConstraint: `Canonical trace schema v1.0.0: ${first.path} -> ${first.message}`,
+        tlcDiagnostic: null,
+        schemaErrors: schemaResult.errors,
+        hygieneViolations: [],
+        tlcStats: null,
+        summary: `Schema validation failed for "${traceId}" (${schemaResult.errors.length} error(s)): ${first.path} ${first.message}`,
+      },
     };
   }
 
@@ -49,38 +44,42 @@ export function checkTrace(trace, options = {}) {
   if (!hygieneResult.ok) {
     const first = hygieneResult.violations[0];
     return {
-      ok: false,
-      traceId,
-      model,
-      feature,
-      phase: "hygiene",
-      divergingStep: null,
-      divergingEvent: null,
-      expectedConstraint: `Strict secret hygiene (${first.rule}): ${first.path} -> ${first.message}`,
-      tlcDiagnostic: null,
-      schemaErrors: [],
-      hygieneViolations: hygieneResult.violations,
-      tlcStats: null,
-      summary: `Secret hygiene validation failed for "${traceId}" (${hygieneResult.violations.length} violation(s)): [${first.rule}] at ${first.path}: ${first.message}`,
+      earlyReport: {
+        ok: false,
+        traceId,
+        model,
+        feature,
+        phase: "hygiene",
+        divergingStep: null,
+        divergingEvent: null,
+        expectedConstraint: `Strict secret hygiene (${first.rule}): ${first.path} -> ${first.message}`,
+        tlcDiagnostic: null,
+        schemaErrors: [],
+        hygieneViolations: hygieneResult.violations,
+        tlcStats: null,
+        summary: `Secret hygiene validation failed for "${traceId}" (${hygieneResult.violations.length} violation(s)): [${first.rule}] at ${first.path}: ${first.message}`,
+      },
     };
   }
 
   const adapter = getAdapter(trace.model);
   if (!adapter) {
     return {
-      ok: false,
-      traceId,
-      model,
-      feature,
-      phase: "adapter",
-      divergingStep: null,
-      divergingEvent: null,
-      expectedConstraint: `Registered TLA+ adapter for model "${trace.model}"`,
-      tlcDiagnostic: null,
-      schemaErrors: [],
-      hygieneViolations: [],
-      tlcStats: null,
-      summary: `No TLA+ trace adapter registered for model "${trace.model}".`,
+      earlyReport: {
+        ok: false,
+        traceId,
+        model,
+        feature,
+        phase: "adapter",
+        divergingStep: null,
+        divergingEvent: null,
+        expectedConstraint: `Registered TLA+ adapter for model "${trace.model}"`,
+        tlcDiagnostic: null,
+        schemaErrors: [],
+        hygieneViolations: [],
+        tlcStats: null,
+        summary: `No TLA+ trace adapter registered for model "${trace.model}".`,
+      },
     };
   }
 
@@ -90,31 +89,28 @@ export function checkTrace(trace, options = {}) {
     built = adapter.buildTraceCheckSpec(trace, moduleId);
   } catch (err) {
     return {
-      ok: false,
-      traceId,
-      model,
-      feature,
-      phase: "adapter",
-      divergingStep: null,
-      divergingEvent: null,
-      expectedConstraint: err.message,
-      tlcDiagnostic: null,
-      schemaErrors: [],
-      hygieneViolations: [],
-      tlcStats: null,
-      summary: `Adapter mapping failed for "${traceId}": ${err.message}`,
+      earlyReport: {
+        ok: false,
+        traceId,
+        model,
+        feature,
+        phase: "adapter",
+        divergingStep: null,
+        divergingEvent: null,
+        expectedConstraint: err.message,
+        tlcDiagnostic: null,
+        schemaErrors: [],
+        hygieneViolations: [],
+        tlcStats: null,
+        summary: `Adapter mapping failed for "${traceId}": ${err.message}`,
+      },
     };
   }
 
-  const tlcRes = runTlcModule({
-    moduleName: moduleId,
-    tlaContent: built.tlaContent,
-    cfgContent: built.cfgContent,
-    formalDir,
-    allowDeadlock: false,
-    timeoutMs: options.timeoutMs ?? 30000,
-  });
+  return { traceId, model, feature, moduleId, built };
+}
 
+function finalizeTlcTraceReport(trace, { traceId, model, feature, built }, tlcRes) {
   const tlcStats = {
     ...tlcRes.parsed.stats,
     durationMs: tlcRes.durationMs,
@@ -178,6 +174,81 @@ export function checkTrace(trace, options = {}) {
     tlcStats,
     summary: `Trace "${traceId}" diverged from ${model}: ${reason}. Expected: ${expectedConstraint}.`,
   };
+}
+
+/**
+ * Direction 1: Validate an implementation trace against schema, secret hygiene,
+ * and the target TLA+ model using TLC v1.7.4 (synchronous).
+ *
+ * @param {object} trace
+ * @param {{ formalDir?: string, timeoutMs?: number }} [options]
+ */
+export function checkTrace(trace, options = {}) {
+  const formalDir = options.formalDir ?? FORMAL_DIR;
+  const prepared = prepareTraceSpec(trace);
+  if (prepared.earlyReport) {
+    return prepared.earlyReport;
+  }
+
+  const tlcRes = runTlcModule({
+    moduleName: prepared.moduleId,
+    tlaContent: prepared.built.tlaContent,
+    cfgContent: prepared.built.cfgContent,
+    formalDir,
+    allowDeadlock: false,
+    timeoutMs: options.timeoutMs ?? 30000,
+  });
+
+  return finalizeTlcTraceReport(trace, prepared, tlcRes);
+}
+
+/**
+ * Asynchronous version of checkTrace for concurrent batch trace verification.
+ */
+export async function checkTraceAsync(trace, options = {}) {
+  const formalDir = options.formalDir ?? FORMAL_DIR;
+  const prepared = prepareTraceSpec(trace);
+  if (prepared.earlyReport) {
+    return prepared.earlyReport;
+  }
+
+  const tlcRes = await runTlcModuleAsync({
+    moduleName: prepared.moduleId,
+    tlaContent: prepared.built.tlaContent,
+    cfgContent: prepared.built.cfgContent,
+    formalDir,
+    allowDeadlock: false,
+    timeoutMs: options.timeoutMs ?? 30000,
+  });
+
+  return finalizeTlcTraceReport(trace, prepared, tlcRes);
+}
+
+/**
+ * Check multiple traces concurrently using a bounded worker pool while preserving input order.
+ *
+ * @param {object[]} traces
+ * @param {{ formalDir?: string, timeoutMs?: number, concurrency?: number }} [options]
+ */
+export async function checkTracesParallel(traces, options = {}) {
+  if (traces.length === 0) return [];
+  const defaultWorkers = Math.min(8, Math.max(2, os.cpus()?.length ?? 4));
+  const envWorkers = Number(process.env.LOCALPASS_TLC_WORKERS ?? 0);
+  const concurrency = Math.max(1, options.concurrency ?? (envWorkers > 0 ? envWorkers : defaultWorkers));
+  const results = new Array(traces.length);
+  let nextIdx = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= traces.length) return;
+      results[idx] = await checkTraceAsync(traces[idx], options);
+    }
+  }
+
+  const poolSize = Math.min(concurrency, traces.length);
+  await Promise.all(Array.from({ length: poolSize }, () => worker()));
+  return results;
 }
 
 /**
