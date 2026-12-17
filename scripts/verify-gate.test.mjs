@@ -351,12 +351,27 @@ test("verify-all-lib.ps1 Convert-ChangedFilesToVerificationScope and npm lockfil
       }
 
       $coreChange = Convert-ChangedFilesToVerificationScope -ChangedFiles @('crates/localpass-core/src/origin.rs')
-      if (-not ($coreChange.Rust -and $coreChange.Extension -and $coreChange.Android) -or $coreChange.Formal) {
-        throw "localpass-core change must trigger Rust, Extension, and Android"
+      if (-not ($coreChange.Rust -and $coreChange.Extension -and $coreChange.Android -and $coreChange.Conformance) -or $coreChange.Formal) {
+        throw "localpass-core change must trigger Rust, Extension, Android, and Conformance"
+      }
+
+      $androidMainChange = Convert-ChangedFilesToVerificationScope -ChangedFiles @('android/app/src/main/java/com/localpass/app/MainActivity.kt')
+      if (-not ($androidMainChange.Android -and $androidMainChange.Conformance) -or $androidMainChange.Rust -or $androidMainChange.Extension -or $androidMainChange.Formal) {
+        throw "Android main source change must trigger both Android and Conformance"
+      }
+
+      $memberCargoToml = Convert-ChangedFilesToVerificationScope -ChangedFiles @('crates/pc-helper/Cargo.toml')
+      if (-not ($memberCargoToml.SupplyChain -and $memberCargoToml.Rust -and $memberCargoToml.Extension)) {
+        throw "Member Cargo.toml change must trigger SupplyChain, Rust, and downstream Extension"
+      }
+
+      $ffiCargoToml = Convert-ChangedFilesToVerificationScope -ChangedFiles @('crates/mobile-ffi/Cargo.toml')
+      if (-not ($ffiCargoToml.SupplyChain -and $ffiCargoToml.Rust -and $ffiCargoToml.Android -and $ffiCargoToml.Conformance)) {
+        throw "mobile-ffi Cargo.toml change must trigger SupplyChain, Rust, Android, and Conformance"
       }
 
       $specChange = Convert-ChangedFilesToVerificationScope -ChangedFiles @('spec/protocol.md')
-      if (-not ($specChange.Rust -and $specChange.Extension -and $specChange.Android -and $specChange.Formal -and $specChange.Conformance)) {
+      if (-not ($specChange.SupplyChain -and $specChange.Rust -and $specChange.Extension -and $specChange.Android -and $specChange.Formal -and $specChange.Conformance)) {
         throw "spec/ change must trigger all layers"
       }
 
@@ -373,5 +388,105 @@ test("verify-all-lib.ps1 Convert-ChangedFilesToVerificationScope and npm lockfil
       }
     `);
     assert.equal(psRes.status, 0, `${psRes.stderr}\n${psRes.stdout}`);
+  });
+});
+
+test("resolve-verification-scope.mjs CLI --github-output matches PowerShell scope 1:1 and fails closed on non-PR or invalid git SHAs", async () => {
+  const { formatGithubOutputLines, resolveVerificationScope } = await import("./resolve-verification-scope.mjs");
+  const resolverCli = path.join(REPO_ROOT, "scripts", "resolve-verification-scope.mjs");
+
+  const cases = [
+    {
+      files: ["docs/FEATURE_MAP.md", "scripts/guardrails/android.mjs"],
+      expect: { supplyChain: false, rust: false, extension: false, android: false, formal: false, conformance: false },
+    },
+    {
+      files: ["android/app/src/main/java/com/localpass/app/MainActivity.kt"],
+      expect: { supplyChain: false, rust: false, extension: false, android: true, formal: false, conformance: true },
+    },
+    {
+      files: ["crates/vault/src/vault.rs"],
+      expect: { supplyChain: false, rust: true, extension: false, android: true, formal: false, conformance: true },
+    },
+    {
+      files: ["crates/mobile-ffi/src/lib.rs"],
+      expect: { supplyChain: false, rust: true, extension: false, android: true, formal: false, conformance: true },
+    },
+    {
+      files: ["crates/localpass-core/src/noise.rs"],
+      expect: { supplyChain: false, rust: true, extension: true, android: true, formal: false, conformance: true },
+    },
+    {
+      files: ["crates/pc-helper/Cargo.toml"],
+      expect: { supplyChain: true, rust: true, extension: true, android: false, formal: false, conformance: false },
+    },
+    {
+      files: ["android/app/build.gradle.kts"],
+      expect: { supplyChain: true, rust: false, extension: false, android: true, formal: false, conformance: true },
+    },
+    {
+      files: ["extension/package.json"],
+      expect: { supplyChain: true, rust: false, extension: true, android: false, formal: false, conformance: false },
+    },
+    {
+      files: ["formal/LocalPassVault.tla"],
+      expect: { supplyChain: false, rust: false, extension: false, android: false, formal: true, conformance: true },
+    },
+  ];
+
+  for (const c of cases) {
+    const scope = resolveVerificationScope(c.files);
+    for (const [k, v] of Object.entries(c.expect)) {
+      assert.equal(scope[k], v, `Mismatch on ${k} for [${c.files.join(", ")}]`);
+    }
+    const ghLines = formatGithubOutputLines(scope, "ci");
+    assert.ok(ghLines.includes(`supply_chain=${c.expect.supplyChain}`));
+    assert.ok(ghLines.includes(`conformance=${c.expect.conformance}`));
+  }
+
+  // Non-PR push event and invalid SHA diff must both fail closed to all=true in GITHUB_OUTPUT
+  withTempDir((dir) => {
+    const pushOut = path.join(dir, "push-out.txt");
+    const pushRes = spawnSync(
+      process.execPath,
+      [resolverCli, "--mode", "ci", "--event", "push", "--github-output", pushOut],
+      { cwd: REPO_ROOT, encoding: "utf8" }
+    );
+    assert.equal(pushRes.status, 0);
+    const pushLines = fs.readFileSync(pushOut, "utf8").trim().split(/\r?\n/);
+    assert.deepEqual(pushLines, [
+      "supply_chain=true",
+      "rust=true",
+      "extension=true",
+      "android=true",
+      "formal=true",
+      "conformance=true",
+    ]);
+
+    const badDiffOut = path.join(dir, "bad-diff-out.txt");
+    const badDiffRes = spawnSync(
+      process.execPath,
+      [
+        resolverCli,
+        "--mode",
+        "pentest",
+        "--event",
+        "pull_request",
+        "--base",
+        "deadbeef00000000000000000000000000000000",
+        "--head",
+        "feedface00000000000000000000000000000000",
+        "--github-output",
+        badDiffOut,
+      ],
+      { cwd: REPO_ROOT, encoding: "utf8" }
+    );
+    assert.equal(badDiffRes.status, 0);
+    assert.deepEqual(fs.readFileSync(badDiffOut, "utf8").trim().split(/\r?\n/), [
+      "protocol=true",
+      "extension=true",
+      "android=true",
+      "pc_ipc=true",
+    ]);
   });
 });

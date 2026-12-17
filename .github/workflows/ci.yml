@@ -31,73 +31,12 @@ jobs:
         id: scope
         shell: bash
         run: |
-          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
-            for k in supply_chain rust extension android formal conformance; do
-              echo "${k}=true" >> "$GITHUB_OUTPUT"
-            done
-            exit 0
-          fi
-
-          BASE_SHA="${{ github.event.pull_request.base.sha }}"
-          HEAD_SHA="${{ github.sha }}"
-          if ! CHANGED="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" 2>/dev/null)"; then
-            for k in supply_chain rust extension android formal conformance; do
-              echo "${k}=true" >> "$GITHUB_OUTPUT"
-            done
-            exit 0
-          fi
-
-          supply_chain=false
-          rust=false
-          extension=false
-          android=false
-          formal=false
-          conformance=false
-
-          while IFS= read -r f; do
-            [[ -z "$f" ]] && continue
-            case "$f" in
-              spec/*|.github/workflows/ci.yml|scripts/verify-all.ps1|scripts/verify-all-lib.ps1|scripts/generate-qa-report.mjs)
-                supply_chain=true; rust=true; extension=true; android=true; formal=true; conformance=true ;;
-              Cargo.toml|Cargo.lock|deny.toml|.github/dependabot.yml|scripts/check-licenses*)
-                supply_chain=true; rust=true ;;
-              extension/package.json|extension/package-lock.json)
-                supply_chain=true; extension=true ;;
-              android/build.gradle.kts|android/app/build.gradle.kts|android/gradle/*)
-                supply_chain=true; android=true ;;
-              crates/localpass-core/*)
-                rust=true; extension=true; android=true ;;
-              crates/vault/*|crates/mobile-ffi/*|scripts/build-android-ffi.*)
-                rust=true; android=true ;;
-              crates/extension-wasm/*|crates/pc-helper/*)
-                rust=true; extension=true ;;
-              crates/e2e-tests/*)
-                rust=true; conformance=true ;;
-              crates/*)
-                rust=true ;;
-              extension/*|scripts/build-extension-wasm.mjs)
-                extension=true ;;
-              android/app/src/test/*/conformance/*)
-                android=true; conformance=true ;;
-              android/*)
-                android=true ;;
-              formal/*.tla|formal/*.cfg|formal/*.py)
-                formal=true; conformance=true ;;
-              formal/conformance/runners/rust/*)
-                rust=true; conformance=true ;;
-              formal/conformance/runners/android/*)
-                android=true; conformance=true ;;
-              formal/conformance/*)
-                conformance=true ;;
-            esac
-          done <<< "$CHANGED"
-
-          echo "supply_chain=${supply_chain}" >> "$GITHUB_OUTPUT"
-          echo "rust=${rust}" >> "$GITHUB_OUTPUT"
-          echo "extension=${extension}" >> "$GITHUB_OUTPUT"
-          echo "android=${android}" >> "$GITHUB_OUTPUT"
-          echo "formal=${formal}" >> "$GITHUB_OUTPUT"
-          echo "conformance=${conformance}" >> "$GITHUB_OUTPUT"
+          node scripts/resolve-verification-scope.mjs \
+            --mode ci \
+            --event "${{ github.event_name }}" \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.sha }}" \
+            --github-output "$GITHUB_OUTPUT"
       - run: node scripts/guardrails.mjs
       - run: node --test scripts/guardrails.test.mjs
       - run: node --test scripts/pentest-installer.test.mjs

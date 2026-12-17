@@ -1551,5 +1551,55 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
     }
   }
 
+  // 11f. Single-source affected verification scope (prevent local vs PR CI drift)
+  const scopeResolverPath = path.join(root, "scripts", "resolve-verification-scope.mjs");
+  const hasScopeResolver = fs.existsSync(scopeResolverPath);
+  const ciYmlPath = path.join(root, ".github", "workflows", "ci.yml");
+  if (fs.existsSync(ciYmlPath)) {
+    const ciClean = stripHashCommentsPerLine(fs.readFileSync(ciYmlPath, "utf8"));
+    if (
+      (hasScopeResolver || /needs\.guardrails\.outputs\./.test(ciClean)) &&
+      !/resolve-verification-scope\.mjs\b/.test(ciClean)
+    ) {
+      addViolation(
+        "LP-CI-001",
+        ciYmlPath,
+        1,
+        ".github/workflows/ci.yml must delegate PR scope detection to scripts/resolve-verification-scope.mjs.",
+        "Invoke node scripts/resolve-verification-scope.mjs in the guardrails job instead of duplicating inline path tables."
+      );
+    }
+  }
+  const pentestYmlPath = path.join(root, ".github", "workflows", "security-pentest.yml");
+  if (fs.existsSync(pentestYmlPath)) {
+    const ptClean = stripHashCommentsPerLine(fs.readFileSync(pentestYmlPath, "utf8"));
+    if (
+      (hasScopeResolver || /needs\.scope\.outputs\./.test(ptClean)) &&
+      /jobs:\s*[\s\S]*?\bscope:/m.test(ptClean) &&
+      !/resolve-verification-scope\.mjs\b/.test(ptClean)
+    ) {
+      addViolation(
+        "LP-CI-001",
+        pentestYmlPath,
+        1,
+        ".github/workflows/security-pentest.yml must delegate PR scope detection to scripts/resolve-verification-scope.mjs.",
+        "Invoke node scripts/resolve-verification-scope.mjs --mode pentest in the scope job."
+      );
+    }
+  }
+  const verifyLibPs1Path = path.join(root, "scripts", "verify-all-lib.ps1");
+  if (hasScopeResolver && fs.existsSync(verifyLibPs1Path)) {
+    const libClean = stripPsComments(fs.readFileSync(verifyLibPs1Path, "utf8"));
+    if (!/resolve-verification-scope\.mjs\b/.test(libClean)) {
+      addViolation(
+        "LP-CI-001",
+        verifyLibPs1Path,
+        1,
+        "scripts/verify-all-lib.ps1 must delegate Convert-ChangedFilesToVerificationScope to scripts/resolve-verification-scope.mjs.",
+        "Call scripts/resolve-verification-scope.mjs from Convert-ChangedFilesToVerificationScope so local and CI scope rules stay identical."
+      );
+    }
+  }
+
   return violations;
 }
