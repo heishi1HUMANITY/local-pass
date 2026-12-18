@@ -344,4 +344,90 @@ mod tests {
             Err(ProtocolError::ReplayCacheFull)
         ));
     }
+
+    #[test]
+    fn mutation_regression_replay_helpers_and_scoped_skew_boundaries() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // ReplayGuard::now_ms returns a realistic post-2020 UTC millisecond timestamp
+            let now = ReplayGuard::now_ms();
+            assert!(now > 1_577_836_800_000);
+
+            // ReplayGuard::is_empty, len, and check_and_record_now
+            let mut guard = ReplayGuard::default();
+            assert!(guard.is_empty());
+            assert_eq!(guard.len(), 0);
+
+            let id1 = [0x11u8; 16];
+            let id2 = [0x22u8; 16];
+            guard.check_and_record_now(&id1, now).unwrap();
+            assert!(!guard.is_empty());
+            assert_eq!(guard.len(), 1);
+
+            // Immediate replay via check_and_record_now must fail closed
+            assert!(matches!(
+                guard.check_and_record_now(&id1, now),
+                Err(ProtocolError::ReplayDetected)
+            ));
+
+            guard.check_and_record_now(&id2, now).unwrap();
+            assert_eq!(guard.len(), 2);
+
+            // Out-of-window timestamp via check_and_record_now must fail closed
+            assert!(matches!(
+                guard.check_and_record_now(
+                    &[0x33u8; 16],
+                    now.saturating_sub(MAX_CLOCK_SKEW_MS + 1000)
+                ),
+                Err(ProtocolError::ClockSkewOrExpired)
+            ));
+
+            guard.clear();
+            assert!(guard.is_empty());
+            assert_eq!(guard.len(), 0);
+        }
+
+        // ScopedReplayGuard exact +-30_000 ms clock-skew boundary acceptance and +-30_001 ms rejection
+        let mut scoped = ScopedReplayGuard::new();
+        let wall_now = 1_700_000_000_000u64;
+        let mono_now = 5_000u64;
+        scoped
+            .check_and_record(
+                "peer-a",
+                &[0x01u8; 16],
+                wall_now - MAX_CLOCK_SKEW_MS,
+                wall_now,
+                mono_now,
+            )
+            .unwrap();
+        scoped
+            .check_and_record(
+                "peer-a",
+                &[0x02u8; 16],
+                wall_now + MAX_CLOCK_SKEW_MS,
+                wall_now,
+                mono_now,
+            )
+            .unwrap();
+        assert!(matches!(
+            scoped.check_and_record(
+                "peer-a",
+                &[0x03u8; 16],
+                wall_now - MAX_CLOCK_SKEW_MS - 1,
+                wall_now,
+                mono_now
+            ),
+            Err(ProtocolError::ClockSkewOrExpired)
+        ));
+        assert!(matches!(
+            scoped.check_and_record(
+                "peer-a",
+                &[0x04u8; 16],
+                wall_now + MAX_CLOCK_SKEW_MS + 1,
+                wall_now,
+                mono_now
+            ),
+            Err(ProtocolError::ClockSkewOrExpired)
+        ));
+    }
 }

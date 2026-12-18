@@ -260,4 +260,210 @@ mod tests {
             .unwrap()
             .is_none());
     }
+
+    #[test]
+    fn mutation_regression_displace_debug_is_empty_and_exact_4096_boundaries() {
+        // is_empty & Debug redaction on both HistoryValue and PasswordHistory
+        let empty = PasswordHistory::default();
+        assert!(empty.is_empty());
+        assert_eq!(
+            format!("{empty:?}"),
+            "PasswordHistory { pinned: false, recent_count: 0 }"
+        );
+
+        let hv = HistoryValue {
+            password: "super-secret-value".to_string(),
+            replaced_at: 42,
+        };
+        let hv_dbg = format!("{hv:?}");
+        assert!(hv_dbg.contains("HistoryValue"));
+        assert!(hv_dbg.contains("[REDACTED]"));
+        assert!(hv_dbg.contains("42"));
+        assert!(!hv_dbg.contains("super-secret-value"));
+
+        // displace(): active == replacement is a no-op
+        assert_eq!(empty.displace("same", "same", 1).unwrap(), empty);
+
+        // displace(): first replacement pins active
+        let h1 = empty.displace("p0", "p1", 10).unwrap();
+        assert!(!h1.is_empty());
+        assert_eq!(h1.pinned.as_ref().unwrap().password, "p0");
+        assert!(h1.recent.is_empty());
+
+        // displace(): replacing pinned password again does not duplicate into recent
+        assert_eq!(h1.displace("p0", "p2", 20).unwrap(), h1);
+
+        // displace(): pushes recent, deduplicates repeated active, and caps at MAX_RECENT_HISTORY (2)
+        let h2 = h1.displace("p1", "p2", 30).unwrap();
+        let h3 = h2.displace("p2", "p3", 40).unwrap();
+        assert_eq!(h3.recent.len(), 2);
+        // Re-displacing existing recent "p1" moves it to newest without duplicating
+        let h3_dedup = h3.displace("p1", "p4", 45).unwrap();
+        assert_eq!(h3_dedup.recent.len(), 2);
+        assert_eq!(h3_dedup.recent[0].password, "p2");
+        assert_eq!(h3_dedup.recent[1].password, "p1");
+        assert_eq!(h3_dedup.recent[1].replaced_at, 45);
+        // Pushing 3rd distinct recent evicts oldest
+        let h4 = h3.displace("p3", "p4", 50).unwrap();
+        assert_eq!(h4.recent.len(), 2);
+        assert_eq!(h4.recent[0].password, "p2");
+        assert_eq!(h4.recent[1].password, "p3");
+
+        // Pre-populated oversized recent list (len 4 -> 5 after push) verifies exact drop_count = len - 2
+        let oversized_recent = PasswordHistory {
+            pinned: Some(HistoryValue {
+                password: "pin".to_string(),
+                replaced_at: 1,
+            }),
+            recent: vec![
+                HistoryValue {
+                    password: "r1".to_string(),
+                    replaced_at: 2,
+                },
+                HistoryValue {
+                    password: "r2".to_string(),
+                    replaced_at: 3,
+                },
+                HistoryValue {
+                    password: "r3".to_string(),
+                    replaced_at: 4,
+                },
+                HistoryValue {
+                    password: "r4".to_string(),
+                    replaced_at: 5,
+                },
+            ],
+        };
+        let drained = oversized_recent.displace("r5", "r6", 6).unwrap();
+        assert_eq!(drained.recent.len(), 2);
+        assert_eq!(drained.recent[0].password, "r4");
+        assert_eq!(drained.recent[1].password, "r5");
+        let drained_strict = oversized_recent
+            .displace_strict("r5", "r6", 6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(drained_strict.recent.len(), 2);
+        assert_eq!(drained_strict.recent[0].password, "r4");
+        assert_eq!(drained_strict.recent[1].password, "r5");
+
+        // Size-trimming loop in both displace and displace_strict: pinned(1800) + r1(1800) + r2(1800) > 4096
+        // must evict r1 and keep pinned + r2 within 4096 bytes.
+        let near_cap = PasswordHistory {
+            pinned: Some(HistoryValue {
+                password: "a".repeat(1800),
+                replaced_at: 1,
+            }),
+            recent: vec![HistoryValue {
+                password: "b".repeat(1800),
+                replaced_at: 2,
+            }],
+        };
+        let trimmed = near_cap.displace(&"c".repeat(1800), "next", 3).unwrap();
+        assert_eq!(trimmed.recent.len(), 1);
+        assert_eq!(trimmed.recent[0].password, "c".repeat(1800));
+        let trimmed_strict = near_cap
+            .displace_strict(&"c".repeat(1800), "next", 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(trimmed_strict.recent.len(), 1);
+        assert_eq!(trimmed_strict.recent[0].password, "c".repeat(1800));
+
+        // displace() errors when pinned alone exceeds MAX_HISTORY_BYTES
+        assert!(matches!(
+            PasswordHistory::default().displace(&"z".repeat(4100), "next", 1),
+            Err(VaultError::InvalidVaultFormat(_))
+        ));
+
+        // Exact 4096-byte vs 4097-byte boundary for encode, decode, displace, and displace_strict
+        let probe = PasswordHistory {
+            pinned: Some(HistoryValue {
+                password: "x".repeat(4000),
+                replaced_at: 1,
+            }),
+            recent: Vec::new(),
+        };
+        let probe_len = probe.encode_raw().unwrap().len();
+        let exact_pw_len = 4000 + (MAX_HISTORY_BYTES - probe_len);
+        let exact_pw = "x".repeat(exact_pw_len);
+        let exact_history = PasswordHistory {
+            pinned: Some(HistoryValue {
+                password: exact_pw.clone(),
+                replaced_at: 1,
+            }),
+            recent: Vec::new(),
+        };
+        let exact_encoded = exact_history.encode().unwrap();
+        assert_eq!(exact_encoded.len(), MAX_HISTORY_BYTES);
+        assert_eq!(
+            PasswordHistory::decode(&exact_encoded).unwrap(),
+            exact_history
+        );
+
+        // Displacing into exact 4096-byte pinned history succeeds in both displace and displace_strict
+        assert_eq!(
+            PasswordHistory::default()
+                .displace(&exact_pw, "next", 1)
+                .unwrap(),
+            exact_history
+        );
+        assert_eq!(
+            PasswordHistory::default()
+                .displace_strict(&exact_pw, "next", 1)
+                .unwrap(),
+            Some(exact_history)
+        );
+
+        // 4097 bytes (MAX_HISTORY_BYTES + 1) and 4098 bytes must be rejected by encode/decode/displace/displace_strict
+        let over_by_one_pw = "x".repeat(exact_pw_len + 1);
+        let over_by_one = PasswordHistory {
+            pinned: Some(HistoryValue {
+                password: over_by_one_pw.clone(),
+                replaced_at: 1,
+            }),
+            recent: Vec::new(),
+        };
+        let over_raw = over_by_one.encode_raw().unwrap();
+        assert_eq!(over_raw.len(), MAX_HISTORY_BYTES + 1);
+        assert!(matches!(
+            over_by_one.encode(),
+            Err(VaultError::InvalidVaultFormat(_))
+        ));
+        assert!(matches!(
+            PasswordHistory::decode(&over_raw),
+            Err(VaultError::InvalidVaultFormat(_))
+        ));
+        assert!(matches!(
+            PasswordHistory::decode(&vec![0u8; MAX_HISTORY_BYTES + 2]),
+            Err(VaultError::InvalidVaultFormat(_))
+        ));
+        assert!(matches!(
+            PasswordHistory::default().displace(&over_by_one_pw, "next", 1),
+            Err(VaultError::InvalidVaultFormat(_))
+        ));
+        assert!(PasswordHistory::default()
+            .displace_strict(&over_by_one_pw, "next", 1)
+            .unwrap()
+            .is_none());
+
+        // Exact 4096-byte boundary with non-empty recent list must NOT evict recent
+        let pinned_base = PasswordHistory {
+            pinned: Some(HistoryValue {
+                password: "a".repeat(2000),
+                replaced_at: 1,
+            }),
+            recent: Vec::new(),
+        };
+        let recent_probe = pinned_base.displace(&"b".repeat(1900), "next", 2).unwrap();
+        let recent_probe_len = recent_probe.encode_raw().unwrap().len();
+        let exact_recent_pw = "b".repeat(1900 + (MAX_HISTORY_BYTES - recent_probe_len));
+        let exact_with_recent = pinned_base.displace(&exact_recent_pw, "next", 2).unwrap();
+        assert_eq!(exact_with_recent.encode().unwrap().len(), MAX_HISTORY_BYTES);
+        assert_eq!(exact_with_recent.recent.len(), 1);
+        assert_eq!(exact_with_recent.recent[0].password, exact_recent_pw);
+        let exact_strict_recent = pinned_base
+            .displace_strict(&exact_recent_pw, "next", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact_strict_recent, exact_with_recent);
+    }
 }

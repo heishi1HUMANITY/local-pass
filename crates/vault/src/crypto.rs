@@ -273,4 +273,64 @@ mod tests {
             decrypt_entry_payload(&dek, "entry-2", "https://example.com", &nonce, &ct).is_err()
         );
     }
+
+    #[test]
+    fn mutation_regression_key_wrapper_file_debug_and_index_kdf() {
+        // Debug formatting must include struct name + [REDACTED] and never leak raw key material
+        let key_raw = [0xA5u8; 32];
+        let wrapper = LocalSoftwareKeyWrapper::from_key(key_raw);
+        assert_eq!(wrapper.key_bytes(), &key_raw);
+        let dbg = format!("{wrapper:?}");
+        assert!(dbg.contains("LocalSoftwareKeyWrapper"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("165"));
+
+        // Invalid wrapped DEK lengths rejected
+        assert!(matches!(
+            wrapper.unwrap_dek(&[0u8; 59]),
+            Err(VaultError::InvalidWrappedDek)
+        ));
+        assert!(matches!(
+            wrapper.unwrap_dek(&[0u8; 61]),
+            Err(VaultError::InvalidWrappedDek)
+        ));
+
+        // from_or_create_key_file creates missing nested parent directories and reloads identical KEK
+        let tmp = tempfile::tempdir().unwrap();
+        let nested_key_path = tmp.path().join("nested").join("dir").join("kek.bin");
+        let created = LocalSoftwareKeyWrapper::from_or_create_key_file(&nested_key_path).unwrap();
+        let reloaded = LocalSoftwareKeyWrapper::from_or_create_key_file(&nested_key_path).unwrap();
+        assert_eq!(created.key_bytes(), reloaded.key_bytes());
+
+        // Corrupted KEK file length must fail
+        let bad_key_path = tmp.path().join("bad-kek.bin");
+        std::fs::write(&bad_key_path, [0x11u8; 31]).unwrap();
+        assert!(matches!(
+            LocalSoftwareKeyWrapper::from_or_create_key_file(&bad_key_path),
+            Err(VaultError::InvalidVaultFormat(_))
+        ));
+
+        // derive_index_key must match HKDF-SHA256(salt="localpass-vault-v1", ikm=dek, info="__index__")
+        // and isolate ciphertexts across distinct DEKs
+        let dek1 = [0x11u8; 32];
+        let dek2 = [0x22u8; 32];
+        let idx_key1 = derive_index_key(&dek1);
+        let idx_key2 = derive_index_key(&dek2);
+        assert_ne!(&*idx_key1, &[0u8; 32]);
+        assert_ne!(&*idx_key1, &[1u8; 32]);
+        assert_ne!(&*idx_key1, &*idx_key2);
+
+        let hk = Hkdf::<Sha256>::new(Some(VAULT_HKDF_SALT), &dek1);
+        let mut expected = [0u8; 32];
+        hk.expand(VAULT_INDEX_INFO, &mut expected).unwrap();
+        assert_eq!(&*idx_key1, &expected);
+
+        let nonce = [0x33u8; 12];
+        let ct = encrypt_vault_index(&dek1, &nonce, b"index-payload").unwrap();
+        assert_eq!(
+            decrypt_vault_index(&dek1, &nonce, &ct).unwrap().as_slice(),
+            b"index-payload"
+        );
+        assert!(decrypt_vault_index(&dek2, &nonce, &ct).is_err());
+    }
 }
