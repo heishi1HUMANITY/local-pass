@@ -5,6 +5,15 @@ import {
 import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
 import { getWasmBindings, isWasmReady } from "./shared/wasm-runtime.js";
 import {
+  authorizeMessageSenderInfo,
+  dispatchWithVerifiedSender,
+  type MessageSenderInfo,
+  type SenderPolicy,
+  type SenderTabInfo,
+  type VerifiedContentSender,
+  type VerifiedPopupSender,
+} from "./background-sender.js";
+import {
   type ActiveTabOriginInfo,
   type BackgroundRequest,
   type BackgroundResponse,
@@ -28,12 +37,24 @@ const DEFAULT_FILL_TIMEOUT_MS = 30_000;
 const MAX_IPC_CLOCK_SKEW_MS = 50;
 const MAX_REQUEST_TOKEN_LEN = 128;
 
-export interface TabInfo {
-  id?: number;
-  url?: string;
-  active?: boolean;
-  windowId?: number;
-}
+export const BACKGROUND_COMMAND_POLICY: Readonly<Record<BackgroundRequest["type"], SenderPolicy>> = Object.freeze({
+  LOCALPASS_ADMIT_LOCALHOST: "content-explicit-frame",
+  LOCALPASS_CANCEL_FILL: "popup-or-content",
+  LOCALPASS_REQUEST_FILL: "content",
+  LOCALPASS_GET_PREFERENCES: "popup",
+  LOCALPASS_SET_PREFERENCES: "popup",
+  LOCALPASS_GET_ACTIVE_TAB_INFO: "popup",
+  LOCALPASS_GET_STATUS: "popup",
+  LOCALPASS_START_PAIR: "popup",
+  LOCALPASS_WAIT_PAIR: "popup",
+  LOCALPASS_GET_PAIR_STATUS: "popup",
+  LOCALPASS_CONFIRM_PAIR: "popup",
+  LOCALPASS_LIST_DEVICES: "popup",
+  LOCALPASS_REMOVE_DEVICE: "popup",
+  LOCALPASS_FILL_ACTIVE_TAB: "popup",
+});
+
+export type TabInfo = SenderTabInfo;
 
 export interface WindowInfo {
   id?: number;
@@ -51,15 +72,7 @@ export interface TabUpdateChangeInfo {
   discarded?: boolean;
 }
 
-export interface MessageSenderInfo {
-  id?: string;
-  isPopupContext: boolean;
-  tab?: TabInfo;
-  frameId?: number;
-  documentId?: string;
-  origin?: string;
-  url?: string;
-}
+export type { MessageSenderInfo, VerifiedContentSender, VerifiedPopupSender };
 
 export interface BackgroundDeps {
   sendNativeMessage: <T = unknown>(
@@ -151,11 +164,17 @@ export class BackgroundController {
   }
 
   public async admitLocalhostContent(sender: MessageSenderInfo, knownStatus?: boolean): Promise<BackgroundResponse<{ admitted: true }>> {
-    if (sender.isPopupContext || typeof sender.tab?.id !== "number" ||
-        !Number.isInteger(sender.frameId) || (sender.frameId ?? -1) < 0 ||
-        (this.deps.extensionId !== undefined && sender.id !== this.deps.extensionId)) {
+    const verified = authorizeMessageSenderInfo("content-explicit-frame", sender, this.deps.extensionId);
+    if (!verified) {
       return { ok: false, errorCode: "FORBIDDEN_SENDER", error: "Localhost admission requires a content sender." };
     }
+    return this.admitVerifiedLocalhostContent(verified, knownStatus);
+  }
+
+  private async admitVerifiedLocalhostContent(
+    sender: VerifiedContentSender,
+    knownStatus?: boolean
+  ): Promise<BackgroundResponse<{ admitted: true }>> {
     const epoch = this.localhostEpoch;
     const status = knownStatus === undefined ? await this.forwardNativeCommand<StatusData>({ cmd: "status" }) : null;
     const enabled = knownStatus ?? (status?.ok === true && status.data?.allow_dev_localhost === true);
@@ -177,7 +196,7 @@ export class BackgroundController {
       return { ok: false, errorCode: "ORIGIN_MISMATCH", error: "Target tab changed before admission." };
     }
     if (this.deps.getFrame) {
-      const current = await this.deps.getFrame(sender.tab.id, sender.frameId!);
+      const current = await this.deps.getFrame(sender.tab.id, sender.frameId);
       if (current === null || (current?.documentId && sender.documentId && current.documentId !== sender.documentId)) {
         return { ok: false, errorCode: "INVALID_SENDER", error: "Target frame changed before admission." };
       }
@@ -340,46 +359,86 @@ export class BackgroundController {
     sender: MessageSenderInfo,
     knownLocalhostStatus?: boolean
   ): Promise<BackgroundResponse> {
-    if (message.type === "LOCALPASS_ADMIT_LOCALHOST") return this.admitLocalhostContent(sender, knownLocalhostStatus);
-    if (message.type === "LOCALPASS_CANCEL_FILL") {
-      if (sender.isPopupContext !== true && sender.tab?.id == null) {
+    return dispatchWithVerifiedSender<BackgroundRequest, Promise<BackgroundResponse>>({
+      message,
+      sender,
+      expectedExtensionId: this.deps.extensionId,
+      policyMap: BACKGROUND_COMMAND_POLICY,
+      onUnknown: async () => ({
+        ok: false,
+        errorCode: "UNKNOWN_MESSAGE",
+        error: "Unsupported message type.",
+      }),
+      onForbidden: async (req, policy) => ({
+        ok: false,
+        errorCode: "FORBIDDEN_SENDER",
+        error:
+          req.type === "LOCALPASS_ADMIT_LOCALHOST"
+            ? "Localhost admission requires a content sender."
+            : req.type === "LOCALPASS_CANCEL_FILL"
+              ? "Cancel request requires an extension popup or tab sender."
+              : policy === "content"
+                ? "Fill request restricted to a content script."
+                : "Command restricted to extension popup.",
+      }),
+      onPopup: (req, verifiedPopup) => this.dispatchVerifiedPopupCommand(req, verifiedPopup),
+      onContent: (req, verifiedContent) =>
+        this.dispatchVerifiedContentCommand(req, verifiedContent, knownLocalhostStatus),
+    });
+  }
+
+  private async dispatchVerifiedContentCommand(
+    message: BackgroundRequest,
+    sender: VerifiedContentSender,
+    knownLocalhostStatus?: boolean
+  ): Promise<BackgroundResponse> {
+    switch (message.type) {
+      case "LOCALPASS_ADMIT_LOCALHOST":
+        return this.admitVerifiedLocalhostContent(sender, knownLocalhostStatus);
+
+      case "LOCALPASS_CANCEL_FILL": {
+        const active = this.activeFill;
+        if (!active) {
+          return { ok: true, data: { cancelled: false } };
+        }
+        if (active.targetTabId !== sender.tab.id || active.targetFrameId !== sender.frameId) {
+          return {
+            ok: false,
+            errorCode: "FORBIDDEN_SENDER",
+            error: "Cannot cancel another frame's fill request.",
+          };
+        }
+        const cancelled = this.cancelActiveFill("Fill request cancelled by page.", "CANCELLED");
+        return { ok: true, data: { cancelled } };
+      }
+
+      case "LOCALPASS_REQUEST_FILL":
+        return this.handleContentFillRequest(
+          sender,
+          message.action ?? "login",
+          message.phoneId,
+          message.requestToken
+        );
+
+      default:
         return {
           ok: false,
           errorCode: "FORBIDDEN_SENDER",
-          error: "Cancel request requires an extension popup or tab sender.",
+          error: "Command restricted to extension popup.",
         };
-      }
-      if (sender.isPopupContext === true) {
+    }
+  }
+
+  private async dispatchVerifiedPopupCommand(
+    message: BackgroundRequest,
+    verifiedPopup: VerifiedPopupSender
+  ): Promise<BackgroundResponse> {
+    switch (message.type) {
+      case "LOCALPASS_CANCEL_FILL": {
         const cancelled = this.cancelActiveFill("Fill request cancelled.", "CANCELLED");
         return { ok: true, data: { cancelled } };
       }
-      const active = this.activeFill;
-      if (!active) {
-        return { ok: true, data: { cancelled: false } };
-      }
-      const senderFrameId = typeof sender.frameId === "number" ? sender.frameId : 0;
-      if (active.targetTabId !== sender.tab?.id || active.targetFrameId !== senderFrameId) {
-        return {
-          ok: false,
-          errorCode: "FORBIDDEN_SENDER",
-          error: "Cannot cancel another frame's fill request.",
-        };
-      }
-      const cancelled = this.cancelActiveFill("Fill request cancelled by page.", "CANCELLED");
-      return { ok: true, data: { cancelled } };
-    }
 
-    if (message.type === "LOCALPASS_REQUEST_FILL" ? sender.tab?.id == null : sender.isPopupContext !== true) {
-      return {
-        ok: false,
-        errorCode: "FORBIDDEN_SENDER",
-        error: message.type === "LOCALPASS_REQUEST_FILL"
-          ? "Fill request restricted to a content script."
-          : "Command restricted to extension popup.",
-      };
-    }
-
-    switch (message.type) {
       case "LOCALPASS_GET_PREFERENCES":
       case "LOCALPASS_SET_PREFERENCES": {
         if (message.type === "LOCALPASS_SET_PREFERENCES" && !message.allowDevLocalhost) this.cancelLocalhostFill();
@@ -393,7 +452,7 @@ export class BackgroundController {
       }
 
       case "LOCALPASS_GET_ACTIVE_TAB_INFO":
-        return this.getActiveTabInfo();
+        return this.getActiveTabInfo(verifiedPopup);
 
       case "LOCALPASS_GET_STATUS":
         return this.forwardNativeCommand<StatusData>({ cmd: "status" });
@@ -430,16 +489,9 @@ export class BackgroundController {
           phone_id: message.phoneId,
         });
 
-      case "LOCALPASS_REQUEST_FILL":
-        return this.handleContentFillRequest(
-          sender,
-          message.action ?? "login",
-          message.phoneId,
-          message.requestToken
-        );
-
       case "LOCALPASS_FILL_ACTIVE_TAB":
         return this.handlePopupFillRequest(
+          verifiedPopup,
           message.action ?? "login",
           message.phoneId
         );
@@ -447,13 +499,15 @@ export class BackgroundController {
       default:
         return {
           ok: false,
-          errorCode: "UNKNOWN_MESSAGE",
-          error: "Unsupported message type.",
+          errorCode: "FORBIDDEN_SENDER",
+          error: "Fill request restricted to a content script.",
         };
     }
   }
 
-  private async getActiveTabInfo(): Promise<BackgroundResponse<ActiveTabOriginInfo>> {
+  private async getActiveTabInfo(
+    _verifiedPopup: VerifiedPopupSender
+  ): Promise<BackgroundResponse<ActiveTabOriginInfo>> {
     const tab = await this.deps.queryActiveTab();
     if (!tab || typeof tab.id !== "number") {
       return {
@@ -532,7 +586,7 @@ export class BackgroundController {
   }
 
   private async handleContentFillRequest(
-    sender: MessageSenderInfo,
+    sender: VerifiedContentSender,
     action: FillAction,
     phoneId?: string,
     requestToken?: string
@@ -674,6 +728,7 @@ export class BackgroundController {
   }
 
   private async handlePopupFillRequest(
+    _verifiedPopup: VerifiedPopupSender,
     action: FillAction,
     phoneId?: string
   ): Promise<BackgroundResponse<{ filledFields: number; origin: string }>> {

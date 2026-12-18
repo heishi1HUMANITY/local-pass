@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -19,8 +20,217 @@ import {
 } from "./shared.mjs";
 
 // ---------------------------------------------------------------------------
-// LP-ARCH-001: Rust Crate Boundary Enforcement
+// LP-ARCH-001: Rust Crate Boundary Enforcement (Manifest + Resolved Cargo Graph)
 // ---------------------------------------------------------------------------
+const CARGO_BOUNDARY_RULES = [
+  {
+    pkg: "localpass-pc-helper",
+    dir: "pc-helper",
+    forbidden: ["localpass-vault", "localpass-core-ffi", "localpass-wasm", "localpass-phone-sim"],
+    remediation:
+      "pc-helper is stateless and must never depend (directly or transitively) on localpass-vault, localpass-core-ffi, localpass-wasm, or localpass-phone-sim.",
+  },
+  {
+    pkg: "localpass-core",
+    dir: "localpass-core",
+    forbidden: [
+      "localpass-transport",
+      "localpass-vault",
+      "localpass-core-ffi",
+      "localpass-wasm",
+      "localpass-pc-helper",
+      "localpass-phone-sim",
+      "tokio",
+      "mdns-sd",
+    ],
+    remediation:
+      "Keep crates/localpass-core pure sync and WASM-compatible without async runtime or downstream dependencies.",
+  },
+  {
+    pkg: "localpass-transport",
+    dir: "localpass-transport",
+    forbidden: [
+      "localpass-vault",
+      "localpass-core-ffi",
+      "localpass-wasm",
+      "localpass-pc-helper",
+      "localpass-phone-sim",
+    ],
+    remediation:
+      "Move shared types into crates/localpass-core and remove downstream dependencies from crates/localpass-transport/Cargo.toml.",
+  },
+  {
+    pkg: "localpass-vault",
+    dir: "vault",
+    forbidden: [
+      "localpass-transport",
+      "localpass-core-ffi",
+      "localpass-wasm",
+      "localpass-pc-helper",
+      "localpass-phone-sim",
+      "tokio",
+      "mdns-sd",
+    ],
+    remediation: "Keep crates/vault pure sync and dependent only on localpass-core.",
+  },
+  {
+    pkg: "localpass-core-ffi",
+    dir: "mobile-ffi",
+    forbidden: [
+      "localpass-transport",
+      "localpass-wasm",
+      "localpass-pc-helper",
+      "localpass-phone-sim",
+      "tokio",
+      "mdns-sd",
+    ],
+    remediation:
+      "Keep crates/mobile-ffi dependent only on localpass-core and localpass-vault without async transport dependencies.",
+  },
+  {
+    pkg: "localpass-wasm",
+    dir: "extension-wasm",
+    forbidden: [
+      "localpass-transport",
+      "localpass-vault",
+      "localpass-core-ffi",
+      "localpass-pc-helper",
+      "localpass-phone-sim",
+      "tokio",
+      "mdns-sd",
+    ],
+    remediation:
+      "Keep crates/extension-wasm dependent only on localpass-core without async or downstream dependencies.",
+  },
+];
+
+function resolveCargoBinary() {
+  if (process.env.CARGO && fs.existsSync(process.env.CARGO)) {
+    return process.env.CARGO;
+  }
+  if (process.platform === "win32" && process.env.USERPROFILE) {
+    const candidate = path.join(process.env.USERPROFILE, ".cargo", "bin", "cargo.exe");
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return "cargo";
+}
+
+function findShortestDependencyChain(startId, forbiddenSet, prodDepsById, pkgById) {
+  const visited = new Set([startId]);
+  const parent = new Map();
+  const queue = [startId];
+  const hits = new Map();
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const nextId of prodDepsById.get(current) ?? []) {
+      if (visited.has(nextId)) continue;
+      visited.add(nextId);
+      parent.set(nextId, current);
+      const nextPkg = pkgById.get(nextId);
+      if (nextPkg && forbiddenSet.has(nextPkg.name) && !hits.has(nextPkg.name)) {
+        const chain = [];
+        let cursor = nextId;
+        while (cursor !== undefined) {
+          chain.push(pkgById.get(cursor)?.name ?? cursor);
+          cursor = parent.get(cursor);
+        }
+        hits.set(nextPkg.name, chain.reverse());
+      }
+      queue.push(nextId);
+    }
+  }
+  return hits;
+}
+
+function checkCargoResolvedGraph(root, rootCargoToml, addViolation) {
+  const cargoLockPath = path.join(root, "Cargo.lock");
+  if (!fs.existsSync(rootCargoToml) || !fs.existsSync(cargoLockPath)) {
+    return;
+  }
+
+  const cargoBin = resolveCargoBinary();
+  const res = spawnSync(
+    cargoBin,
+    ["metadata", "--locked", "--format-version", "1", "--manifest-path", rootCargoToml],
+    {
+      cwd: root,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    }
+  );
+  if (res.status !== 0 || !res.stdout) {
+    const detail = (res.stderr || res.error?.message || `exit ${res.status}`).trim().split(/\r?\n/)[0];
+    addViolation(
+      "LP-ARCH-001",
+      rootCargoToml,
+      1,
+      `Failed to resolve Cargo dependency graph via 'cargo metadata --locked': ${detail}`,
+      "Ensure Cargo.toml and Cargo.lock are synchronized and cargo metadata --locked succeeds."
+    );
+    return;
+  }
+
+  let metadata;
+  try {
+    metadata = JSON.parse(res.stdout);
+  } catch (err) {
+    addViolation(
+      "LP-ARCH-001",
+      rootCargoToml,
+      1,
+      `Invalid JSON from 'cargo metadata --locked': ${err.message}`,
+      "Verify cargo metadata --locked produces valid JSON."
+    );
+    return;
+  }
+
+  const pkgById = new Map();
+  for (const pkg of metadata.packages ?? []) {
+    pkgById.set(pkg.id, pkg);
+  }
+  const prodDepsById = new Map();
+  for (const node of metadata.resolve?.nodes ?? []) {
+    const nextIds = new Set();
+    for (const dep of node.deps ?? []) {
+      const kinds = Array.isArray(dep.dep_kinds) ? dep.dep_kinds : [];
+      const isProductionEdge = kinds.length === 0 || kinds.some((k) => k?.kind !== "dev");
+      if (isProductionEdge && dep.pkg) {
+        nextIds.add(dep.pkg);
+      }
+    }
+    prodDepsById.set(node.id, nextIds);
+  }
+
+  const workspaceMemberIds = new Set(metadata.workspace_members ?? []);
+  const workspaceByName = new Map();
+  for (const id of workspaceMemberIds) {
+    const pkg = pkgById.get(id);
+    if (pkg?.name) {
+      workspaceByName.set(pkg.name, pkg);
+    }
+  }
+
+  for (const rule of CARGO_BOUNDARY_RULES) {
+    const startPkg = workspaceByName.get(rule.pkg);
+    if (!startPkg) continue;
+    const forbiddenSet = new Set(rule.forbidden);
+    const hits = findShortestDependencyChain(startPkg.id, forbiddenSet, prodDepsById, pkgById);
+    const manifestFile = startPkg.manifest_path || path.join(root, "crates", rule.dir, "Cargo.toml");
+    for (const [forbiddenName, chain] of hits.entries()) {
+      addViolation(
+        "LP-ARCH-001",
+        manifestFile,
+        1,
+        `Resolved Cargo dependency graph violation: ${rule.pkg} reaches forbidden crate '${forbiddenName}' via ${chain.join(" -> ")}.`,
+        rule.remediation
+      );
+    }
+  }
+}
+
 export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
   const addViolation = createReporter(root, violations);
 
@@ -73,77 +283,22 @@ export function checkRustCrateBoundaries(root = DEFAULT_ROOT, violations = []) {
     return false;
   };
 
-  const pcHelperToml = path.join(root, "crates", "pc-helper", "Cargo.toml");
-  if (fs.existsSync(pcHelperToml)) {
-    const prodSection = extractCargoProductionDepSections(fs.readFileSync(pcHelperToml, "utf8"));
-    if (hasForbiddenCrateDep(pcHelperToml, prodSection, "localpass-vault")) {
-      addViolation(
-        "LP-ARCH-001",
-        pcHelperToml,
-        1,
-        "pc-helper must never depend on localpass-vault (PC is stateless and stores zero vault data).",
-        "Remove localpass-vault from crates/pc-helper/Cargo.toml and pass only FillRequest/FillResponse via Noise_KK."
-      );
+  for (const rule of CARGO_BOUNDARY_RULES) {
+    const tomlPath = path.join(root, "crates", rule.dir, "Cargo.toml");
+    if (!fs.existsSync(tomlPath)) continue;
+    const prodSection = extractCargoProductionDepSections(fs.readFileSync(tomlPath, "utf8"));
+    for (const forbidden of rule.forbidden) {
+      if (hasForbiddenCrateDep(tomlPath, prodSection, forbidden)) {
+        const msg =
+          rule.pkg === "localpass-pc-helper" && forbidden === "localpass-vault"
+            ? "pc-helper must never depend on localpass-vault (PC is stateless and stores zero vault data)."
+            : `${rule.pkg} cannot depend on ${forbidden}.`;
+        addViolation("LP-ARCH-001", tomlPath, 1, msg, rule.remediation);
+      }
     }
   }
 
-  const checkForbiddenDeps = (tomlPath, crateLabel, forbiddenDeps, remediation) => {
-    if (!fs.existsSync(tomlPath)) return;
-    const prodSection = extractCargoProductionDepSections(fs.readFileSync(tomlPath, "utf8"));
-    for (const forbidden of forbiddenDeps) {
-      if (hasForbiddenCrateDep(tomlPath, prodSection, forbidden)) {
-        addViolation(
-          "LP-ARCH-001",
-          tomlPath,
-          1,
-          `${crateLabel} cannot depend on ${forbidden}.`,
-          remediation
-        );
-      }
-    }
-  };
-
-  checkForbiddenDeps(
-    path.join(root, "crates", "localpass-core", "Cargo.toml"),
-    "localpass-core",
-    ["localpass-transport", "localpass-vault", "localpass-core-ffi", "localpass-wasm", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
-    "Keep crates/localpass-core pure sync and WASM-compatible without async runtime or downstream dependencies."
-  );
-
-  checkForbiddenDeps(
-    path.join(root, "crates", "localpass-transport", "Cargo.toml"),
-    "localpass-transport",
-    ["localpass-vault", "localpass-core-ffi", "localpass-wasm", "localpass-pc-helper", "localpass-phone-sim"],
-    "Move shared types into crates/localpass-core and remove downstream dependencies from crates/localpass-transport/Cargo.toml."
-  );
-
-  checkForbiddenDeps(
-    path.join(root, "crates", "vault", "Cargo.toml"),
-    "localpass-vault",
-    ["localpass-transport", "localpass-core-ffi", "localpass-wasm", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
-    "Keep crates/vault pure sync and dependent only on localpass-core."
-  );
-
-  checkForbiddenDeps(
-    path.join(root, "crates", "mobile-ffi", "Cargo.toml"),
-    "localpass-core-ffi",
-    ["localpass-transport", "localpass-wasm", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
-    "Keep crates/mobile-ffi dependent only on localpass-core and localpass-vault without async transport dependencies."
-  );
-
-  checkForbiddenDeps(
-    path.join(root, "crates", "pc-helper", "Cargo.toml"),
-    "localpass-pc-helper",
-    ["localpass-core-ffi", "localpass-wasm", "localpass-phone-sim"],
-    "pc-helper must not depend on localpass-core-ffi, localpass-wasm, or localpass-phone-sim."
-  );
-
-  checkForbiddenDeps(
-    path.join(root, "crates", "extension-wasm", "Cargo.toml"),
-    "localpass-wasm",
-    ["localpass-transport", "localpass-vault", "localpass-core-ffi", "localpass-pc-helper", "localpass-phone-sim", "tokio", "mdns-sd"],
-    "Keep crates/extension-wasm dependent only on localpass-core without async or downstream dependencies."
-  );
+  checkCargoResolvedGraph(root, rootCargoToml, addViolation);
 
   // Enforce shared NoiseSession/EndpointResolver usage and typed domain errors in pc-helper & phone-sim.
   for (const crateName of ["pc-helper", "phone-sim"]) {
@@ -431,6 +586,34 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
           "Use chrome.storage?.session or chrome.storage.session directly."
         );
       }
+      const sessionSetCalls = findSessionStorageSetCalls(cleaned);
+      if (sessionSetCalls.length > 0) {
+        if (sessionSetCalls.length > 1) {
+          addViolation(
+            "LP-SEC-001",
+            file,
+            lineNumberAt(cleaned, sessionSetCalls[1].index),
+            `background-save.ts has ${sessionSetCalls.length} chrome.storage.session .set() call sites; centralize all receipt writes through a single persistReceipt() serializer choke point.`,
+            "Route all chrome.storage.session writes through one persistReceipt() helper using serializePersistedReceipt()."
+          );
+        }
+        const hasSerializeDecl = /\bexport\s+function\s+serializePersistedReceipt\s*\(/.test(cleaned);
+        const hasSerializeCall = /\bserializePersistedReceipt\s*\(/.test(
+          cleaned.replace(/\bexport\s+function\s+serializePersistedReceipt\s*\(/g, "")
+        );
+        const hasKeySetCall = /\bassertExactReceiptKeySet\s*\(/.test(
+          cleaned.replace(/\bfunction\s+assertExactReceiptKeySet\s*\(/g, "")
+        );
+        if (!hasSerializeDecl || !hasSerializeCall || !hasKeySetCall) {
+          addViolation(
+            "LP-SEC-001",
+            file,
+            1,
+            "background-save.ts session storage writes must pass through serializePersistedReceipt() with runtime 3-field key-set assertions.",
+            "Centralize receipt persistence in serializePersistedReceipt() enforcing exact { phoneId, operationId, status } keys."
+          );
+        }
+      }
     } else {
       for (const m of cleaned.matchAll(storageBanNonSaveRegex)) {
         addViolation(
@@ -503,7 +686,378 @@ export function checkExtensionGuardrails(root = DEFAULT_ROOT, violations = []) {
       );
     }
   }
+
+  checkExtensionImportGraph(root, extFiles, addViolation);
   return violations;
+}
+
+function splitTopLevelArgs(argSource) {
+  const args = [];
+  let current = "";
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let i = 0;
+  while (i < argSource.length) {
+    const ch = argSource[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      current += argSource[i++];
+      while (i < argSource.length) {
+        const c = argSource[i++];
+        current += c;
+        if (c === "\\" && i < argSource.length) {
+          current += argSource[i++];
+        } else if (c === quote) {
+          break;
+        }
+      }
+      continue;
+    }
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === "," && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      if (current.trim().length > 0) args.push(current.trim());
+      current = "";
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  if (current.trim().length > 0) args.push(current.trim());
+  return args;
+}
+
+function extractBalancedParenArgs(source, openParenIdx) {
+  let depth = 1;
+  let i = openParenIdx + 1;
+  while (i < source.length && depth > 0) {
+    const ch = source[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      i++;
+      while (i < source.length) {
+        const c = source[i++];
+        if (c === "\\" && i < source.length) i++;
+        else if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    i++;
+  }
+  return source.slice(openParenIdx + 1, Math.max(openParenIdx + 1, i - 1));
+}
+
+function findSessionStorageSetCalls(cleaned) {
+  const calls = [];
+  const storageReceiverRe =
+    /(?:\bchrome\s*\??\.\s*storage\s*\??\.\s*session|\bgetSessionStorage\s*\(\s*\)|\bsessionStorage|\bsessionArea)\s*$/;
+  for (const m of cleaned.matchAll(/(?:\?\.\s*|\.\s*)set\s*\(/g)) {
+    const matchIdx = m.index ?? 0;
+    const openParenIdx = matchIdx + m[0].length - 1;
+    const prefix = cleaned.slice(Math.max(0, matchIdx - 120), matchIdx);
+    const argSource = extractBalancedParenArgs(cleaned, openParenIdx);
+    const args = splitTopLevelArgs(argSource);
+    const isStorageReceiver = storageReceiverRe.test(prefix);
+    const isStorageShape =
+      args.length === 1 || (args.length === 2 && /^\s*\{/.test(args[0] ?? ""));
+    if (isStorageReceiver || isStorageShape) {
+      calls.push({ index: matchIdx });
+    }
+  }
+  return calls;
+}
+
+const TS_RESOLVE_EXTS = [".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".mjs", ".cjs"];
+const TS_EXT_REMAP = new Map([
+  [".js", [".ts", ".tsx", ".d.ts", ".js"]],
+  [".jsx", [".tsx", ".ts", ".jsx"]],
+  [".mjs", [".mts", ".d.mts", ".mjs"]],
+  [".cjs", [".cts", ".d.cts", ".cjs"]],
+]);
+
+function loadExtensionTsConfig(canonicalRoot) {
+  const extDir = path.join(canonicalRoot, "extension");
+  const tsconfigPath = path.join(extDir, "tsconfig.json");
+  if (!fs.existsSync(tsconfigPath)) {
+    return { baseUrl: null, paths: null };
+  }
+  try {
+    const raw = stripTsComments(fs.readFileSync(tsconfigPath, "utf8")).replace(/,\s*([}\]])/g, "$1");
+    const parsed = JSON.parse(raw);
+    const compiler = parsed?.compilerOptions ?? {};
+    const baseUrl = typeof compiler.baseUrl === "string" ? path.resolve(extDir, compiler.baseUrl) : null;
+    const pathsMap = compiler.paths && typeof compiler.paths === "object" ? compiler.paths : null;
+    return { baseUrl, paths: pathsMap };
+  } catch {
+    return { baseUrl: null, paths: null };
+  }
+}
+
+function extractTsModuleSpecifiers(cleanedSource) {
+  const specs = [];
+  const patterns = [
+    /(?:^|[;}\n])\s*(?:import|export)\b[^;'"`]*?\bfrom\s*["']([^"']+)["']/gm,
+    /(?:^|[;}\n])\s*import\s*["']([^"']+)["']/gm,
+    /\bimport\s*\(\s*["'`]([^"'`${]+)["'`]\s*\)/gm,
+    /(?<![.\w$])require\s*\(\s*["']([^"']+)["']\s*\)/gm,
+  ];
+  for (const re of patterns) {
+    for (const match of cleanedSource.matchAll(re)) {
+      const spec = match[1]?.trim();
+      if (spec) {
+        specs.push({ spec, line: lineNumberAt(cleanedSource, match.index ?? 0) });
+      }
+    }
+  }
+  return specs;
+}
+
+function resolveCandidateFile(baseCandidate) {
+  const ext = path.extname(baseCandidate).toLowerCase();
+  const remapped = TS_EXT_REMAP.get(ext);
+  if (remapped) {
+    const stem = baseCandidate.slice(0, -ext.length);
+    for (const tryExt of remapped) {
+      const candidate = stem + tryExt;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return canonicalFsPath(candidate);
+      }
+    }
+  }
+  if (fs.existsSync(baseCandidate) && fs.statSync(baseCandidate).isFile()) {
+    return canonicalFsPath(baseCandidate);
+  }
+  for (const tryExt of TS_RESOLVE_EXTS) {
+    const candidate = baseCandidate + tryExt;
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return canonicalFsPath(candidate);
+    }
+  }
+  if (fs.existsSync(baseCandidate) && fs.statSync(baseCandidate).isDirectory()) {
+    for (const tryExt of TS_RESOLVE_EXTS) {
+      const candidate = path.join(baseCandidate, `index${tryExt}`);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return canonicalFsPath(candidate);
+      }
+    }
+  }
+  return null;
+}
+
+function resolveTsModuleSpecifier(canonicalFromFile, specifier, canonicalRoot, tsConfig) {
+  const extDir = path.join(canonicalRoot, "extension");
+  if (specifier.startsWith(".") || specifier.startsWith("/")) {
+    const base = specifier.startsWith("/")
+      ? path.join(extDir, specifier)
+      : path.resolve(path.dirname(canonicalFromFile), specifier);
+    const resolved = resolveCandidateFile(base);
+    if (resolved) {
+      return path.relative(canonicalRoot, resolved).replace(/\\/g, "/");
+    }
+    const normalizedBase = process.platform === "win32" ? base.toLowerCase() : base;
+    return path.relative(canonicalRoot, normalizedBase).replace(/\\/g, "/");
+  }
+
+  if (tsConfig.paths) {
+    const baseRoot = tsConfig.baseUrl ?? extDir;
+    for (const [pattern, targets] of Object.entries(tsConfig.paths)) {
+      if (!Array.isArray(targets)) continue;
+      const starIdx = pattern.indexOf("*");
+      let matchedStem = null;
+      if (starIdx === -1) {
+        if (specifier === pattern) matchedStem = "";
+      } else {
+        const prefix = pattern.slice(0, starIdx);
+        const suffix = pattern.slice(starIdx + 1);
+        if (specifier.startsWith(prefix) && specifier.endsWith(suffix)) {
+          matchedStem = specifier.slice(prefix.length, specifier.length - suffix.length);
+        }
+      }
+      if (matchedStem === null) continue;
+      for (const target of targets) {
+        if (typeof target !== "string") continue;
+        const mapped = target.includes("*") ? target.replace("*", matchedStem) : target;
+        const resolved = resolveCandidateFile(path.resolve(baseRoot, mapped));
+        if (resolved) {
+          return path.relative(canonicalRoot, resolved).replace(/\\/g, "/");
+        }
+      }
+    }
+  }
+
+  if (tsConfig.baseUrl) {
+    const resolved = resolveCandidateFile(path.resolve(tsConfig.baseUrl, specifier));
+    if (resolved) {
+      return path.relative(canonicalRoot, resolved).replace(/\\/g, "/");
+    }
+  }
+
+  return `external:${specifier}`;
+}
+
+function classifyExtensionContext(relPath) {
+  if (/^extension\/src\/content(?:[/.-]|$)/i.test(relPath)) return "content";
+  if (/^extension\/src\/background(?:[/.-]|$)/i.test(relPath)) return "background";
+  if (/^extension\/src\/popup(?:[/.-]|$)/i.test(relPath)) return "popup";
+  if (/^extension\/src\//i.test(relPath)) return "shared";
+  return "other";
+}
+
+function isWasmOrCoreOnlyModule(nodeId) {
+  return /(?:localpass[-_]wasm|\.wasm-pkg(?:\/|$)|(?:^|\/)wasm-runtime(?:\.|$)|(?:^|\/)wasm-loader(?:\.|$)|^extension\/src\/shared\/origin(?:\.|$)|^extension\/src\/shared\/password-generator(?:\.|$))/i.test(
+    nodeId
+  );
+}
+
+function checkExtensionImportGraph(root, extFiles, addViolation) {
+  if (extFiles.length === 0) return;
+  const canonicalRoot = canonicalFsPath(root);
+  const tsConfig = loadExtensionTsConfig(canonicalRoot);
+  const edges = new Map();
+  const usesNativeMessaging = new Set();
+  const absByRel = new Map();
+
+  for (const file of extFiles) {
+    const canonicalFile = canonicalFsPath(file);
+    const rel = path.relative(canonicalRoot, canonicalFile).replace(/\\/g, "/");
+    absByRel.set(rel, file);
+    const cleaned = stripTsComments(fs.readFileSync(file, "utf8"));
+    if (/\b(?:sendNativeMessage|connectNative)\b/.test(cleaned)) {
+      usesNativeMessaging.add(rel);
+    }
+    const deps = [];
+    const seen = new Set();
+    for (const { spec, line } of extractTsModuleSpecifiers(cleaned)) {
+      const target = resolveTsModuleSpecifier(canonicalFile, spec, canonicalRoot, tsConfig);
+      if (!seen.has(target)) {
+        seen.add(target);
+        deps.push({ target, line });
+      }
+    }
+    edges.set(rel, deps);
+  }
+
+  for (const [startRel, startAbs] of absByRel.entries()) {
+    const startCtx = classifyExtensionContext(startRel);
+    const visited = new Set([startRel]);
+    const parent = new Map();
+    const firstHopLine = new Map();
+    const queue = [startRel];
+
+    while (queue.length > 0) {
+      const current = queue.shift();
+      for (const { target, line } of edges.get(current) ?? []) {
+        if (visited.has(target)) continue;
+        visited.add(target);
+        parent.set(target, current);
+        firstHopLine.set(target, current === startRel ? line : firstHopLine.get(current) ?? 1);
+        queue.push(target);
+      }
+    }
+
+    const buildChain = (target) => {
+      const chain = [];
+      let cursor = target;
+      while (cursor !== undefined) {
+        chain.push(cursor);
+        cursor = parent.get(cursor);
+      }
+      return chain.reverse().join(" -> ");
+    };
+
+    for (const target of visited) {
+      if (target === startRel) continue;
+      const targetCtx = classifyExtensionContext(target);
+      const line = firstHopLine.get(target) ?? 1;
+      const chain = buildChain(target);
+
+      if (startCtx === "content") {
+        if (targetCtx === "background" || targetCtx === "popup") {
+          addViolation(
+            "LP-ARCH-002",
+            startAbs,
+            line,
+            `Resolved TypeScript import graph violation: content module reaches ${targetCtx} module via ${chain}.`,
+            "Keep content scripts isolated from background and popup modules across the entire import graph."
+          );
+        }
+        if (isWasmOrCoreOnlyModule(target)) {
+          addViolation(
+            "LP-ARCH-002",
+            startAbs,
+            line,
+            `Resolved TypeScript import graph violation: content module reaches WASM/core-only module via ${chain}.`,
+            "Keep content scripts isolated from WASM, origin, and password-generator modules; delegate to Background."
+          );
+        }
+        if (usesNativeMessaging.has(target)) {
+          addViolation(
+            "LP-ARCH-002",
+            startAbs,
+            line,
+            `Resolved TypeScript import graph violation: content module reaches Native Messaging via ${chain}.`,
+            "Route Native Messaging exclusively through extension/src/background* modules."
+          );
+        }
+      } else if (startCtx === "background") {
+        if (targetCtx === "content" || targetCtx === "popup") {
+          addViolation(
+            "LP-ARCH-002",
+            startAbs,
+            line,
+            `Resolved TypeScript import graph violation: background module reaches ${targetCtx} module via ${chain}.`,
+            "Keep background worker isolated from content and popup modules across the entire import graph."
+          );
+        }
+      } else if (startCtx === "popup") {
+        if (targetCtx === "content" || targetCtx === "background") {
+          addViolation(
+            "LP-ARCH-002",
+            startAbs,
+            line,
+            `Resolved TypeScript import graph violation: popup module reaches ${targetCtx} module via ${chain}.`,
+            "Keep popup isolated from content and background modules across the entire import graph."
+          );
+        }
+        if (usesNativeMessaging.has(target)) {
+          addViolation(
+            "LP-ARCH-002",
+            startAbs,
+            line,
+            `Resolved TypeScript import graph violation: popup module reaches Native Messaging via ${chain}.`,
+            "Send structured BackgroundRequest messages to background.ts instead of reaching Native Messaging."
+          );
+        }
+      } else if (startCtx === "shared") {
+        if (targetCtx === "content" || targetCtx === "background" || targetCtx === "popup") {
+          addViolation(
+            "LP-ARCH-002",
+            startAbs,
+            line,
+            `Resolved TypeScript import graph violation: shared module reaches ${targetCtx} module via ${chain}.`,
+            "Keep shared modules strictly context-agnostic across the entire import graph."
+          );
+        }
+        if (usesNativeMessaging.has(target)) {
+          addViolation(
+            "LP-ARCH-002",
+            startAbs,
+            line,
+            `Resolved TypeScript import graph violation: shared module reaches Native Messaging via ${chain}.`,
+            "Keep shared modules free of direct or transitive Native Messaging dependencies."
+          );
+        }
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -551,9 +1105,34 @@ const SENDER_AUTH_KEEP_LITERALS = new Set(["popup.html", "LOCALPASS_SET_PREFEREN
 
 export function checkExtensionSenderAuth(root = DEFAULT_ROOT, violations = []) {
   const addViolation = createReporter(root, violations);
+  const backgroundSenderPath = path.join(root, "extension", "src", "background-sender.ts");
   const backgroundAdapterPath = path.join(root, "extension", "src", "background.ts");
   const backgroundControllerPath = path.join(root, "extension", "src", "background-core.ts");
   const backgroundSavePath = path.join(root, "extension", "src", "background-save.ts");
+  const hasSenderModule = fs.existsSync(backgroundSenderPath);
+
+  if (hasSenderModule) {
+    const senderMod = maskTsStringLiteralsKeeping(
+      stripTsComments(fs.readFileSync(backgroundSenderPath, "utf8")),
+      SENDER_AUTH_KEEP_LITERALS
+    );
+    if (
+      !POPUP_CONTEXT_EXPR_RE.test(senderMod) ||
+      !/\bexport\s+function\s+verifyPopupChromeSender\b/.test(senderMod) ||
+      !/\bexport\s+function\s+verifyTopFrameContentChromeSender\b/.test(senderMod) ||
+      !/\bexport\s+function\s+dispatchWithVerifiedSender\b/.test(senderMod) ||
+      !/sender\.isPopupContext\s*!==\s*true/.test(senderMod) ||
+      !/sender\.tab\?\.id\s*==\s*null/.test(senderMod)
+    ) {
+      addViolation(
+        "LP-SEC-003",
+        backgroundSenderPath,
+        1,
+        "background-sender.ts must enforce exact popup/content sender checks (extension ID, tab absence, popup.html URL) and export verified-sender wrappers.",
+        "Keep verifyPopupChromeSender, verifyTopFrameContentChromeSender, and dispatchWithVerifiedSender intact in extension/src/background-sender.ts."
+      );
+    }
+  }
 
   if (!fs.existsSync(backgroundAdapterPath)) {
     addViolation("LP-SEC-003", backgroundAdapterPath, 1, "Missing extension background adapter.",
@@ -563,16 +1142,34 @@ export function checkExtensionSenderAuth(root = DEFAULT_ROOT, violations = []) {
       stripTsComments(fs.readFileSync(backgroundAdapterPath, "utf8")),
       SENDER_AUTH_KEEP_LITERALS
     );
-    const popupVarMatch = new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${POPUP_CONTEXT_EXPR_RE.source}`).exec(backgroundAdapter);
-    const popupIdent = popupVarMatch?.[1];
-    const hasPopupContextBinding =
-      new RegExp(`\\bisPopupContext\\s*:\\s*${POPUP_CONTEXT_EXPR_RE.source}`).test(backgroundAdapter) ||
-      (popupIdent && new RegExp(`\\bisPopupContext\\s*:\\s*${popupIdent}\\b(?=\\s*(?:,|\\}|$))`).test(backgroundAdapter));
-    const hasSetPrefsGate =
-      new RegExp(`LOCALPASS_SET_PREFERENCES["']\\s*&&\\s*(?:${popupIdent ? `${popupIdent}\\b|` : ""}${POPUP_CONTEXT_EXPR_RE.source})(?=\\s*\\))`).test(backgroundAdapter);
-    if (!POPUP_CONTEXT_EXPR_RE.test(backgroundAdapter) || !hasPopupContextBinding || !hasSetPrefsGate) {
-      addViolation("LP-SEC-003", backgroundAdapterPath, 1, "Missing verified popup context.",
-        "Verify the extension ID, absence of a tab, and exact popup URL with && for both isPopupContext and LOCALPASS_SET_PREFERENCES.");
+    if (hasSenderModule) {
+      const popupVarMatch = /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*verifyPopupChromeSender\(\s*sender\s*\)/.exec(
+        backgroundAdapter
+      );
+      const popupIdent = popupVarMatch?.[1];
+      const hasSetPrefsGate =
+        Boolean(popupIdent) &&
+        new RegExp(
+          `LOCALPASS_SET_PREFERENCES["']\\s*&&\\s*${popupIdent}(?:\\s*!==\\s*null)?(?=\\s*\\))`
+        ).test(backgroundAdapter);
+      const hasSenderInfoAdapter = /\btoMessageSenderInfo\(\s*sender\s*\)/.test(backgroundAdapter);
+      const hasContentSenderGate = /\bverifyContentChromeSender\(\s*sender\s*\)/.test(backgroundAdapter);
+      if (!popupIdent || !hasSetPrefsGate || !hasSenderInfoAdapter || !hasContentSenderGate) {
+        addViolation("LP-SEC-003", backgroundAdapterPath, 1, "Missing verified popup/content sender wrapper.",
+          "Gate LOCALPASS_SET_PREFERENCES with verifyPopupChromeSender(sender), gate LOCALPASS_ADMIT_LOCALHOST with verifyContentChromeSender(sender), and pass toMessageSenderInfo(sender) to BackgroundController.");
+      }
+    } else {
+      const popupVarMatch = new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${POPUP_CONTEXT_EXPR_RE.source}`).exec(backgroundAdapter);
+      const popupIdent = popupVarMatch?.[1];
+      const hasPopupContextBinding =
+        new RegExp(`\\bisPopupContext\\s*:\\s*${POPUP_CONTEXT_EXPR_RE.source}`).test(backgroundAdapter) ||
+        (popupIdent && new RegExp(`\\bisPopupContext\\s*:\\s*${popupIdent}\\b(?=\\s*(?:,|\\}|$))`).test(backgroundAdapter));
+      const hasSetPrefsGate =
+        new RegExp(`LOCALPASS_SET_PREFERENCES["']\\s*&&\\s*(?:${popupIdent ? `${popupIdent}\\b|` : ""}${POPUP_CONTEXT_EXPR_RE.source})(?=\\s*\\))`).test(backgroundAdapter);
+      if (!POPUP_CONTEXT_EXPR_RE.test(backgroundAdapter) || !hasPopupContextBinding || !hasSetPrefsGate) {
+        addViolation("LP-SEC-003", backgroundAdapterPath, 1, "Missing verified popup context.",
+          "Verify the extension ID, absence of a tab, and exact popup URL with && for both isPopupContext and LOCALPASS_SET_PREFERENCES.");
+      }
     }
   }
   if (!fs.existsSync(backgroundControllerPath)) {
@@ -583,7 +1180,16 @@ export function checkExtensionSenderAuth(root = DEFAULT_ROOT, violations = []) {
       stripTsComments(fs.readFileSync(backgroundControllerPath, "utf8")),
       SENDER_AUTH_KEEP_LITERALS
     );
-    if (!/sender\.isPopupContext\s*!==\s*true/.test(backgroundController) ||
+    if (hasSenderModule) {
+      if (
+        !/\bdispatchWithVerifiedSender\s*(?:<[\s\S]*?>)?\s*\(/.test(backgroundController) ||
+        !/\bBACKGROUND_COMMAND_POLICY\b/.test(backgroundController) ||
+        !/\bFORBIDDEN_SENDER\b/.test(backgroundController)
+      ) {
+        addViolation("LP-SEC-003", backgroundControllerPath, 1, "Missing verified-sender dispatch wrapper.",
+          "Route BackgroundController.handleMessage through dispatchWithVerifiedSender and BACKGROUND_COMMAND_POLICY.");
+      }
+    } else if (!/sender\.isPopupContext\s*!==\s*true/.test(backgroundController) ||
         !/sender\.tab\?\.id\s*==\s*null/.test(backgroundController) ||
         !/\bFORBIDDEN_SENDER\b/.test(backgroundController)) {
       addViolation("LP-SEC-003", backgroundControllerPath, 1, "Missing sender authorization.",
@@ -598,11 +1204,26 @@ export function checkExtensionSenderAuth(root = DEFAULT_ROOT, violations = []) {
       stripTsComments(fs.readFileSync(backgroundSavePath, "utf8")),
       SENDER_AUTH_KEEP_LITERALS
     );
-    const savePopupVar = new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${POPUP_CONTEXT_EXPR_RE.source}`).exec(backgroundSave);
-    const savePopupIdent = savePopupVar?.[1];
-    if (!savePopupIdent || !new RegExp(`\\bif\\s*\\(\\s*!${savePopupIdent}\\s*\\)\\s*return\\b`).test(backgroundSave)) {
-      addViolation("LP-SEC-003", backgroundSavePath, 1, "Missing verified popup sender gate in SaveBroker.",
-        "Enforce verified popup sender check (id, !sender.tab, popup.html URL) before privileged save commands.");
+    if (hasSenderModule) {
+      const savePopupVar = /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*verifyPopupChromeSender\(\s*sender\s*\)/.exec(
+        backgroundSave
+      );
+      const savePopupIdent = savePopupVar?.[1];
+      if (
+        !savePopupIdent ||
+        !new RegExp(`\\bif\\s*\\(\\s*!${savePopupIdent}\\s*\\)\\s*return\\b`).test(backgroundSave) ||
+        !/\bSAVE_COMMAND_POLICY\b/.test(backgroundSave)
+      ) {
+        addViolation("LP-SEC-003", backgroundSavePath, 1, "Missing verified popup sender gate in SaveBroker.",
+          "Enforce verifyPopupChromeSender(sender) and SAVE_COMMAND_POLICY before privileged save commands.");
+      }
+    } else {
+      const savePopupVar = new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${POPUP_CONTEXT_EXPR_RE.source}`).exec(backgroundSave);
+      const savePopupIdent = savePopupVar?.[1];
+      if (!savePopupIdent || !new RegExp(`\\bif\\s*\\(\\s*!${savePopupIdent}\\s*\\)\\s*return\\b`).test(backgroundSave)) {
+        addViolation("LP-SEC-003", backgroundSavePath, 1, "Missing verified popup sender gate in SaveBroker.",
+          "Enforce verified popup sender check (id, !sender.tab, popup.html URL) before privileged save commands.");
+      }
     }
   }
   return violations;

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -567,3 +568,429 @@ if (!popup) return { ok: false };
   }
   assert.deepEqual(checkExtensionSenderAuth(REPO_ROOT), []);
 });
+
+test("LP-ARCH-001 enforces resolved Cargo dependency graph transitively while ignoring dev-dependencies", () => {
+  const writeCrate = (root, relDir, name, deps = "", devDeps = "") => {
+    const depSection = deps ? `\n[dependencies]\n${deps}\n` : "";
+    const devSection = devDeps ? `\n[dev-dependencies]\n${devDeps}\n` : "";
+    writeFixtureFile(
+      root,
+      `${relDir}/Cargo.toml`,
+      `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"${depSection}${devSection}`
+    );
+    writeFixtureFile(root, `${relDir}/src/lib.rs`, "pub fn marker() {}\n");
+  };
+
+  const generateLockfile = (root) => {
+    const res = spawnSync("cargo", ["generate-lockfile", "--offline", "--manifest-path", path.join(root, "Cargo.toml")], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `cargo generate-lockfile failed: ${res.stderr}`);
+  };
+
+  // Negative: transitive pc-helper -> helper-bridge -> localpass-vault AND localpass-core -> core-bridge -> tokio
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "Cargo.toml",
+        `[workspace]\nresolver = "2"\nmembers = [\n  "crates/localpass-core",\n  "crates/core-bridge",\n  "crates/fake-tokio",\n  "crates/vault",\n  "crates/helper-bridge",\n  "crates/pc-helper",\n]\n`
+      );
+      writeCrate(root, "crates/fake-tokio", "tokio");
+      writeCrate(root, "crates/core-bridge", "core-bridge", 'tokio = { path = "../fake-tokio" }');
+      writeCrate(root, "crates/localpass-core", "localpass-core", 'core-bridge = { path = "../core-bridge" }');
+      writeCrate(root, "crates/vault", "localpass-vault", 'localpass-core = { path = "../localpass-core" }');
+      writeCrate(root, "crates/helper-bridge", "helper-bridge", 'localpass-vault = { path = "../vault" }');
+      writeCrate(root, "crates/pc-helper", "localpass-pc-helper", 'helper-bridge = { path = "../helper-bridge" }');
+      generateLockfile(root);
+    },
+    (root) => {
+      const violations = checkRustCrateBoundaries(root);
+      assert.ok(
+        violations.some(
+          (v) =>
+            v.ruleId === "LP-ARCH-001" &&
+            v.message.includes("localpass-pc-helper -> helper-bridge -> localpass-vault")
+        ),
+        `Expected transitive pc-helper -> helper-bridge -> localpass-vault violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some(
+          (v) =>
+            v.ruleId === "LP-ARCH-001" &&
+            v.message.includes("localpass-core -> core-bridge -> tokio")
+        ),
+        `Expected transitive localpass-core -> core-bridge -> tokio violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Positive: clean transitive graph (dev-dependencies on tokio/vault do not false-positive)
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "Cargo.toml",
+        `[workspace]\nresolver = "2"\nmembers = [\n  "crates/localpass-core",\n  "crates/fake-tokio",\n  "crates/vault",\n  "crates/helper-util",\n  "crates/pc-helper",\n]\n`
+      );
+      writeCrate(root, "crates/fake-tokio", "tokio");
+      writeCrate(root, "crates/localpass-core", "localpass-core", "", 'tokio = { path = "../fake-tokio" }');
+      writeCrate(root, "crates/vault", "localpass-vault", 'localpass-core = { path = "../localpass-core" }');
+      writeCrate(root, "crates/helper-util", "helper-util", 'localpass-core = { path = "../localpass-core" }');
+      writeCrate(
+        root,
+        "crates/pc-helper",
+        "localpass-pc-helper",
+        'helper-util = { path = "../helper-util" }',
+        'localpass-vault = { path = "../vault" }'
+      );
+      generateLockfile(root);
+    },
+    (root) => {
+      assert.deepEqual(checkRustCrateBoundaries(root), []);
+    }
+  );
+
+  // Negative: cargo metadata --locked fails closed on corrupt/out-of-sync Cargo.lock
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(
+        root,
+        "Cargo.toml",
+        `[workspace]\nresolver = "2"\nmembers = ["crates/localpass-core"]\n`
+      );
+      writeCrate(root, "crates/localpass-core", "localpass-core");
+      writeFixtureFile(root, "Cargo.lock", "not-valid-toml = [[[");
+    },
+    (root) => {
+      const violations = checkRustCrateBoundaries(root);
+      assert.ok(
+        violations.some(
+          (v) => v.ruleId === "LP-ARCH-001" && v.message.includes("cargo metadata --locked")
+        ),
+        `Expected fail-closed cargo metadata violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  assert.deepEqual(checkRustCrateBoundaries(REPO_ROOT), []);
+});
+
+test("LP-ARCH-002 walks resolved TypeScript import graphs including re-exports, mixed-case modules, and tsconfig paths", () => {
+  const validManifest = JSON.stringify({
+    manifest_version: 3,
+    permissions: ["nativeMessaging", "activeTab", "tabs", "storage", "scripting"],
+    host_permissions: ["http://localhost/*", "http://127.0.0.1/*"],
+    content_scripts: [{ matches: ["https://*/*"], js: ["content.js"] }],
+    content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  });
+  const baseTsconfig = JSON.stringify({
+    compilerOptions: {
+      baseUrl: ".",
+      paths: {
+        "@bg/*": ["src/background-*"],
+        "@shared/*": ["src/shared/*"],
+      },
+    },
+  });
+
+  // Positive clean multi-context graph
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(root, "extension/tsconfig.json", baseTsconfig);
+      writeFixtureFile(root, "extension/src/shared/types.ts", "export interface Ping { ok: boolean; }\n");
+      writeFixtureFile(root, "extension/src/shared/origin.ts", "export const isOrigin = true;\n");
+      writeFixtureFile(root, "extension/src/content.ts", 'import type { Ping } from "@shared/types.js";\nexport const p: Ping = { ok: true };\n');
+      writeFixtureFile(root, "extension/src/popup/popup.ts", 'import { isOrigin } from "../shared/origin.js";\nexport const x = isOrigin;\n');
+      writeFixtureFile(root, "extension/src/background.ts", 'import { isOrigin } from "./shared/origin.js";\nexport const y = isOrigin;\n');
+    },
+    (root) => {
+      assert.deepEqual(checkExtensionGuardrails(root), []);
+    }
+  );
+
+  // Negative 1: transitive content -> shared/BridgeHelper.ts (mixed-case) -> background-core.ts
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(root, "extension/tsconfig.json", baseTsconfig);
+      writeFixtureFile(root, "extension/src/background-core.ts", "export const secret = 1;\n");
+      writeFixtureFile(root, "extension/src/shared/BridgeHelper.ts", 'export { secret } from "../background-core.js";\n');
+      writeFixtureFile(root, "extension/src/content.ts", 'import { secret } from "./shared/BridgeHelper.js";\nexport const v = secret;\n');
+    },
+    (root) => {
+      const violations = checkExtensionGuardrails(root);
+      assert.ok(
+        violations.some(
+          (v) =>
+            v.ruleId === "LP-ARCH-002" &&
+            v.message.includes("content module reaches background module") &&
+            v.message.toLowerCase().includes("extension/src/content.ts -> extension/src/shared/bridgehelper.ts -> extension/src/background-core.ts")
+        ),
+        `Expected transitive content->background violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Negative 2: transitive content -> shared/reexport.ts -> shared/origin.ts (WASM/core-only)
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(root, "extension/tsconfig.json", baseTsconfig);
+      writeFixtureFile(root, "extension/src/shared/origin.ts", "export const canonical = 1;\n");
+      writeFixtureFile(root, "extension/src/shared/reexport.ts", 'export * from "./origin.js";\n');
+      writeFixtureFile(root, "extension/src/content.ts", 'import { canonical } from "./shared/reexport.js";\nexport const v = canonical;\n');
+    },
+    (root) => {
+      const violations = checkExtensionGuardrails(root);
+      assert.ok(
+        violations.some(
+          (v) =>
+            v.ruleId === "LP-ARCH-002" &&
+            v.message.includes("content module reaches WASM/core-only module") &&
+            v.message.toLowerCase().includes("extension/src/content.ts -> extension/src/shared/reexport.ts -> extension/src/shared/origin.ts")
+        ),
+        `Expected transitive content->origin violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Negative 3: transitive content -> shared/native-helper.ts (Native Messaging)
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(root, "extension/tsconfig.json", baseTsconfig);
+      writeFixtureFile(root, "extension/src/shared/native-helper.ts", "export const send = () => chrome.runtime.sendNativeMessage('x', {});\n");
+      writeFixtureFile(root, "extension/src/content.ts", 'import { send } from "./shared/native-helper.js";\nexport const v = send;\n');
+    },
+    (root) => {
+      const violations = checkExtensionGuardrails(root);
+      assert.ok(
+        violations.some(
+          (v) =>
+            v.ruleId === "LP-ARCH-002" &&
+            v.message.includes("content module reaches Native Messaging") &&
+            v.message.toLowerCase().includes("extension/src/content.ts -> extension/src/shared/native-helper.ts")
+        ),
+        `Expected transitive content->native violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Negative 4: transitive popup -> shared/bridge.ts -> content-core.ts
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(root, "extension/tsconfig.json", baseTsconfig);
+      writeFixtureFile(root, "extension/src/content-core.ts", "export const dom = 1;\n");
+      writeFixtureFile(root, "extension/src/shared/bridge.ts", 'export { dom } from "../content-core.js";\n');
+      writeFixtureFile(root, "extension/src/popup/popup.ts", 'import { dom } from "../shared/bridge.js";\nexport const v = dom;\n');
+    },
+    (root) => {
+      const violations = checkExtensionGuardrails(root);
+      assert.ok(
+        violations.some(
+          (v) =>
+            v.ruleId === "LP-ARCH-002" &&
+            v.message.includes("popup module reaches content module") &&
+            v.message.toLowerCase().includes("extension/src/popup/popup.ts -> extension/src/shared/bridge.ts -> extension/src/content-core.ts")
+        ),
+        `Expected transitive popup->content violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Negative 5: tsconfig paths alias from content.ts to background-core.ts
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(root, "extension/tsconfig.json", baseTsconfig);
+      writeFixtureFile(root, "extension/src/background-core.ts", "export const secret = 1;\n");
+      writeFixtureFile(root, "extension/src/content.ts", 'import { secret } from "@bg/core.js";\nexport const v = secret;\n');
+    },
+    (root) => {
+      const violations = checkExtensionGuardrails(root);
+      assert.ok(
+        violations.some(
+          (v) =>
+            v.ruleId === "LP-ARCH-002" &&
+            v.message.toLowerCase().includes("extension/src/content.ts -> extension/src/background-core.ts")
+        ),
+        `Expected tsconfig paths alias violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+});
+
+test("LP-SEC-001 enforces single centralized receipt serializer choke point in background-save.ts", () => {
+  const validManifest = JSON.stringify({
+    manifest_version: 3,
+    permissions: ["nativeMessaging", "activeTab", "tabs", "storage", "scripting"],
+    host_permissions: ["http://localhost/*", "http://127.0.0.1/*"],
+    content_scripts: [{ matches: ["https://*/*"], js: ["content.js"] }],
+    content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  });
+
+  const validSave = `
+const map = new Map<number, number>();
+map.set(1, 2);
+function assertExactReceiptKeySet(obj: unknown): void {}
+export function serializePersistedReceipt(r: unknown) {
+  assertExactReceiptKeySet(r);
+  return r;
+}
+async function persist(r: unknown) {
+  const area = chrome.storage?.session;
+  await area?.set({ key: serializePersistedReceipt(r) });
+}
+`;
+
+  // Positive: single storage .set() call site with serializer & key-set assertion (Map.set ignored)
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(root, "extension/src/background-save.ts", validSave);
+    },
+    (root) => {
+      assert.deepEqual(checkExtensionGuardrails(root), []);
+    }
+  );
+
+  // Negative 1: two .set() call sites (even via non-`s` receiver alias)
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(
+        root,
+        "extension/src/background-save.ts",
+        `${validSave}\nasync function duplicate(r: unknown) { const store = chrome.storage?.session; await store?.set({ key: r }); }\n`
+      );
+    },
+    (root) => {
+      const violations = checkExtensionGuardrails(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-SEC-001" && v.message.includes(".set() call sites")),
+        `Expected duplicate session .set() violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Negative 2: exported-but-uncalled serializePersistedReceipt + non-`s` receiver alias
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(
+        root,
+        "extension/src/background-save.ts",
+        `
+function assertExactReceiptKeySet(obj: unknown): void {}
+export function serializePersistedReceipt(r: unknown) {
+  assertExactReceiptKeySet(r);
+  return r;
+}
+async function rawWrite(r: unknown) {
+  const area = chrome.storage?.session;
+  await area?.set({ key: r });
+}
+`
+      );
+    },
+    (root) => {
+      const violations = checkExtensionGuardrails(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-SEC-001" && v.message.includes("serializePersistedReceipt()")),
+        `Expected uncalled serializer violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Negative 3: missing serializePersistedReceipt with getSessionStorage()?.set()
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/manifest.json", validManifest);
+      writeFixtureFile(
+        root,
+        "extension/src/background-save.ts",
+        `async function rawWrite(r: unknown) { await getSessionStorage()?.set({ key: r }); }\n`
+      );
+    },
+    (root) => {
+      const violations = checkExtensionGuardrails(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-SEC-001" && v.message.includes("serializePersistedReceipt()")),
+        `Expected missing serializer violation for getSessionStorage()?.set(), got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+});
+
+test("LP-SEC-003 enforces typed background-sender.ts wrapper and delegation across background modules", () => {
+  const validSenderMod = `
+export function verifyPopupChromeSender(sender: any) {
+  const ok = sender.id === chrome.runtime.id && sender.tab === undefined && sender.url === chrome.runtime.getURL("popup.html");
+  return ok ? sender : null;
+}
+export function verifyTopFrameContentChromeSender(sender: any) { return sender; }
+export function dispatchWithVerifiedSender(sender: any) {
+  if (sender.isPopupContext !== true) return { ok: false, errorCode: "FORBIDDEN_SENDER" };
+  if (sender.tab?.id == null) return { ok: false, errorCode: "FORBIDDEN_SENDER" };
+  return { ok: true };
+}
+`;
+  const validBg = `
+const verifiedPopup = verifyPopupChromeSender(sender);
+if (req.type === "LOCALPASS_SET_PREFERENCES" && verifiedPopup) {}
+if (verifyContentChromeSender(sender) === null) {}
+controller.handleMessage(req, toMessageSenderInfo(sender));
+`;
+  const validCore = `
+export const BACKGROUND_COMMAND_POLICY = {};
+function handle(req: any, sender: any) {
+  return dispatchWithVerifiedSender(req, sender, BACKGROUND_COMMAND_POLICY, () => ({ ok: false, errorCode: "FORBIDDEN_SENDER" }));
+}
+`;
+  const validSave = `
+export const SAVE_COMMAND_POLICY = {};
+function handle(req: any, sender: any) {
+  const popup = verifyPopupChromeSender(sender);
+  if (!popup) return { ok: false };
+  return { ok: true };
+}
+`;
+
+  withTempFixture(
+    (root) => {
+      writeFixtureFile(root, "extension/src/background-sender.ts", validSenderMod);
+      writeFixtureFile(root, "extension/src/background.ts", validBg);
+      writeFixtureFile(root, "extension/src/background-core.ts", validCore);
+      writeFixtureFile(root, "extension/src/background-save.ts", validSave);
+    },
+    (root) => assert.deepEqual(checkExtensionSenderAuth(root), [])
+  );
+
+  for (const [label, rel, content] of [
+    ["weakened background-sender.ts popup check", "extension/src/background-sender.ts", validSenderMod.replace("&& sender.tab === undefined", "|| sender.tab === undefined")],
+    ["missing dispatchWithVerifiedSender export", "extension/src/background-sender.ts", validSenderMod.replace("export function dispatchWithVerifiedSender", "function hiddenDispatch")],
+    ["missing verifyPopupChromeSender in background.ts", "extension/src/background.ts", validBg.replace("verifyPopupChromeSender(sender)", "true")],
+    ["missing verifyContentChromeSender in background.ts", "extension/src/background.ts", validBg.replace("verifyContentChromeSender(sender)", "true")],
+    ["missing toMessageSenderInfo in background.ts", "extension/src/background.ts", validBg.replace("toMessageSenderInfo(sender)", "{ isPopupContext: true }")],
+    ["missing dispatchWithVerifiedSender in background-core.ts", "extension/src/background-core.ts", "export const BACKGROUND_COMMAND_POLICY = {};\nconst x = 'FORBIDDEN_SENDER';\n"],
+    ["missing SAVE_COMMAND_POLICY in background-save.ts", "extension/src/background-save.ts", validSave.replace("SAVE_COMMAND_POLICY", "OTHER")],
+    ["missing popup return guard in background-save.ts", "extension/src/background-save.ts", validSave.replace("if (!popup) return", "if (false && !popup) return")],
+  ]) {
+    withTempFixture(
+      (root) => {
+        writeFixtureFile(root, "extension/src/background-sender.ts", validSenderMod);
+        writeFixtureFile(root, "extension/src/background.ts", validBg);
+        writeFixtureFile(root, "extension/src/background-core.ts", validCore);
+        writeFixtureFile(root, "extension/src/background-save.ts", validSave);
+        writeFixtureFile(root, rel, content);
+      },
+      (root) => assert.ok(checkExtensionSenderAuth(root).some((v) => v.ruleId === "LP-SEC-003"), label)
+    );
+  }
+});
+
+

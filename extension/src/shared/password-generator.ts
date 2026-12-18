@@ -1,26 +1,24 @@
 import { getWasmBindings } from "./wasm-runtime.js";
+import type {
+  PasswordClassId,
+  PasswordClassPolicy,
+  PasswordPolicy,
+  PasswordPolicyClasses,
+} from "./save-protocol.js";
+
+export type {
+  PasswordClassId,
+  PasswordClassPolicy,
+  PasswordPolicy,
+  PasswordPolicyClasses,
+};
 
 export const PASSWORD_CLASS_IDS = [
   "uppercase",
   "lowercase",
   "digits",
   "punctuation",
-] as const;
-
-export type PasswordClassId = (typeof PASSWORD_CLASS_IDS)[number];
-
-export interface PasswordClassPolicy {
-  enabled: boolean;
-  required: boolean;
-}
-
-export type PasswordPolicyClasses = Record<PasswordClassId, PasswordClassPolicy>;
-
-export interface PasswordPolicy {
-  length: number;
-  classes: PasswordPolicyClasses;
-  excluded: string[];
-}
+] as const satisfies readonly PasswordClassId[];
 
 export interface PasswordPolicyBase {
   classes: PasswordPolicyClasses;
