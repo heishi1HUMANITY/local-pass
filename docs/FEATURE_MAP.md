@@ -93,7 +93,7 @@ For every security-critical feature (`FEAT-01` through `FEAT-09`), this map link
 
 | TLA+ Module & Actions | Checked Safety / Liveness Properties |
 | :--- | :--- |
-| [LocalPassOriginReplay.tla](../formal/LocalPassOriginReplay.tla) (`AdmitRequest`, `BiometricApprove`, `BiometricDeny`, `ExpirePending`, `Tick`) | `LocalPassOriginReplay.cfg`: `TypeOK`, `PairedAndNoiseRequiredForPending`, `OriginPolicyEnforcedBeforePending`, `ReplayGuardRecordedForPending`, `PunycodeAlwaysFlagged`, `ReleaseRequiresFullAdmissionAndBiometric`, `PendingRequestTerminates` |
+| [LocalPassOriginReplay.tla](../formal/LocalPassOriginReplay.tla) (`AdmitRequest`, `BiometricApprove`, `BiometricDeny`, `ExpirePending`, `Tick`) | `LocalPassOriginReplay.cfg`: `TypeOK`, `PairedAndNoiseRequiredForPending`, `OriginPolicyEnforcedBeforePending`, `ReplayGuardRecordedForPending`, `PunycodeAlwaysFlagged`, `ReleaseRequiresFullAdmissionAndBiometric`, `NoReplayAdmission`, `NoPendingSlotOverwrite`, `PendingRequestTerminates` |
 | [LocalPassProtocol.tla](../formal/LocalPassProtocol.tla) (`SendFillRequest`, `AttackerReplay`, `PhoneBiometricApprove`) | `LocalPassProtocol.cfg`: `NoPhishingOrCrossOriginRelease`, `NoUnpairedPendingRequest` |
 
 - **Implementation & Conformance Tests**:

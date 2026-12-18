@@ -839,3 +839,99 @@ test("LP-CI-001 enforces single-source delegation to scripts/resolve-verificatio
     }
   );
 });
+
+test("LP-DOC-001 enforces formal/models.manifest.json model inventory, Fault coverage, and expect invariants", () => {
+  // Missing manifest
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      fs.unlinkSync(path.join(root, "formal/models.manifest.json"));
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /Missing formal\/models\.manifest\.json/.test(v.message)),
+        `Expected missing manifest violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Missing Fault mutation coverage + stale fault + unchecked expect invariant
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      writeFixtureFile(
+        root,
+        "formal/models.manifest.json",
+        JSON.stringify(
+          {
+            schemaVersion: "1.0.0",
+            models: [
+              { name: "AlphaModel", deadlock: false, faults: [] },
+              {
+                name: "BetaModel",
+                deadlock: true,
+                faults: [{ fault: "staleFault", expect: "UncheckedInv" }],
+              },
+            ],
+          },
+          null,
+          2
+        )
+      );
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /Fault 'leak'.*missing/.test(v.message)),
+        `Expected missing Fault 'leak' violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /Stale fault 'staleFault'/.test(v.message)),
+        `Expected stale fault violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /'UncheckedInv'.*not checked/.test(v.message)),
+        `Expected unchecked expect invariant violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+});
+
+test("LP-CI-001 rejects outer-loop-fuzz.yml fabricating PASS for unexecuted checks or omitting --profile outer-loop", () => {
+  withTempFixture(
+    (root) => {
+      writeValidDependabot(root);
+      writeFixtureFile(
+        root,
+        ".github/workflows/outer-loop-fuzz.yml",
+        `jobs:
+  outer-loop:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          node scripts/generate-qa-report.mjs \\
+            --guardrails PASS \\
+            --fmt PASS \\
+            --ext-tests PASS
+`
+      );
+    },
+    (root) => {
+      const violations = checkSupplyChainGuardrails(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-CI-001" && /--profile outer-loop/.test(v.message)),
+        `Expected missing --profile outer-loop violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-CI-001" && /--fmt PASS/.test(v.message)),
+        `Expected --fmt PASS violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-CI-001" && /--ext-tests PASS/.test(v.message)),
+        `Expected --ext-tests PASS violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+});
+

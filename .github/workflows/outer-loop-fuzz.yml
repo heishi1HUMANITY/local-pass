@@ -34,15 +34,22 @@ jobs:
       - name: Generate QA Summary Artifact
         run: |
           node scripts/generate-qa-report.mjs \
+            --profile outer-loop \
             --guardrails PASS \
-            --fmt PASS \
-            --clippy PASS \
+            --fmt NOT_RUN \
+            --clippy NOT_RUN \
             --rust-tests PASS \
-            --rust-summary "Outer-loop PROPTEST_CASES=${PROPTEST_CASES}, PROPTEST_KDF_CASES=${PROPTEST_KDF_CASES}" \
-            --ext-typecheck PASS \
-            --ext-build PASS \
-            --ext-tests PASS \
-            --ext-summary "Verified in CI"
+            --rust-summary "Outer-loop stress tests only (property_invariants, state_machine_model; PROPTEST_CASES=${PROPTEST_CASES}, PROPTEST_KDF_CASES=${PROPTEST_KDF_CASES})" \
+            --ext-typecheck NOT_RUN \
+            --ext-build NOT_RUN \
+            --ext-tests NOT_RUN \
+            --ext-summary "Not executed in outer-loop-fuzz workflow" \
+            --android-tests NOT_RUN \
+            --android-summary "Not executed in outer-loop-fuzz workflow" \
+            --tla-status NOT_RUN \
+            --tla-summary "Not executed in outer-loop-fuzz workflow" \
+            --conformance-status NOT_RUN \
+            --conformance-summary "Not executed in outer-loop-fuzz workflow"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: outer-loop-verification-report

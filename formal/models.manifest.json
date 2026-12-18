@@ -1,0 +1,176 @@
+{
+  "schemaVersion": "1.0.0",
+  "tlcVersion": "1.7.4",
+  "tlcSha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "models": [
+    {
+      "name": "LocalPassProtocol",
+      "deadlock": true,
+      "faults": []
+    },
+    {
+      "name": "LocalPassAutofill",
+      "deadlock": false,
+      "faults": [
+        { "fault": "accountMismatch", "expect": "BoundDeliveryOnly" },
+        { "fault": "lateResult", "expect": "NoLateResultAccepted" },
+        { "fault": "targetBypass", "expect": "BoundDeliveryOnly" },
+        { "fault": "ttlBypass", "expect": "BoundDeliveryOnly" }
+      ]
+    },
+    {
+      "name": "LocalPassOriginReplay",
+      "deadlock": false,
+      "faults": [
+        { "fault": "originBypass", "expect": "OriginPolicyEnforcedBeforePending" },
+        { "fault": "replayBypass", "expect": "NoReplayAdmission" },
+        { "fault": "slotOverwrite", "expect": "NoPendingSlotOverwrite" }
+      ]
+    },
+    {
+      "name": "LocalPassPairing",
+      "deadlock": false,
+      "faults": []
+    },
+    {
+      "name": "LocalPassAndroidAutofill",
+      "deadlock": false,
+      "faults": []
+    },
+    {
+      "name": "LocalPassVault",
+      "deadlock": false,
+      "faults": []
+    },
+    {
+      "name": "LocalPassBackup",
+      "deadlock": false,
+      "faults": []
+    },
+    {
+      "name": "LocalPassTransport",
+      "deadlock": false,
+      "faults": []
+    },
+    {
+      "name": "LocalPassPasswordSave",
+      "deadlock": true,
+      "faults": [
+        { "fault": "provenance", "expect": "CommitRequiresVerifiedSource" },
+        { "fault": "approval", "expect": "CommitRequiresBoundApproval" },
+        { "fault": "cachedKey", "expect": "CommitRequiresBoundApproval" },
+        { "fault": "replay", "expect": "CommitRequiresFreshVersion" },
+        { "fault": "earlyCancel", "expect": "AcceptedCancellationExcludesCompletion" },
+        { "fault": "duplicateCreate", "expect": "CommitPreservesTargetAndHistory" },
+        { "fault": "duplicateReplace", "expect": "CommitPreservesTargetAndHistory" },
+        { "fault": "cas", "expect": "CommitRequiresFreshVersion" },
+        { "fault": "history", "expect": "CommitPreservesTargetAndHistory" },
+        { "fault": "noOpGeneration", "expect": "VersionAccountsForAllResolutions" },
+        { "fault": "foreignCancel", "expect": "OnlyOwnerCanCancel" },
+        { "fault": "lateCancel", "expect": "AcceptedCancellationExcludesCompletion" },
+        { "fault": "staleManual", "expect": "ManualDraftMustBeCurrent" },
+        { "fault": "restore", "expect": "PreviousPasswordRequiresLocalApproval" },
+        { "fault": "oracle", "expect": "PreApprovalStatusIsVaultIndependent" }
+      ]
+    },
+    {
+      "name": "LocalPassPasswordSaveIngress",
+      "deadlock": true,
+      "faults": [
+        { "fault": "focus", "expect": "QuoteNeedsConsent" },
+        { "fault": "ttl", "expect": "PcSecretWithinBudget" }
+      ]
+    },
+    {
+      "name": "LocalPassPasswordSaveAdmission",
+      "deadlock": true,
+      "faults": [
+        { "fault": "optIn", "expect": "PhoneMustOptInByPeer" },
+        { "fault": "ble", "expect": "SaveIsLanOnly" },
+        { "fault": "native", "expect": "OnlyVerifiedBrowsersStartLocalSave" }
+      ]
+    },
+    {
+      "name": "LocalPassPasswordGenerationFlow",
+      "deadlock": true,
+      "routes": ["pc", "editor", "browser"],
+      "witnesses": [
+        { "route": "pc", "invariant": "NoEditedHandoff" },
+        { "route": "pc", "invariant": "NoConfirmedPair" },
+        { "route": "pc", "invariant": "NoPartialAbort" },
+        { "route": "pc", "invariant": "NoLostHandoff" },
+        { "route": "browser", "invariant": "NoEditedHandoff" },
+        { "route": "browser", "invariant": "NoConfirmedPair" }
+      ],
+      "faults": [
+        { "route": "pc", "fault": "deferRevoke", "expect": "RevocationClearsCustody" },
+        { "route": "pc", "fault": "gesture", "expect": "ArmedWithConsent" },
+        { "route": "pc", "fault": "admission", "expect": "ArmedWithConsent" },
+        { "route": "pc", "fault": "floor", "expect": "StrongOutput" },
+        { "route": "pc", "fault": "rng", "expect": "StrongOutput" },
+        { "route": "pc", "fault": "vault", "expect": "Custody" },
+        { "route": "pc", "fault": "clipboard", "expect": "Custody" },
+        { "route": "pc", "fault": "disk", "expect": "Custody" },
+        { "route": "pc", "fault": "cache", "expect": "Custody" },
+        { "route": "pc", "fault": "account", "expect": "FirstWriteBound" },
+        { "route": "pc", "fault": "navigation", "expect": "FirstWriteBound" },
+        { "route": "pc", "fault": "captureTarget", "expect": "CaptureBound" },
+        { "route": "pc", "fault": "revoked", "expect": "CaptureBound" },
+        { "route": "pc", "fault": "oldValue", "expect": "CaptureBound" },
+        { "route": "pc", "fault": "secondTarget", "expect": "SecondWriteBound" },
+        { "route": "pc", "fault": "skipConfirmation", "expect": "CompletePlacement" },
+        { "route": "pc", "fault": "partialRetry", "expect": "NoUndoExposure" },
+        { "route": "pc", "fault": "replay", "expect": "OnePlacement" }
+      ]
+    },
+    {
+      "name": "LocalPassPasswordGenerationWrite",
+      "deadlock": true,
+      "witnesses": [
+        { "invariant": "NoRejectedTwinCommit" },
+        { "invariant": "NoEditedCommit" },
+        { "invariant": "NoCreateConflict" },
+        { "invariant": "NoReplaceMissing" },
+        { "invariant": "NoDuplicateReject" },
+        { "invariant": "NoOverflowReject" }
+      ],
+      "faults": [
+        { "fault": "noBiometric", "expect": "EveryWriteAuthorized" },
+        { "fault": "sameValue", "expect": "EveryWriteAuthorized" },
+        { "fault": "foreignTwin", "expect": "EveryWriteAuthorized" },
+        { "fault": "staleEdit", "expect": "EveryWriteAuthorized" },
+        { "fault": "outcome", "expect": "EveryWriteAuthorized" },
+        { "fault": "version", "expect": "EveryWriteAuthorized" },
+        { "fault": "earlyWrite", "expect": "EveryWriteAuthorized" },
+        { "fault": "afterClose", "expect": "EveryWriteAuthorized" },
+        { "fault": "losePrevious", "expect": "RecoverableReplacement" },
+        { "fault": "wrongMode", "expect": "CompatibleWrites" },
+        { "fault": "overflowWrite", "expect": "CompatibleWrites" },
+        { "fault": "evictAnchor", "expect": "RecoverableReplacement" }
+      ]
+    },
+    {
+      "name": "LocalPassPasswordGenerationSave",
+      "deadlock": true,
+      "deps": [
+        "LocalPassPasswordGenerationFlow.tla",
+        "LocalPassPasswordGenerationWrite.tla"
+      ],
+      "routes": ["pc", "editor", "browser"],
+      "witnesses": [
+        { "route": "pc", "invariant": "NoGeneratedCommit" },
+        { "route": "pc", "invariant": "NoEditedCommit" },
+        { "route": "pc", "invariant": "NoConflictAfterHandoff" },
+        { "route": "pc", "invariant": "NoCapacityAfterHandoff" },
+        { "route": "editor", "invariant": "NoGeneratedCommit" },
+        { "route": "editor", "invariant": "NoStaleAtHandoff" },
+        { "route": "browser", "invariant": "NoGeneratedCommit" },
+        { "route": "browser", "invariant": "NoEditedCommit" }
+      ],
+      "faults": [
+        { "route": "pc", "fault": "mixTarget", "expect": "StoredMatchesHandoff" },
+        { "route": "pc", "fault": "mixValue", "expect": "StoredMatchesHandoff" }
+      ]
+    }
+  ]
+}

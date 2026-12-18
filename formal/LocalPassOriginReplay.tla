@@ -293,8 +293,16 @@ ReleaseRequiresFullAdmissionAndBiometric ==
             /\ r.policyOutcome \in {"EXACT", "EXACT_PUNYCODE", "REGISTRABLE_SUBDOMAIN"}
 
 \* ---------------------------------------------------------------------------
-\* Liveness / Termination Properties (checked without -deadlock)
+\* Liveness & Action-Safety Properties (checked without -deadlock)
 \* ---------------------------------------------------------------------------
+
+NoReplayAdmission ==
+    [][(pendingSlot' /= pendingSlot /\ pendingSlot' /= NoPending) =>
+        PrunedCache(replayCache, now)[pendingSlot'.reqId] = -1]_vars
+
+NoPendingSlotOverwrite ==
+    [][(pendingSlot /= NoPending /\ pendingSlot' /= NoPending) =>
+        pendingSlot' = pendingSlot]_vars
 
 PendingRequestTerminates ==
     (pendingSlot /= NoPending) ~> (pendingSlot = NoPending)

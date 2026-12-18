@@ -432,6 +432,14 @@ test("resolve-verification-scope.mjs CLI --github-output matches PowerShell scop
       files: ["formal/LocalPassVault.tla"],
       expect: { supplyChain: false, rust: false, extension: false, android: false, formal: true, conformance: true },
     },
+    {
+      files: ["formal/models.manifest.json"],
+      expect: { supplyChain: false, rust: false, extension: false, android: false, formal: true, conformance: true },
+    },
+    {
+      files: ["formal/run-tla-models.mjs"],
+      expect: { supplyChain: false, rust: false, extension: false, android: false, formal: true, conformance: true },
+    },
   ];
 
   for (const c of cases) {
@@ -490,3 +498,60 @@ test("resolve-verification-scope.mjs CLI --github-output matches PowerShell scop
     ]);
   });
 });
+
+test("generate-qa-report.mjs enforces honest outer-loop profile semantics", () => {
+  withTempDir((dir) => {
+    const out = path.join(dir, "outer-loop-report.md");
+    const validOuter = [
+      "--profile", "outer-loop",
+      "--guardrails", "PASS",
+      "--fmt", "NOT_RUN",
+      "--clippy", "NOT_RUN",
+      "--rust-tests", "PASS",
+      "--ext-typecheck", "NOT_RUN",
+      "--ext-build", "NOT_RUN",
+      "--ext-tests", "NOT_RUN",
+      "--android-tests", "NOT_RUN",
+      "--tla-status", "NOT_RUN",
+      "--conformance-status", "NOT_RUN",
+      "--out", out,
+    ];
+    assert.equal(runReport(validOuter).status, 0);
+    assert.match(fs.readFileSync(out, "utf8"), /\*\*Overall Gate\*\*:\s*\*\*SCOPED PASS \(profile: outer-loop — NOT a full PASS\)\*\*/);
+
+    // outer-loop must FAIL if an unexecuted check is marked PASS (fabricated) or FAIL
+    for (const badStatus of ["PASS", "FAIL", "UNKNOWN"]) {
+      const bad = [...validOuter];
+      bad[bad.indexOf("--fmt") + 1] = badStatus;
+      assert.equal(runReport(bad).status, 0);
+      assert.match(fs.readFileSync(out, "utf8"), /\*\*Overall Gate\*\*:\s*\*\*FAIL\*\*/, `--fmt ${badStatus} must fail outer-loop`);
+    }
+  });
+});
+
+test("formal/run-tla-models.mjs expands models.manifest.json and evaluates nominal/fault TLC outcomes", async () => {
+  const { loadModelsManifest, expandManifestChecks, buildCheckCfg, evaluateTlcOutcome } = await import(
+    "../formal/run-tla-models.mjs"
+  );
+  const manifest = loadModelsManifest();
+  assert.equal(manifest.models.length, 14);
+
+  const checks = expandManifestChecks(manifest);
+  const nominal = checks.filter((c) => c.kind === "nominal");
+  const faults = checks.filter((c) => c.kind === "fault");
+  const witnesses = checks.filter((c) => c.kind === "witness");
+  assert.equal(nominal.length, 18);
+  assert.equal(witnesses.length, 20);
+  assert.equal(faults.length, 59);
+
+  const cfg = 'SPECIFICATION Spec\nCONSTANT Route = "pc"\nCONSTANT Fault = "none"\nINVARIANTS Safe\n';
+  assert.match(buildCheckCfg(cfg, { model: "M", fault: "bad", route: "pc", witness: null }), /CONSTANT Fault = "bad"/);
+  assert.match(buildCheckCfg(cfg, { model: "M", fault: null, route: "editor", witness: "Reach" }), /INVARIANTS Reach Safe/);
+
+  assert.equal(evaluateTlcOutcome({ expect: "PASS" }, 0, "Model checking completed. No error has been found."), true);
+  assert.equal(evaluateTlcOutcome({ expect: "PASS" }, 12, "Error: Invariant Safe is violated."), false);
+  assert.equal(evaluateTlcOutcome({ expect: "Safe" }, 12, "Error: Invariant Safe is violated."), true);
+  assert.equal(evaluateTlcOutcome({ expect: "NoReplayAdmission" }, 13, "Error: Action property NoReplayAdmission is violated."), true);
+  assert.equal(evaluateTlcOutcome({ expect: "Safe" }, 0, "Model checking completed. No error has been found."), false);
+});
+
