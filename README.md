@@ -238,9 +238,9 @@ gradle -p android assembleDebug
 LocalPass uses an **Inverted Pyramid** quality architecture prioritizing deterministic constraints, automated guardrails, property-based testing, and formal state-machine verification:
 
 - **Agent & Developer Contract**: [AGENTS.md](AGENTS.md) and [docs/DEVELOPMENT_FLOW.md](docs/DEVELOPMENT_FLOW.md)
-- **Feature Map**: [docs/FEATURE_MAP.md](docs/FEATURE_MAP.md) (`FEAT-01` .. `FEAT-08`)
-- **Custom Guardrails**: [scripts/guardrails.mjs](scripts/guardrails.mjs) (`LP-ARCH-001/002`, `LP-SEC-001/002`, `LP-SLOP-001`, `LP-SPEC-001`)
-- **Formal & Model Verification**: [formal/LocalPassProtocol.tla](formal/LocalPassProtocol.tla), [crates/e2e-tests/tests/state_machine_model.rs](crates/e2e-tests/tests/state_machine_model.rs), and [docs/verification/state-chart.md](docs/verification/state-chart.md)
+- **Feature Map**: [docs/FEATURE_MAP.md](docs/FEATURE_MAP.md) (`FEAT-01` .. `FEAT-09`)
+- **Custom Guardrails**: [scripts/guardrails.mjs](scripts/guardrails.mjs) (`LP-ARCH-001/002`, `LP-SEC-001..005`, `LP-SLOP-001`, `LP-SPEC-001`, `LP-DOC-001/002`, `LP-CI-001`)
+- **Formal & Model Verification**: [formal/README.md](formal/README.md) (14 TLC v1.7.4 specs & `Fault` mutations via [formal/models.manifest.json](formal/models.manifest.json)), [docs/verification/tla-coverage-report.md](docs/verification/tla-coverage-report.md), [crates/e2e-tests/tests/state_machine_model.rs](crates/e2e-tests/tests/state_machine_model.rs), and [docs/verification/state-chart.md](docs/verification/state-chart.md)
 - **Latest Verification Report**: [docs/verification/latest-report.md](docs/verification/latest-report.md)
 
 ---

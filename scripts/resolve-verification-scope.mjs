@@ -204,8 +204,8 @@ export function resolveVerificationScope(rawFiles = []) {
       pentest.pcIpc = true;
     }
 
-    // Formal TLA+ specs & bidirectional conformance harness
-    if (/^formal\/[^/]+\.(?:tla|cfg|py)$/.test(rel)) {
+    // Formal TLA+ specs, manifest, runner, & bidirectional conformance harness
+    if (/^formal\/[^/]+\.(?:tla|cfg|py|json|mjs)$/.test(rel)) {
       formal = true;
       conformance = true;
     }

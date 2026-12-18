@@ -1,10 +1,10 @@
 # Formal Verification & Bidirectional Conformance (TLA+)
 
-LocalPass verifies all security-critical protocols, state machines, and vault/transport boundaries using **11 TLA+ specifications** checked by **TLC v1.7.4**, paired with a **bidirectional conformance harness** in `formal/conformance/` linking the formal models to the Rust, MV3 Extension, and Android implementations.
+LocalPass verifies all security-critical protocols, state machines, and vault/transport boundaries using **14 TLA+ specifications** checked by **TLC v1.7.4**, paired with a **bidirectional conformance harness** in `formal/conformance/` linking the formal models to the Rust, MV3 Extension, and Android implementations.
 
-See [docs/verification/tla-coverage-report.md](../docs/verification/tla-coverage-report.md) for live TLC state-space metrics and requirement-by-requirement coverage across `FEAT-01` through `FEAT-08`.
+See [docs/verification/tla-coverage-report.md](../docs/verification/tla-coverage-report.md) for live TLC state-space metrics and requirement-by-requirement coverage across `FEAT-01` through `FEAT-09`.
 
-## 1. Running All 11 TLC v1.7.4 Models
+## 1. Running All 14 TLC v1.7.4 Models & Fault Mutations
 
 Download and verify the pinned TLC v1.7.4 jar (`SHA-256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`):
 
@@ -14,23 +14,16 @@ curl --fail --silent --show-error --location --output tla2tools.jar \
 printf '%s  %s\n' '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' tla2tools.jar | sha256sum --check
 ```
 
-Run all 11 models from `formal/` (models without a `TerminalStutter` action use `-deadlock` while still checking their `INVARIANTS` and `PROPERTY` clauses):
+All 14 TLA+ specifications, `-deadlock` flags, multi-route matrices, reachability witnesses, and `Fault` mutation expectations are defined in a single manifest: [`formal/models.manifest.json`](models.manifest.json).
+
+Run all 14 nominal models, reachability witnesses, and `Fault` mutation checks across FEAT-01 through FEAT-09 via the unified parallel runner (plus the FEAT-09 password-generation policy counting oracle):
 
 ```bash
-cd formal
-
-# Models without TerminalStutter (-deadlock)
-for model in LocalPassProtocol LocalPassPasswordSave LocalPassPasswordSaveIngress LocalPassPasswordSaveAdmission; do
-  java -cp ../tla2tools.jar tlc2.TLC -workers auto -deadlock -config "$model.cfg" "$model.tla"
-done
-
-# Models with TerminalStutter / Idle (deadlock + temporal liveness checking enabled)
-for model in LocalPassAutofill LocalPassOriginReplay LocalPassPairing LocalPassAndroidAutofill LocalPassVault LocalPassBackup LocalPassTransport; do
-  java -cp ../tla2tools.jar tlc2.TLC -workers auto -config "$model.cfg" "$model.tla"
-done
+node formal/run-tla-models.mjs --manifest formal/models.manifest.json --tlc-jar tla2tools.jar
+python formal/password_generation_policy_check.py
 ```
 
-On Windows PowerShell (using JDK 17 via `JAVA_HOME` / `PATH` and `TLA2TOOLS_JAR` or `$env:USERPROFILE\tools\tla2tools-1.7.4.jar`), `scripts/verify-all.ps1` runs all 11 models automatically and cleans up `formal/states/`.
+Both `scripts/verify-all.ps1` (using JDK 17+ via `JAVA_HOME` / `PATH` and `TLA2TOOLS_JAR` or `$env:USERPROFILE\tools\tla2tools-1.7.4.jar`) and GitHub Actions CI (`formal-tla` in `.github/workflows/ci.yml`) execute this exact manifest runner automatically and clean up temporary TLC state directories.
 
 ## 2. Direction 1: Implementation Trace -> TLA+ Model Conformance
 

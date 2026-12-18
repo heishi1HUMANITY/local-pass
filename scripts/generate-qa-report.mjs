@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
-const ALLOWED_PROFILES = new Set(["full", "no-android", "affected"]);
+const ALLOWED_PROFILES = new Set(["full", "no-android", "affected", "outer-loop"]);
 const ALLOWED_STATUSES = new Set(["PASS", "FAIL", "PARTIAL", "NOT_RUN", "SKIPPED", "UNKNOWN"]);
 const ALLOWED_VALUE_FLAGS = new Set([
   "--profile",
@@ -72,7 +72,9 @@ const getOpt = (name, fallback) => (parsedArgs.has(name) ? parsedArgs.get(name) 
 
 const profile = getOpt("profile", "full");
 if (!ALLOWED_PROFILES.has(profile)) {
-  console.error(`[qa-report] Invalid --profile "${profile}"; expected "full", "no-android", or "affected"`);
+  console.error(
+    `[qa-report] Invalid --profile "${profile}"; expected "full", "no-android", "affected", or "outer-loop"`
+  );
   process.exit(2);
 }
 
@@ -168,6 +170,25 @@ if (profile === "full") {
     allowedAffectedConformance.has(conformanceStatus);
   overallGate = validAffected
     ? "SCOPED PASS (profile: affected — NOT a full PASS)"
+    : "FAIL";
+} else if (profile === "outer-loop") {
+  const unexecutedStatuses = [
+    fmtStatus,
+    clippyStatus,
+    extTypecheckStatus,
+    extBuildStatus,
+    extTestStatus,
+    androidTestsStatus,
+    tlaStatus,
+    conformanceStatus,
+  ];
+  const allowedUnexecuted = new Set(["NOT_RUN", "SKIPPED"]);
+  const validOuterLoop =
+    guardrailsStatus === "PASS" &&
+    rustTestsStatus === "PASS" &&
+    unexecutedStatuses.every((s) => allowedUnexecuted.has(s));
+  overallGate = validOuterLoop
+    ? "SCOPED PASS (profile: outer-loop — NOT a full PASS)"
     : "FAIL";
 }
 

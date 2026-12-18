@@ -65,22 +65,15 @@ $tlcVersion = "version not reported"
 $conformanceStatus = "NOT_RUN"
 $conformanceSummary = "not executed"
 
-$models = @(
-    @{ name = "LocalPassProtocol"; deadlock = $true },
-    @{ name = "LocalPassAutofill"; deadlock = $false },
-    @{ name = "LocalPassOriginReplay"; deadlock = $false },
-    @{ name = "LocalPassPairing"; deadlock = $false },
-    @{ name = "LocalPassAndroidAutofill"; deadlock = $false },
-    @{ name = "LocalPassVault"; deadlock = $false },
-    @{ name = "LocalPassBackup"; deadlock = $false },
-    @{ name = "LocalPassTransport"; deadlock = $false },
-    @{ name = "LocalPassPasswordSave"; deadlock = $true },
-    @{ name = "LocalPassPasswordSaveIngress"; deadlock = $true },
-    @{ name = "LocalPassPasswordSaveAdmission"; deadlock = $true },
-    @{ name = "LocalPassPasswordGenerationFlow"; deadlock = $true },
-    @{ name = "LocalPassPasswordGenerationWrite"; deadlock = $true },
-    @{ name = "LocalPassPasswordGenerationSave"; deadlock = $true }
-)
+$manifestPath = Join-Path $RepoRoot "formal/models.manifest.json"
+if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    throw "Missing TLA+ models manifest: $manifestPath"
+}
+$tlaManifest = (Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8) | ConvertFrom-Json
+$tlaModelCount = @($tlaManifest.models).Count
+if ($tlaModelCount -le 0) {
+    throw "No TLA+ models listed in $manifestPath"
+}
 
 $runRust = $true
 $runExtension = $true
@@ -264,7 +257,7 @@ try {
     }
 
     # -------------------------------------------------------------------------
-    # [6/8] Formal TLA+ Model Checks (All 14 Models in Parallel)
+    # [6/8] Formal TLA+ Model Checks (Unified Manifest: Nominal + Witnesses + Faults)
     # -------------------------------------------------------------------------
     if (-not $runFormal) {
         $tlaStatus = "SKIPPED"
@@ -273,26 +266,31 @@ try {
         Write-Host "=== [6/8] Skipping Formal TLA+ Model Checks (-Profile affected) ===" -ForegroundColor DarkGray
     } else {
         $stepSw = [System.Diagnostics.Stopwatch]::StartNew()
-        Write-Host "=== [6/8] Running Formal TLA+ Model Checks (All $($models.Count) Models in Parallel) ===" -ForegroundColor Cyan
+        Write-Host "=== [6/8] Running Formal TLA+ Model Checks ($tlaModelCount Models + Fault Mutations) ===" -ForegroundColor Cyan
         $tlaStatus = "FAIL"
-        $javaExe = Resolve-JavaExe
+        [void](Resolve-JavaExe)
         $tlcJar = Resolve-TlcJar -Root $RepoRoot
-        $FormalDir = Join-Path $RepoRoot "formal"
 
-        $tlaBatch = Invoke-ParallelTlaModels -JavaExe $javaExe -TlcJar $tlcJar -FormalDir $FormalDir -Models $models -VerboseOutput:$VerboseOutput
-        $modelsPassed = $tlaBatch.ModelsPassed
-        $tlcVersion = $tlaBatch.TlcVersion
-
-        $genRes = Invoke-ExternalCommand -FilePath $pythonExe -Arguments @("formal/check_generation_models.py", $tlcJar) -WorkingDirectory $RepoRoot -StreamOutput:$VerboseOutput -ShowOutputOnFailure
-        if ($genRes.ExitCode -ne 0) { throw "formal/check_generation_models.py failed" }
-        $genCounts = Parse-GenerationMatrixOutput -OutputText $genRes.Combined
+        $tlaArgs = @(
+            "formal/run-tla-models.mjs",
+            "--manifest", "formal/models.manifest.json",
+            "--tlc-jar", $tlcJar,
+            "--json"
+        )
+        $tlaRes = Invoke-ExternalCommand -FilePath "node" -Arguments $tlaArgs -WorkingDirectory $RepoRoot -ShowOutputOnFailure
+        if ($tlaRes.ExitCode -ne 0) { throw "formal/run-tla-models.mjs failed" }
+        $tlaJson = $tlaRes.StdOut | ConvertFrom-Json
+        if (-not $tlaJson.ok -or [int]$tlaJson.totalPassed -ne [int]$tlaJson.totalChecks -or [int]$tlaJson.totalChecks -le 0) {
+            throw "formal/run-tla-models.mjs reported incomplete/failed checks ($($tlaJson.totalPassed)/$($tlaJson.totalChecks))"
+        }
+        $tlcVersion = [string]$tlaJson.tlcVersion
 
         $polRes = Invoke-ExternalCommand -FilePath $pythonExe -Arguments @("formal/password_generation_policy_check.py") -WorkingDirectory $RepoRoot -StreamOutput:$VerboseOutput -ShowOutputOnFailure
         if ($polRes.ExitCode -ne 0) { throw "formal/password_generation_policy_check.py failed" }
         $polCounts = Parse-PolicyOracleOutput -OutputText $polRes.Combined
 
         $tlaStatus = "PASS"
-        $tlaSummary = "$modelsPassed/$($models.Count) TLA+ models + $($genCounts.Passed)/$($genCounts.Total) generation matrix checks + $($polCounts.Policies) policy oracle checks passed ($tlcVersion)"
+        $tlaSummary = "$($tlaJson.nominal.passed)/$($tlaJson.nominal.total) nominal checks ($tlaModelCount models) + $($tlaJson.witnesses.passed)/$($tlaJson.witnesses.total) witnesses + $($tlaJson.faults.passed)/$($tlaJson.faults.total) Fault mutations + $($polCounts.Policies) policy oracle checks passed ($tlcVersion)"
         Write-Host ("  [PASS] {0} ({1:N2}s)" -f $tlaSummary, $stepSw.Elapsed.TotalSeconds) -ForegroundColor Green
     }
 
@@ -393,7 +391,7 @@ try {
         "--android-summary", $androidSummary,
         "--tla-status", $tlaStatus,
         "--tla-summary", $tlaSummary,
-        "--tla-model-count", "$($models.Count)",
+        "--tla-model-count", "$tlaModelCount",
         "--tlc-version", $tlcVersion,
         "--conformance-status", $conformanceStatus,
         "--conformance-summary", $conformanceSummary,

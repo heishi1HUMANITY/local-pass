@@ -410,8 +410,9 @@ PROPERTY Terminates
     root,
     "formal/BetaModel.tla",
     `---- MODULE BetaModel ----
+CONSTANT Fault
 Init == TRUE
-Commit == TRUE
+Commit == Fault = "leak" \\/ TRUE
 TypeOK == TRUE
 NoLeak == TRUE
 ====
@@ -421,10 +422,36 @@ NoLeak == TRUE
     root,
     "formal/BetaModel.cfg",
     `SPECIFICATION Spec
+CONSTANT Fault = "none"
 INVARIANTS
     TypeOK
     NoLeak
 `
+  );
+  writeFixtureFile(
+    root,
+    "formal/models.manifest.json",
+    JSON.stringify(
+      {
+        schemaVersion: "1.0.0",
+        tlcVersion: "1.7.4",
+        tlcSha256: "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+        models: [
+          {
+            name: "AlphaModel",
+            deadlock: false,
+            faults: [],
+          },
+          {
+            name: "BetaModel",
+            deadlock: true,
+            faults: [{ fault: "leak", expect: "NoLeak" }],
+          },
+        ],
+      },
+      null,
+      2
+    )
   );
 
   writeFixtureFile(root, "crates/localpass-core/src/alpha.rs", "pub fn alpha() {}\n");

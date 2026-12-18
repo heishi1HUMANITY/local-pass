@@ -1,10 +1,18 @@
-//! Exhaustive BFS state-machine model checker mirroring `formal/LocalPassProtocol.tla`.
+//! Exhaustive BFS state-machine model checker mirroring `formal/LocalPassProtocol.tla`
+//! while executing real `localpass-core` `OriginValidator`, `ReplayGuard`, and
+//! `MAX_CREDENTIAL_TTL_MS` admission logic on every transition.
 //!
 //! Explores every reachable protocol/adversary state across pairing, Noise_KK mutual auth,
 //! ReplayGuard, origin/cross-origin iframe checks, biometric approval/denial, TTL <= 5000ms,
 //! and PC-side immediate zeroization, asserting safety invariants at every state.
 
+use localpass_core::{
+    OriginValidator, ProtocolError, ReplayGuard, DEFAULT_REPLAY_TTL_MS, MAX_CREDENTIAL_TTL_MS,
+};
 use std::collections::{BTreeSet, HashSet, VecDeque};
+
+const VAULT_ENTRY_ORIGIN: &str = "https://bank.example";
+const MODEL_BASE_WALL_MS: u64 = 1_700_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Client {
@@ -18,6 +26,37 @@ enum Origin {
     BankHttps,
     PhishHttps,
     HttpInsecure,
+}
+
+impl Origin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Origin::BankHttps => VAULT_ENTRY_ORIGIN,
+            Origin::PhishHttps => "https://phish.example",
+            Origin::HttpInsecure => "http://bank.example",
+        }
+    }
+}
+
+fn synthetic_request_id(req_id: u8) -> [u8; 16] {
+    let mut bytes = [0x10u8; 16];
+    bytes[0] = req_id;
+    bytes
+}
+
+fn replay_guard_from_seen(seen_req_ids: &BTreeSet<u8>) -> ReplayGuard {
+    let mut guard = ReplayGuard::new(DEFAULT_REPLAY_TTL_MS);
+    for &seen_id in seen_req_ids {
+        guard
+            .check_and_record(
+                &synthetic_request_id(seen_id),
+                MODEL_BASE_WALL_MS,
+                MODEL_BASE_WALL_MS,
+                0,
+            )
+            .expect("previously admitted request_id must seed ReplayGuard cleanly");
+    }
+    guard
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -138,21 +177,66 @@ impl ModelState {
                 "Phishing or non-vault origin released"
             );
             let ttl = self.last_delivery_ttl_ms.expect("ttl recorded");
-            assert!(ttl <= 5000, "Credential TTL exceeded 5000ms bound");
+            assert!(
+                ttl <= MAX_CREDENTIAL_TTL_MS,
+                "Credential TTL exceeded {MAX_CREDENTIAL_TTL_MS}ms bound"
+            );
         }
     }
 }
 
-fn is_valid_client_origin(origin: Origin) -> bool {
-    origin != Origin::HttpInsecure
+fn check_core_admission(
+    validator: &OriginValidator,
+    seen_req_ids: &BTreeSet<u8>,
+    client_paired: bool,
+    msg: RequestMsg,
+) -> bool {
+    if !client_paired {
+        return false;
+    }
+    if validator
+        .validate_frame_origins(msg.origin.as_str(), msg.top_origin.as_str())
+        .is_err()
+    {
+        return false;
+    }
+    let mut guard = replay_guard_from_seen(seen_req_ids);
+    match guard.check_and_record(
+        &synthetic_request_id(msg.req_id),
+        MODEL_BASE_WALL_MS,
+        MODEL_BASE_WALL_MS,
+        100,
+    ) {
+        Ok(()) => {
+            assert!(
+                !seen_req_ids.contains(&msg.req_id),
+                "ReplayGuard accepted an already-seen request_id"
+            );
+            true
+        }
+        Err(ProtocolError::ReplayDetected) => {
+            assert!(
+                seen_req_ids.contains(&msg.req_id),
+                "ReplayGuard rejected an unseen request_id as replay"
+            );
+            false
+        }
+        Err(other) => panic!("Unexpected ReplayGuard error in BFS model: {other}"),
+    }
 }
 
-fn in_phone_vault(origin: Origin) -> bool {
-    origin == Origin::BankHttps
+fn matches_phone_vault(validator: &OriginValidator, origin: Origin) -> bool {
+    let Ok(canonical) = validator.canonicalize(origin.as_str()) else {
+        return false;
+    };
+    validator
+        .matches_entry(&canonical, VAULT_ENTRY_ORIGIN, false)
+        .expect("canonical origin match check must succeed")
 }
 
 #[test]
 fn exhaustive_state_machine_safety_and_liveness() {
+    let validator = OriginValidator::new(false);
     let init = ModelState::initial();
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -248,10 +332,12 @@ fn exhaustive_state_machine_safety_and_liveness() {
                             let mut next = state.clone();
                             next.last_observed_msg = Some(msg);
 
-                            let accepted_by_gate = state.can_request(client)
-                                && is_valid_client_origin(origin)
-                                && origin == top_origin
-                                && !state.seen_req_ids.contains(&req_id);
+                            let accepted_by_gate = check_core_admission(
+                                &validator,
+                                &state.seen_req_ids,
+                                state.can_request(client),
+                                msg,
+                            );
 
                             if state.pending_at_phone.is_some() {
                                 rejected_concurrent_fill = true;
@@ -274,10 +360,12 @@ fn exhaustive_state_machine_safety_and_liveness() {
         // Transition 2: Dolev-Yao network replays the last observed message
         if state.pending_at_phone.is_none() {
             if let Some(msg) = state.last_observed_msg {
-                let accepted = state.can_request(msg.client)
-                    && is_valid_client_origin(msg.origin)
-                    && msg.origin == msg.top_origin
-                    && !state.seen_req_ids.contains(&msg.req_id);
+                let accepted = check_core_admission(
+                    &validator,
+                    &state.seen_req_ids,
+                    state.can_request(msg.client),
+                    msg,
+                );
                 if !accepted {
                     rejected_replay_or_phish = true;
                 } else {
@@ -306,13 +394,15 @@ fn exhaustive_state_machine_safety_and_liveness() {
             let mut next = state.clone();
             next.pending_at_phone = None;
             next.pending_approval_id = None;
-            if in_phone_vault(req.origin) {
+            if matches_phone_vault(&validator, req.origin) {
                 next.delivered_once = true;
                 next.last_delivery_biometric_approved = true;
                 next.last_delivery_origin = Some(req.origin);
-                next.last_delivery_ttl_ms = Some(5000);
+                next.last_delivery_ttl_ms = Some(MAX_CREDENTIAL_TTL_MS);
                 if next.pc_state == PcSessionState::AwaitingPhone {
-                    next.pc_state = PcSessionState::FillingDom { ttl_ms: 5000 };
+                    next.pc_state = PcSessionState::FillingDom {
+                        ttl_ms: MAX_CREDENTIAL_TTL_MS,
+                    };
                 }
             } else {
                 rejected_replay_or_phish = true;

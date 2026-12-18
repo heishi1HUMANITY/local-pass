@@ -285,6 +285,24 @@ function parseCfgProperties(source) {
   return props;
 }
 
+function parseTlaFaultNames(source) {
+  const cleaned = stripTlaComments(source);
+  const faults = new Set();
+  for (const match of cleaned.matchAll(/\bFault\s*(?:=|\/=|#)\s*"([^"]+)"/g)) {
+    if (match[1] !== "none") {
+      faults.add(match[1]);
+    }
+  }
+  for (const match of cleaned.matchAll(/\bFault\s*\\in\s*\{([^}]*)\}/g)) {
+    for (const item of match[1].matchAll(/"([^"]+)"/g)) {
+      if (item[1] !== "none") {
+        faults.add(item[1]);
+      }
+    }
+  }
+  return faults;
+}
+
 function collectKnownGuardrailRuleIds(root) {
   const selfDir = path.dirname(fileURLToPath(import.meta.url));
   const candidateDir = path.join(root, "scripts", "guardrails");
@@ -526,7 +544,7 @@ function buildRepoBasenameIndex(root) {
 export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) {
   const addViolation = createReporter(root, violations);
   const syncRemediation =
-    "Keep formal/*.tla (with matching .cfg) synchronized across scripts/verify-all.ps1, .github/workflows/ci.yml, docs/FEATURE_MAP.md, and docs/verification/tla-coverage-report.md.";
+    "Keep formal/*.tla (with matching .cfg) synchronized across formal/models.manifest.json, scripts/verify-all.ps1, .github/workflows/ci.yml, docs/FEATURE_MAP.md, and docs/verification/tla-coverage-report.md.";
 
   const formalDir = path.join(root, "formal");
   const formalModels = new Set();
@@ -569,22 +587,204 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
     }
   }
 
+  // 0) formal/models.manifest.json — single source of truth for models + Fault mutation matrix
+  const manifestPath = path.join(formalDir, "models.manifest.json");
+  if (!fs.existsSync(manifestPath)) {
+    addViolation(
+      "LP-DOC-001",
+      manifestPath,
+      1,
+      "Missing formal/models.manifest.json single-source TLA+ manifest.",
+      syncRemediation
+    );
+  } else {
+    let manifest;
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    } catch (err) {
+      addViolation(
+        "LP-DOC-001",
+        manifestPath,
+        1,
+        `Invalid JSON in formal/models.manifest.json: ${err.message}`,
+        "Fix JSON syntax in formal/models.manifest.json."
+      );
+      manifest = null;
+    }
+    if (manifest !== null) {
+      if (manifest.schemaVersion !== "1.0.0" || !Array.isArray(manifest.models) || manifest.models.length === 0) {
+        addViolation(
+          "LP-DOC-001",
+          manifestPath,
+          1,
+          "formal/models.manifest.json must declare schemaVersion '1.0.0' and a non-empty models array.",
+          syncRemediation
+        );
+      } else {
+        const manifestModels = new Set();
+        for (const entry of manifest.models) {
+          if (!entry || typeof entry.name !== "string" || entry.name.trim() === "") {
+            addViolation(
+              "LP-DOC-001",
+              manifestPath,
+              1,
+              "Every model entry in formal/models.manifest.json must have a non-empty string 'name'.",
+              syncRemediation
+            );
+            continue;
+          }
+          if (manifestModels.has(entry.name)) {
+            addViolation(
+              "LP-DOC-001",
+              manifestPath,
+              1,
+              `Duplicate TLA+ model '${entry.name}' in formal/models.manifest.json.`,
+              "List each formal/*.tla model exactly once in formal/models.manifest.json."
+            );
+            continue;
+          }
+          manifestModels.add(entry.name);
+          if (typeof entry.deadlock !== "boolean") {
+            addViolation(
+              "LP-DOC-001",
+              manifestPath,
+              1,
+              `Model '${entry.name}' in formal/models.manifest.json must specify boolean 'deadlock'.`,
+              "Declare deadlock: true or false for each model."
+            );
+          }
+          if (!Array.isArray(entry.faults)) {
+            addViolation(
+              "LP-DOC-001",
+              manifestPath,
+              1,
+              `Model '${entry.name}' in formal/models.manifest.json must specify a 'faults' array.`,
+              "Declare faults: [] (or the model's Fault mutation cases)."
+            );
+            continue;
+          }
+
+          if (!formalModels.has(entry.name) || !formalCfgs.has(entry.name)) {
+            continue;
+          }
+
+          const tlaPath = path.join(formalDir, `${entry.name}.tla`);
+          const cfgPath = path.join(formalDir, `${entry.name}.cfg`);
+          const tlaText = fs.readFileSync(tlaPath, "utf8");
+          const cfgText = fs.readFileSync(cfgPath, "utf8");
+          const tlaOps = parseTlaOperators(tlaText);
+          const cfgProps = parseCfgProperties(cfgText);
+          const tlaFaults = parseTlaFaultNames(tlaText);
+
+          for (const dep of entry.deps ?? []) {
+            if (typeof dep !== "string" || !dep.endsWith(".tla") || !fs.existsSync(path.join(formalDir, dep))) {
+              addViolation(
+                "LP-DOC-001",
+                manifestPath,
+                1,
+                `Model '${entry.name}' lists invalid or missing TLA+ dependency '${dep}' in formal/models.manifest.json.`,
+                "Reference only existing formal/*.tla files in deps."
+              );
+            }
+          }
+
+          for (const witness of entry.witnesses ?? []) {
+            if (!witness || typeof witness.invariant !== "string" || !tlaOps.has(witness.invariant)) {
+              addViolation(
+                "LP-DOC-001",
+                manifestPath,
+                1,
+                `Model '${entry.name}' witness '${witness?.invariant ?? "<missing>"}' is not defined in formal/${entry.name}.tla.`,
+                "Ensure every reachability witness references an active TLA+ operator."
+              );
+            }
+          }
+
+          const manifestFaults = new Set();
+          for (const f of entry.faults) {
+            if (!f || typeof f.fault !== "string" || !f.fault || f.fault === "none" || typeof f.expect !== "string" || !f.expect) {
+              addViolation(
+                "LP-DOC-001",
+                manifestPath,
+                1,
+                `Malformed fault entry for '${entry.name}' in formal/models.manifest.json (requires non-empty fault != 'none' and expect).`,
+                "Fix fault entry schema in formal/models.manifest.json."
+              );
+              continue;
+            }
+            const dupKey = `${f.route ?? ""}:${f.fault}`;
+            if (manifestFaults.has(dupKey)) {
+              addViolation(
+                "LP-DOC-001",
+                manifestPath,
+                1,
+                `Duplicate fault '${f.fault}' for '${entry.name}' in formal/models.manifest.json.`,
+                "Remove duplicate fault entries in formal/models.manifest.json."
+              );
+            }
+            manifestFaults.add(dupKey);
+
+            if (!tlaFaults.has(f.fault)) {
+              addViolation(
+                "LP-DOC-001",
+                manifestPath,
+                1,
+                `Stale fault '${f.fault}' for '${entry.name}' in formal/models.manifest.json (not found in formal/${entry.name}.tla).`,
+                "Keep formal/models.manifest.json faults synchronized with Fault guards in formal/*.tla."
+              );
+            }
+            if (!tlaOps.has(f.expect) || !cfgProps.has(f.expect)) {
+              addViolation(
+                "LP-DOC-001",
+                manifestPath,
+                1,
+                `Expected violated invariant/property '${f.expect}' for '${entry.name}' fault '${f.fault}' is not checked in formal/${entry.name}.cfg.`,
+                "Ensure every fault's expect invariant/property exists in both the .tla module and active .cfg INVARIANTS/PROPERTIES."
+              );
+            }
+          }
+
+          const coveredFaultNames = new Set(entry.faults.map((f) => f?.fault).filter(Boolean));
+          for (const tlaFault of [...tlaFaults].sort()) {
+            if (!coveredFaultNames.has(tlaFault)) {
+              addViolation(
+                "LP-DOC-001",
+                manifestPath,
+                1,
+                `TLA+ Fault '${tlaFault}' defined in formal/${entry.name}.tla is missing from formal/models.manifest.json.`,
+                "Add every TLA+ Fault mutation to formal/models.manifest.json so CI and verify-all.ps1 check invariant sensitivity."
+              );
+            }
+          }
+        }
+        compareModelSets(addViolation, manifestPath, "formal/models.manifest.json", manifestModels, formalModels, syncRemediation);
+      }
+    }
+  }
+
   // 1) scripts/verify-all.ps1
   const verifyAllPath = path.join(root, "scripts", "verify-all.ps1");
   if (!fs.existsSync(verifyAllPath)) {
     addViolation("LP-DOC-001", verifyAllPath, 1, "Missing scripts/verify-all.ps1.", syncRemediation);
   } else {
-    const { foundBlock, models } = extractVerifyAllModels(fs.readFileSync(verifyAllPath, "utf8"));
-    if (!foundBlock) {
-      addViolation(
-        "LP-DOC-001",
-        verifyAllPath,
-        1,
-        "Unable to locate $models = @(...) list in scripts/verify-all.ps1.",
-        syncRemediation
-      );
-    } else {
-      compareModelSets(addViolation, verifyAllPath, "scripts/verify-all.ps1", models, formalModels, syncRemediation);
+    const verifyText = fs.readFileSync(verifyAllPath, "utf8");
+    const verifyClean = stripPsComments(verifyText);
+    const usesUnifiedRunner =
+      /formal[\\/]run-tla-models\.mjs\b/.test(verifyClean) &&
+      /formal[\\/]models\.manifest\.json\b/.test(verifyClean);
+    if (!usesUnifiedRunner) {
+      const { foundBlock, models } = extractVerifyAllModels(verifyText);
+      if (!foundBlock) {
+        addViolation(
+          "LP-DOC-001",
+          verifyAllPath,
+          1,
+          "scripts/verify-all.ps1 must invoke formal/run-tla-models.mjs with formal/models.manifest.json.",
+          syncRemediation
+        );
+      } else {
+        compareModelSets(addViolation, verifyAllPath, "scripts/verify-all.ps1", models, formalModels, syncRemediation);
+      }
     }
   }
 
@@ -593,8 +793,9 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
   if (!fs.existsSync(ciPath)) {
     addViolation("LP-DOC-001", ciPath, 1, "Missing .github/workflows/ci.yml.", syncRemediation);
   } else {
-    const { foundJob, models } = extractCiTlaModels(fs.readFileSync(ciPath, "utf8"));
-    if (!foundJob) {
+    const ciText = fs.readFileSync(ciPath, "utf8");
+    const rawFormalJob = extractYamlJobBlock(ciText, "formal-tla");
+    if (rawFormalJob === null) {
       addViolation(
         "LP-DOC-001",
         ciPath,
@@ -603,7 +804,24 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
         syncRemediation
       );
     } else {
-      compareModelSets(addViolation, ciPath, ".github/workflows/ci.yml (formal-tla)", models, formalModels, syncRemediation);
+      const jobClean = stripHashCommentsPerLine(rawFormalJob);
+      const usesUnifiedRunner =
+        /formal\/run-tla-models\.mjs\b/.test(jobClean) &&
+        /formal\/models\.manifest\.json\b/.test(jobClean);
+      if (!usesUnifiedRunner) {
+        const { models } = extractCiTlaModels(ciText);
+        if (models.size === 0) {
+          addViolation(
+            "LP-DOC-001",
+            ciPath,
+            1,
+            ".github/workflows/ci.yml (formal-tla) must invoke formal/run-tla-models.mjs with formal/models.manifest.json.",
+            syncRemediation
+          );
+        } else {
+          compareModelSets(addViolation, ciPath, ".github/workflows/ci.yml (formal-tla)", models, formalModels, syncRemediation);
+        }
+      }
     }
   }
 
@@ -1598,6 +1816,45 @@ export function checkSupplyChainGuardrails(root = DEFAULT_ROOT, violations = [])
         "scripts/verify-all-lib.ps1 must delegate Convert-ChangedFilesToVerificationScope to scripts/resolve-verification-scope.mjs.",
         "Call scripts/resolve-verification-scope.mjs from Convert-ChangedFilesToVerificationScope so local and CI scope rules stay identical."
       );
+    }
+  }
+
+  // 11g. outer-loop-fuzz.yml must never fabricate PASS for unexecuted checks
+  const outerLoopPath = path.join(root, ".github", "workflows", "outer-loop-fuzz.yml");
+  if (fs.existsSync(outerLoopPath)) {
+    const outerClean = stripHashCommentsPerLine(fs.readFileSync(outerLoopPath, "utf8")).replace(/\\\r?\n/g, " ");
+    for (const line of outerClean.split(/\r?\n/)) {
+      if (!/generate-qa-report\.mjs\b/.test(line)) continue;
+      if (!/--profile\s+outer-loop\b/.test(line)) {
+        addViolation(
+          "LP-CI-001",
+          outerLoopPath,
+          1,
+          "outer-loop-fuzz.yml generate-qa-report.mjs invocation must pass '--profile outer-loop'.",
+          "Use '--profile outer-loop' so nightly stress runs are explicitly marked as scoped rather than full PASS."
+        );
+      }
+      const unexecutedFlags = [
+        "--fmt",
+        "--clippy",
+        "--ext-typecheck",
+        "--ext-build",
+        "--ext-tests",
+        "--android-tests",
+        "--tla-status",
+        "--conformance-status",
+      ];
+      for (const flag of unexecutedFlags) {
+        if (new RegExp(`${flag}\\s+PASS\\b`).test(line)) {
+          addViolation(
+            "LP-CI-001",
+            outerLoopPath,
+            1,
+            `outer-loop-fuzz.yml must not hardcode '${flag} PASS' for an unexecuted check.`,
+            `Pass '${flag} NOT_RUN' unless the workflow actually executes that check.`
+          );
+        }
+      }
     }
   }
 
