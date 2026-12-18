@@ -958,4 +958,209 @@ mod tests {
         .unwrap_err();
         assert!(matches!(fault_err, ProtocolError::PasswordGeneration(_)));
     }
+
+    #[test]
+    fn mutation_regression_required_classes_counting_biguint_and_policy_bounds() {
+        // 1. map_byte_to_alphabet_index boundary cases: 0, 256, 257
+        assert_eq!(map_byte_to_alphabet_index(0, 0), None);
+        assert_eq!(map_byte_to_alphabet_index(255, 256), Some(255));
+        assert_eq!(map_byte_to_alphabet_index(0, 257), None);
+
+        // 2. BigUint multi-limb add_assign carry and checked_sub borrow
+        let mut a = BigUint::from_u64(u64::MAX);
+        a.add_assign(&BigUint::from_u64(1));
+        assert_eq!(a, BigUint::pow(2, 64));
+        assert_eq!(a.to_decimal_string(), "18446744073709551616");
+
+        // Multi-limb addition with carry propagating into a new top limb
+        let mut two_limbs = BigUint {
+            limbs: vec![u64::MAX, u64::MAX],
+        };
+        two_limbs.add_assign(&BigUint::from_u64(2));
+        assert_eq!(two_limbs.limbs, vec![1, 0, 1]);
+
+        // Multi-limb borrow propagation across zero limb: 2^128 - 1 = [u64::MAX, u64::MAX]
+        let two_pow_128 = BigUint::pow(2, 128);
+        let sub_one = two_pow_128.checked_sub(&BigUint::from_u64(1)).unwrap();
+        assert_eq!(sub_one.limbs, vec![u64::MAX, u64::MAX]);
+        assert_eq!(
+            sub_one.to_decimal_string(),
+            "340282366920938463463374607431768211455"
+        );
+        // Subtraction returning exact zero and underflow returning None
+        assert_eq!(
+            BigUint::from_u64(5).checked_sub(&BigUint::from_u64(5)),
+            Some(BigUint::zero())
+        );
+        assert_eq!(
+            BigUint::from_u64(4).checked_sub(&BigUint::from_u64(5)),
+            None
+        );
+
+        // 3. Exact inclusion-exclusion count_from_counts & count_valid_passwords_decimal
+        assert_eq!(count_from_counts(0, 10, &[]), BigUint::zero());
+        assert_eq!(count_from_counts(4, 0, &[]), BigUint::zero());
+        assert_eq!(count_from_counts(1, 5, &[2, 3]), BigUint::zero());
+        // Exact boundary length == required_sizes.len(): 2 classes of sizes [2, 3] at len 2 => 5^2 - 3^2 - 2^2 = 12
+        assert_eq!(count_from_counts(2, 5, &[2, 3]).to_decimal_string(), "12");
+        // 3 required classes of sizes [2, 3, 4] at len 3 => 3! * 2 * 3 * 4 = 144
+        assert_eq!(
+            count_from_counts(3, 9, &[2, 3, 4]).to_decimal_string(),
+            "144"
+        );
+        // 4 required classes of sizes [1, 1, 1, 1] at len 4 => 4! = 24
+        assert_eq!(
+            count_from_counts(4, 4, &[1, 1, 1, 1]).to_decimal_string(),
+            "24"
+        );
+
+        // count_valid_passwords_decimal public API (length 0 and non-zero)
+        let zero_len = PasswordPolicy {
+            length: 0,
+            ..Default::default()
+        };
+        assert_eq!(count_valid_passwords_decimal(&zero_len), "0");
+
+        let mut exact_two_classes = PasswordPolicy {
+            length: 2,
+            classes: PasswordPolicyClasses {
+                uppercase: PasswordClassPolicy {
+                    enabled: true,
+                    required: true,
+                },
+                lowercase: PasswordClassPolicy {
+                    enabled: false,
+                    required: false,
+                },
+                digits: PasswordClassPolicy {
+                    enabled: true,
+                    required: true,
+                },
+                punctuation: PasswordClassPolicy {
+                    enabled: false,
+                    required: false,
+                },
+            },
+            excluded: ('C'..='Z').chain('3'..='9').collect(),
+        };
+        // 2 uppercase ('A','B') + 3 digits ('0','1','2') at length 2 => 12
+        assert_eq!(count_valid_passwords_decimal(&exact_two_classes), "12");
+        exact_two_classes.length = 3;
+        // 5^3 - 3^3 - 2^3 = 125 - 27 - 8 = 90
+        assert_eq!(count_valid_passwords_decimal(&exact_two_classes), "90");
+
+        // 4. min_satisfying_length public API
+        assert_eq!(
+            min_satisfying_length(&PasswordPolicy::default().classes, &[]),
+            Some(20)
+        );
+        let all_disabled = PasswordPolicyClasses {
+            uppercase: PasswordClassPolicy {
+                enabled: false,
+                required: false,
+            },
+            lowercase: PasswordClassPolicy {
+                enabled: false,
+                required: false,
+            },
+            digits: PasswordClassPolicy {
+                enabled: false,
+                required: false,
+            },
+            punctuation: PasswordClassPolicy {
+                enabled: false,
+                required: false,
+            },
+        };
+        assert_eq!(min_satisfying_length(&all_disabled, &[]), None);
+
+        // 5. validate_password_policy length bounds (15, 16, 128, 129) and exclusion count bounds (94 vs 95)
+        let p15 = PasswordPolicy {
+            length: MIN_PASSWORD_LENGTH - 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_password_policy(&p15).unwrap_err().code,
+            PolicyErrorCode::InvalidLength
+        );
+        let p16 = PasswordPolicy {
+            length: MIN_PASSWORD_LENGTH,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_password_policy(&p16).unwrap_err().code,
+            PolicyErrorCode::InsufficientStrength
+        );
+        let p128 = PasswordPolicy {
+            length: MAX_PASSWORD_LENGTH,
+            ..Default::default()
+        };
+        assert!(validate_password_policy(&p128).is_ok());
+        let p129 = PasswordPolicy {
+            length: MAX_PASSWORD_LENGTH + 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_password_policy(&p129).unwrap_err().code,
+            PolicyErrorCode::InvalidLength
+        );
+
+        // Exactly 94 unique exclusions passes length cap and hits EmptyClass; 95 hits InvalidExclusion first
+        let all_94: Vec<char> = (0x21u8..=0x7Eu8).map(char::from).collect();
+        let excl_94 = PasswordPolicy {
+            excluded: all_94.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_password_policy(&excl_94).unwrap_err().code,
+            PolicyErrorCode::EmptyClass
+        );
+        let mut all_95 = all_94;
+        all_95.push('!');
+        let excl_95 = PasswordPolicy {
+            excluded: all_95,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_password_policy(&excl_95).unwrap_err().code,
+            PolicyErrorCode::InvalidExclusion
+        );
+
+        // 6. Required class bitmask enforcement for non-zero class index (digits = index 2, lowercase = index 1)
+        // Regression for survivor: `1u8 << class_index(cls)` mutated to `1u8 >> class_index(cls)` silently
+        // dropped lowercase/digits/punctuation requirements when uppercase (index 0) was present.
+        let upper_and_digits = PasswordPolicy {
+            length: 39,
+            classes: PasswordPolicyClasses {
+                uppercase: PasswordClassPolicy {
+                    enabled: true,
+                    required: true,
+                },
+                lowercase: PasswordClassPolicy {
+                    enabled: false,
+                    required: false,
+                },
+                digits: PasswordClassPolicy {
+                    enabled: true,
+                    required: true,
+                },
+                punctuation: PasswordClassPolicy {
+                    enabled: false,
+                    required: false,
+                },
+            },
+            excluded: Vec::new(),
+        };
+        let validated = validate_password_policy(&upper_and_digits).unwrap();
+        // Alphabet is ordered ASCII 0x21..=0x7E: digits '0'..'9' at 0..10, uppercase 'A'..'Z' at 10..36.
+        // Byte 10 always maps to 'A' (uppercase present, digits MISSING) -> must exhaust 128 attempts!
+        let missing_digits = generate_with_source(&validated, |buf| {
+            buf.fill(10);
+            Ok(())
+        });
+        assert!(matches!(
+            missing_digits,
+            Err(ProtocolError::PasswordGeneration(_))
+        ));
+    }
 }

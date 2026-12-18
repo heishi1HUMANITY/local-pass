@@ -1,5 +1,7 @@
 # Rust
 target/
+mutants.out/
+mutants.out.old/
 
 # Node / Extension
 node_modules/

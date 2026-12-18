@@ -1,0 +1,18 @@
+# Advisory Rust mutation testing pilot configuration (Issue #118).
+# Scopes default runs away from generated FFI/WASM bindings, binaries, and test harnesses,
+# while optimizing Argon2id under the dev profile so localpass-vault tests run ~12x faster
+# without paying release-mode LLVM compile overhead per mutant.
+
+exclude_globs = [
+    "crates/mobile-ffi/**",
+    "crates/extension-wasm/**",
+    "crates/e2e-tests/**",
+    "crates/phone-sim/**",
+    "**/tests/**",
+]
+
+additional_cargo_args = [
+    "--locked",
+    "--config",
+    "profile.dev.package.argon2.opt-level=3",
+]

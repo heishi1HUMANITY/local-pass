@@ -479,4 +479,145 @@ mod tests {
         tampered[last_idx] ^= 0x01;
         assert!(OfflineBackup::restore(&tampered, &rk, Some("correct-horse")).is_err());
     }
+
+    #[test]
+    fn mutation_regression_backup_header_validation_debug_and_visitors() {
+        use serde::de::value::{Error as ValueDeError, U32Deserializer};
+        use serde::de::{Deserializer, Visitor};
+
+        struct OwnedBytesDe(Vec<u8>);
+        impl<'de> Deserializer<'de> for OwnedBytesDe {
+            type Error = ValueDeError;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_byte_buf(self.0)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        // Exercise bstr_fixed visit_byte_buf and expecting() error messages
+        let b16 = [0xABu8; 16];
+        assert_eq!(
+            bstr_fixed::deserialize_16(OwnedBytesDe(b16.to_vec())).unwrap(),
+            b16
+        );
+        let b12 = [0xCDu8; 12];
+        assert_eq!(
+            bstr_fixed::deserialize_12(OwnedBytesDe(b12.to_vec())).unwrap(),
+            b12
+        );
+        let err16 = bstr_fixed::deserialize_16(U32Deserializer::<ValueDeError>::new(42))
+            .unwrap_err()
+            .to_string();
+        assert!(err16.contains("16-byte"), "unexpected err16: {err16}");
+        let err12 = bstr_fixed::deserialize_12(U32Deserializer::<ValueDeError>::new(42))
+            .unwrap_err()
+            .to_string();
+        assert!(err12.contains("12-byte"), "unexpected err12: {err12}");
+
+        // RecoveryKey Debug redaction and ASCII wrong-length rejection
+        let rk = RecoveryKey::from_bytes([0x5Au8; 32]);
+        let rk_dbg = format!("{rk:?}");
+        assert!(rk_dbg.contains("RecoveryKey"));
+        assert!(rk_dbg.contains("[REDACTED]"));
+        assert!(!rk_dbg.contains(&rk.to_formatted_string()));
+        assert!(matches!(
+            RecoveryKey::from_formatted_str("AAAA-BBBB"),
+            Err(VaultError::InvalidRecoveryKey(_))
+        ));
+
+        // OfflineBackup::restore 10-byte prefix boundary (9 vs exact 10)
+        let err_short = OfflineBackup::restore(&[0u8; 9], &rk, None).unwrap_err();
+        assert!(matches!(
+            err_short,
+            VaultError::InvalidBackupFormat(ref msg) if msg.contains("shorter than 10-byte prefix")
+        ));
+        let mut exact_10 = Vec::from(*BACKUP_MAGIC);
+        exact_10.extend_from_slice(&1u32.to_be_bytes());
+        assert_eq!(exact_10.len(), 10);
+        let err_10 = OfflineBackup::restore(&exact_10, &rk, None).unwrap_err();
+        assert!(matches!(
+            err_10,
+            VaultError::InvalidBackupFormat(ref msg) if msg.contains("invalid or truncated header length")
+        ));
+
+        // Header length bounds: 0, MAX+1 with sufficient total length, and ciphertext truncation (15 vs 16 bytes)
+        let mut zero_hdr = Vec::from(*BACKUP_MAGIC);
+        zero_hdr.extend_from_slice(&0u32.to_be_bytes());
+        zero_hdr.extend_from_slice(&[0u8; 32]);
+        assert!(matches!(
+            OfflineBackup::restore(&zero_hdr, &rk, None),
+            Err(VaultError::InvalidBackupFormat(_))
+        ));
+
+        let mut oversize_hdr = Vec::from(*BACKUP_MAGIC);
+        oversize_hdr.extend_from_slice(&((MAX_BACKUP_HEADER_BYTES as u32) + 1).to_be_bytes());
+        oversize_hdr.extend_from_slice(&vec![0u8; MAX_BACKUP_HEADER_BYTES + 1 + 16]);
+        assert!(matches!(
+            OfflineBackup::restore(&oversize_hdr, &rk, None),
+            Err(VaultError::InvalidBackupFormat(_))
+        ));
+
+        let valid_header = BackupHeader {
+            v: BACKUP_VERSION,
+            kdf: "argon2id".to_string(),
+            m_kib: BACKUP_ARGON2_M_KIB,
+            t: BACKUP_ARGON2_T,
+            p: BACKUP_ARGON2_P,
+            salt: [0x11u8; 16],
+            nonce: [0x22u8; 12],
+            has_passphrase: false,
+        };
+        let pack_header = |hdr: &BackupHeader, ct_len: usize| -> Vec<u8> {
+            let mut hdr_cbor = Vec::new();
+            ciborium::into_writer(hdr, &mut hdr_cbor).unwrap();
+            let mut out = Vec::from(*BACKUP_MAGIC);
+            out.extend_from_slice(&(hdr_cbor.len() as u32).to_be_bytes());
+            out.extend_from_slice(&hdr_cbor);
+            out.extend_from_slice(&vec![0u8; ct_len]);
+            out
+        };
+
+        // 15 bytes ciphertext (< 16-byte GCM tag) fails header/length check; exact 16 bytes reaches AEAD Crypto error
+        assert!(matches!(
+            OfflineBackup::restore(&pack_header(&valid_header, 15), &rk, None),
+            Err(VaultError::InvalidBackupFormat(ref msg)) if msg.contains("invalid or truncated header length")
+        ));
+        assert!(matches!(
+            OfflineBackup::restore(&pack_header(&valid_header, 16), &rk, None),
+            Err(VaultError::Crypto)
+        ));
+
+        // Individual KDF parameter tampering must each be rejected before decryption
+        let mut bad_kdf = valid_header.clone();
+        bad_kdf.kdf = "pbkdf2".to_string();
+        assert!(matches!(
+            OfflineBackup::restore(&pack_header(&bad_kdf, 16), &rk, None),
+            Err(VaultError::InvalidBackupFormat(ref msg)) if msg.contains("unexpected KDF")
+        ));
+
+        let mut bad_m = valid_header.clone();
+        bad_m.m_kib = BACKUP_ARGON2_M_KIB / 2;
+        assert!(matches!(
+            OfflineBackup::restore(&pack_header(&bad_m, 16), &rk, None),
+            Err(VaultError::InvalidBackupFormat(ref msg)) if msg.contains("unexpected KDF")
+        ));
+
+        let mut bad_t = valid_header.clone();
+        bad_t.t = BACKUP_ARGON2_T - 1;
+        assert!(matches!(
+            OfflineBackup::restore(&pack_header(&bad_t, 16), &rk, None),
+            Err(VaultError::InvalidBackupFormat(ref msg)) if msg.contains("unexpected KDF")
+        ));
+
+        let mut bad_p = valid_header;
+        bad_p.p = BACKUP_ARGON2_P + 1;
+        assert!(matches!(
+            OfflineBackup::restore(&pack_header(&bad_p, 16), &rk, None),
+            Err(VaultError::InvalidBackupFormat(ref msg)) if msg.contains("unexpected KDF")
+        ));
+    }
 }

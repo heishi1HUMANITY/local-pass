@@ -499,4 +499,169 @@ mod tests {
             .matches_entry(&under_github, "https://github.io", true)
             .unwrap());
     }
+
+    #[test]
+    fn mutation_regression_origin_validation_and_psl_boundaries() {
+        let strict = OriginValidator::new(false);
+        let dev = OriginValidator::new(true);
+
+        // CanonicalOrigin::is_dev_localhost covers scheme and both allowed dev hosts
+        assert!(dev
+            .canonicalize("http://localhost:3000")
+            .unwrap()
+            .is_dev_localhost());
+        assert!(dev
+            .canonicalize("http://127.0.0.1:8080")
+            .unwrap()
+            .is_dev_localhost());
+        assert!(!dev
+            .canonicalize("https://localhost:3000")
+            .unwrap()
+            .is_dev_localhost());
+        assert!(!dev
+            .canonicalize("https://127.0.0.1:8080")
+            .unwrap()
+            .is_dev_localhost());
+        assert!(!strict
+            .canonicalize("https://example.com")
+            .unwrap()
+            .is_dev_localhost());
+
+        // OriginValidationError -> ProtocolError mapping for OriginMismatch vs other codes
+        let mismatch_err = strict
+            .validate_frame_urls_detailed(
+                "https://sub.example.com/frame",
+                "https://example.com/top",
+            )
+            .unwrap_err();
+        assert_eq!(mismatch_err.code, OriginErrorCode::OriginMismatch);
+        assert!(matches!(
+            ProtocolError::from(mismatch_err),
+            ProtocolError::CrossOriginIframe { .. }
+        ));
+        let same_frame = strict
+            .validate_frame_urls_detailed(
+                "https://example.com/frame?a=1",
+                "https://example.com/top#frag",
+            )
+            .unwrap();
+        assert_eq!(same_frame.canonical, "https://example.com");
+        assert_eq!(
+            strict
+                .validate_frame_urls_detailed("null", "https://example.com")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::OriginMismatch
+        );
+
+        // Empty and opaque "null" inputs rejected independently
+        assert_eq!(
+            strict.canonicalize_detailed("").unwrap_err().code,
+            OriginErrorCode::EmptyOrOpaque
+        );
+        assert_eq!(
+            strict.canonicalize_detailed("  NULL  ").unwrap_err().code,
+            OriginErrorCode::EmptyOrOpaque
+        );
+
+        // Backslash-only extra component caught by has_origin_extra_components before Url::parse normalizes it
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https://example.com\\")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::PathOrQueryForbidden
+        );
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https://example.com?a=1")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::PathOrQueryForbidden
+        );
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https://example.com#frag")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::PathOrQueryForbidden
+        );
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https://example.com:bad?a=1")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::PathOrQueryForbidden
+        );
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https://example.com:bad#frag")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::PathOrQueryForbidden
+        );
+
+        // Scheme without "://" exercises post-parse userinfo and extra-component defense-in-depth
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https:user@example.com")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::UserinfoForbidden
+        );
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https::pass@example.com")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::UserinfoForbidden
+        );
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https:example.com/login")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::PathOrQueryForbidden
+        );
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https:example.com?q=1")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::PathOrQueryForbidden
+        );
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https:example.com#sec")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::PathOrQueryForbidden
+        );
+
+        // Trailing dot host rejected
+        assert_eq!(
+            strict
+                .canonicalize_detailed("https://example.com.")
+                .unwrap_err()
+                .code,
+            OriginErrorCode::InvalidUrl
+        );
+
+        // Public registrable-domain helper & special non-registrable suffixes
+        assert!(is_registrable_domain("example.com"));
+        assert!(is_registrable_domain("APP.EXAMPLE.CO.UK"));
+        assert!(!is_registrable_domain("co.uk"));
+        assert!(!is_registrable_domain("127.0.0.1"));
+        assert!(!is_registrable_domain("[::1]"));
+        assert!(!is_registrable_domain("app.localhost"));
+        assert!(!is_registrable_domain("printer.local"));
+        assert!(!is_registrable_domain("a..example.com"));
+        assert!(!is_registrable_domain("singlelabel"));
+        // Unlisted single-label private/custom TLD still requires eTLD+1
+        assert_eq!(
+            registrable_domain("app.service.customtld"),
+            Some("service.customtld")
+        );
+        assert_eq!(registrable_domain("customtld"), None);
+    }
 }
