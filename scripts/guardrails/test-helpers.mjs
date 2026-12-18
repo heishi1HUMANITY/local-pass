@@ -599,6 +599,17 @@ Pentest:
 - \`scripts/pentest-installer.test.mjs\`
 `
   );
+
+  writeFixtureFile(
+    root,
+    "formal/conformance/adapters/index.mjs",
+    `const ADAPTERS = new Map([
+  ["AlphaModel", { model: "AlphaModel" }],
+  ["BetaModel", { model: "BetaModel" }],
+]);
+export function listSupportedModels() { return Array.from(ADAPTERS.keys()); }
+`
+  );
 }
 
 export function writeValidDependabot(root) {

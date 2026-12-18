@@ -1,0 +1,37 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-gen-write-replace",
+  "model": "LocalPassPasswordGenerationWrite",
+  "feature": "password-generation",
+  "initialState": {
+    "mode": "replace",
+    "layout": "prior",
+    "pin": true
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "Issue",
+      "decision": "allow",
+      "logicalTime": 1,
+      "params": { "confirmed": true },
+      "expectedState": { "phase": "prompt", "confirmed": true }
+    },
+    {
+      "step": 1,
+      "action": "Reply",
+      "decision": "allow",
+      "logicalTime": 2,
+      "params": { "matchCurrent": true },
+      "expectedState": { "phase": "authorized" }
+    },
+    {
+      "step": 2,
+      "action": "Commit",
+      "decision": "complete",
+      "logicalTime": 3,
+      "params": { "room": true },
+      "expectedState": { "phase": "done", "writesLen": 1 }
+    }
+  ]
+}

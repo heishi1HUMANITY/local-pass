@@ -1,0 +1,44 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-gen-save-premature-writer",
+  "model": "LocalPassPasswordGenerationSave",
+  "feature": "password-generation",
+  "initialState": {
+    "route": "pc",
+    "mode": "create",
+    "layout": "absent",
+    "pin": false
+  },
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 2,
+    "reason": "WriterStep must never execute while flow is still before handoff (VaultAwaitsHandoff)"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "FlowStep",
+      "decision": "allow",
+      "logicalTime": 1,
+      "params": { "subAction": "Arm", "gesture": true, "source": "topForm" },
+      "expectedState": { "flowPhase": "armed" }
+    },
+    {
+      "step": 1,
+      "action": "FlowStep",
+      "decision": "allow",
+      "logicalTime": 2,
+      "params": { "subAction": "Draw", "policyFloor": true, "csprngOk": true },
+      "expectedState": { "flowPhase": "ready" }
+    },
+    {
+      "step": 2,
+      "action": "WriterStep",
+      "decision": "allow",
+      "logicalTime": 3,
+      "params": { "subAction": "Issue" },
+      "expectedState": { "writerPhase": "prompt" }
+    }
+  ]
+}

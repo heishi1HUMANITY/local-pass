@@ -230,7 +230,7 @@ For every security-critical feature (`FEAT-01` through `FEAT-09`), this map link
 | [LocalPassPasswordSaveAdmission.tla](../formal/LocalPassPasswordSaveAdmission.tla) (`GrantLocally`, `RemoteOffer`, `LocalAutofillOffer`) | `LocalPassPasswordSaveAdmission.cfg`: `PhoneMustOptInByPeer`, `SaveIsLanOnly`, `OnlyVerifiedBrowsersStartLocalSave` |
 
 - **Implementation & Conformance Tests**:
-  - **Rust**: `crates/localpass-core/src/save.rs`, `crates/pc-helper/tests/integration_tests.rs`, `crates/vault/tests/test_vectors.rs`, `feat08_password_save_cross_model_traces_conform`, `scenario_runner_executes_all_tlc_bundles_without_divergence`
+  - **Rust**: `crates/localpass-core/src/save.rs`, `crates/pc-helper/tests/integration_tests.rs`, `crates/vault/tests/test_vectors.rs`, `feat08_password_save_cross_model_traces_conform`, `scenario_runner_executes_all_tlc_bundles_without_divergence`, `formal/conformance/adapters/localpass-password-save.mjs` (`UseCachedKey`), `formal/conformance/scenarios/LocalPassPasswordSave.scenarios.json`
   - **Extension**: `background-save.test.ts`, `content-save.test.ts`, `dom-safe.test.ts`, `save-policy.test.ts`, `background-wiring.test.ts`, `conformance-scenarios.test.ts`
   - **Android**: `SaveWireTest`, `RemoteSaveCoordinatorTest`, `BrowserSaveCoordinatorTest`, `SaveReplayWindowTest`, `SaveReviewScreenTest`, `BrowserSaveProvenanceTest`, `BrowserSaveSessionsTest`, `SensitiveSurfaceCoordinatorTest`, `SensitiveWindowTest`, `PasswordHistoryTest`, `VaultWriterTest`, `PairingStoreTest`, `BackupCryptoTest`, `Feat08ConformanceTest`
 - **Abstractions Covered by Other Layers**: Wire demux `0x03`, `localpass-v1-save` prologue, UTF-8/byte-length bounds (`512`/`1024`/`120_000`), lone-surrogate rejection, and CBOR round-trip (`crates/localpass-core/src/save.rs`, `SaveWireTest`, `LP-SPEC-001`)
@@ -264,9 +264,9 @@ For every security-critical feature (`FEAT-01` through `FEAT-09`), this map link
 | [LocalPassPasswordGenerationSave.tla](../formal/LocalPassPasswordGenerationSave.tla) (`FlowStep`, `WriterStep`, `AbortFlow`, `AbortWrite`, `RaceBeforeCapture`) | `LocalPassPasswordGenerationSave.cfg`: `StoredMatchesHandoff`, `VaultAwaitsHandoff`, `Settles` |
 
 - **Implementation & Conformance Tests**:
-  - **Rust**: `crates/pc-helper/tests/integration_tests.rs` (`save_quote_and_save_lifecycle_rejects_trailing_dot_and_writes_zero_canaries`)
+  - **Rust**: `crates/pc-helper/tests/integration_tests.rs` (`save_quote_and_save_lifecycle_rejects_trailing_dot_and_writes_zero_canaries`), `scenario_runner_executes_all_tlc_bundles_without_divergence`
   - **Extension**: `password-generator.test.ts`, `background-generate.test.ts`, `content-generate.test.ts`, `background-save.test.ts`, `content-save.test.ts`, `dom-safe.test.ts`
   - **Android**: `PasswordGeneratorTest`, `PasswordHistoryTest`, `VaultWriterTest`, `GeneratedDraftControllerTest`
-  - **Formal**: `formal/check_generation_models.py`, `formal/password_generation_policy_check.py`
+  - **Formal**: `formal/check_generation_models.py`, `formal/password_generation_policy_check.py`, `formal/conformance/adapters/localpass-password-generation.mjs`, `formal/conformance/self-test.mjs`, `formal/conformance/scenarios/LocalPassPasswordGenerationFlow.scenarios.json`, `formal/conformance/scenarios/LocalPassPasswordGenerationWrite.scenarios.json`, `formal/conformance/scenarios/LocalPassPasswordGenerationSave.scenarios.json`
 - **Abstractions Covered by Other Layers**: 128-bit inclusion-exclusion policy counting (`>= 2^128`), unbiased `256 - (256 % n)` rejection sampling over OS CSPRNG (`crypto.getRandomValues` / `SecureRandom`), strict `displaceStrict` history retention (`<= 4096` CBOR bytes, `<= 2` recent, preserved `pinned` anchor), and `SensitiveSurfaceCoordinator.Kind.GENERATED_EDITOR` lease (`formal/password_generation_policy_check.py`, `LP-SEC-005`)
-- **Guardrail Rules**: `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SEC-003`, `LP-SEC-005`, `LP-SLOP-001`, `LP-SPEC-001`
+- **Guardrail Rules**: `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SEC-003`, `LP-SEC-005`, `LP-SLOP-001`, `LP-SPEC-001`, `LP-DOC-001`

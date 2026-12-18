@@ -1,0 +1,68 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-gen-flow-pc-handoff",
+  "model": "LocalPassPasswordGenerationFlow",
+  "feature": "password-generation",
+  "initialState": {
+    "route": "pc"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "Arm",
+      "decision": "allow",
+      "logicalTime": 1,
+      "params": {
+        "gesture": true,
+        "source": "topForm",
+        "permission": true,
+        "peer": true,
+        "lan": true,
+        "recovery": true
+      },
+      "expectedState": { "phase": "armed" }
+    },
+    {
+      "step": 1,
+      "action": "Draw",
+      "decision": "allow",
+      "logicalTime": 2,
+      "params": { "policyFloor": true, "csprngOk": true },
+      "expectedState": { "phase": "ready", "strong": true }
+    },
+    {
+      "step": 2,
+      "action": "PlaceFirst",
+      "decision": "allow",
+      "logicalTime": 3,
+      "params": { "pair": true },
+      "expectedState": { "phase": "first", "placements": 1, "field": "generated" }
+    },
+    {
+      "step": 3,
+      "action": "FinishPlacement",
+      "decision": "complete",
+      "logicalTime": 4,
+      "params": { "confirm": true },
+      "expectedState": { "phase": "filled", "second": true }
+    },
+    {
+      "step": 4,
+      "action": "ServiceAccepts",
+      "decision": "accept",
+      "logicalTime": 5,
+      "expectedState": { "siteAccepted": true }
+    },
+    {
+      "step": 5,
+      "action": "Capture",
+      "decision": "complete",
+      "logicalTime": 6,
+      "expectedState": {
+        "phase": "handoff",
+        "captureAllowed": true,
+        "snapshot": "generated"
+      }
+    }
+  ]
+}

@@ -5,6 +5,11 @@ import {
 } from "./localpass-pairing-android.mjs";
 import { localPassProtocolAdapter } from "./localpass-protocol.mjs";
 import {
+  localPassPasswordGenerationFlowAdapter,
+  localPassPasswordGenerationSaveAdapter,
+  localPassPasswordGenerationWriteAdapter,
+} from "./localpass-password-generation.mjs";
+import {
   localPassPasswordSaveAdapter,
   localPassPasswordSaveAdmissionAdapter,
   localPassPasswordSaveIngressAdapter,
@@ -20,6 +25,9 @@ const ADAPTERS = new Map([
   [localPassPasswordSaveAdapter.model, localPassPasswordSaveAdapter],
   [localPassPasswordSaveIngressAdapter.model, localPassPasswordSaveIngressAdapter],
   [localPassPasswordSaveAdmissionAdapter.model, localPassPasswordSaveAdmissionAdapter],
+  [localPassPasswordGenerationFlowAdapter.model, localPassPasswordGenerationFlowAdapter],
+  [localPassPasswordGenerationWriteAdapter.model, localPassPasswordGenerationWriteAdapter],
+  [localPassPasswordGenerationSaveAdapter.model, localPassPasswordGenerationSaveAdapter],
   [localPassAutofillAdapter.model, localPassAutofillAdapter],
   [localPassOriginReplayAdapter.model, localPassOriginReplayAdapter],
   [localPassPairingAdapter.model, localPassPairingAdapter],

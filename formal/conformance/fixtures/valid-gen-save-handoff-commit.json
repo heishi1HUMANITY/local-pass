@@ -1,0 +1,91 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-gen-save-handoff-commit",
+  "model": "LocalPassPasswordGenerationSave",
+  "feature": "password-generation",
+  "initialState": {
+    "route": "pc",
+    "mode": "replace",
+    "layout": "prior",
+    "pin": true
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "FlowStep",
+      "decision": "allow",
+      "logicalTime": 1,
+      "params": { "subAction": "Arm", "gesture": true, "source": "topForm" },
+      "expectedState": { "flowPhase": "armed", "writerPhase": "draft" }
+    },
+    {
+      "step": 1,
+      "action": "FlowStep",
+      "decision": "allow",
+      "logicalTime": 2,
+      "params": { "subAction": "Draw", "policyFloor": true, "csprngOk": true },
+      "expectedState": { "flowPhase": "ready" }
+    },
+    {
+      "step": 2,
+      "action": "FlowStep",
+      "decision": "allow",
+      "logicalTime": 3,
+      "params": { "subAction": "PlaceFirst", "pair": false },
+      "expectedState": { "flowPhase": "first" }
+    },
+    {
+      "step": 3,
+      "action": "FlowStep",
+      "decision": "complete",
+      "logicalTime": 4,
+      "params": { "subAction": "FinishPlacement", "confirm": false },
+      "expectedState": { "flowPhase": "filled" }
+    },
+    {
+      "step": 4,
+      "action": "FlowStep",
+      "decision": "allow",
+      "logicalTime": 5,
+      "params": { "subAction": "Edit" },
+      "expectedState": { "flowPhase": "filled" }
+    },
+    {
+      "step": 5,
+      "action": "FlowStep",
+      "decision": "complete",
+      "logicalTime": 6,
+      "params": { "subAction": "Capture" },
+      "expectedState": {
+        "flowPhase": "handoff",
+        "staleAtCapture": false,
+        "handoffValue": "edited",
+        "handoffTarget": "A"
+      }
+    },
+    {
+      "step": 6,
+      "action": "WriterStep",
+      "decision": "allow",
+      "logicalTime": 7,
+      "params": { "subAction": "Issue" },
+      "expectedState": { "writerPhase": "prompt" }
+    },
+    {
+      "step": 7,
+      "action": "WriterStep",
+      "decision": "allow",
+      "logicalTime": 8,
+      "params": { "subAction": "Reply" },
+      "expectedState": { "writerPhase": "authorized" }
+    },
+    {
+      "step": 8,
+      "action": "WriterStep",
+      "decision": "complete",
+      "logicalTime": 9,
+      "params": { "subAction": "Commit", "room": true },
+      "expectedState": { "flowPhase": "handoff", "writerPhase": "done" }
+    }
+  ]
+}
