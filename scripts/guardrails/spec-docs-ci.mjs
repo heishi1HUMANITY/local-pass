@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getAdapter } from "../../formal/conformance/adapters/index.mjs";
+import { listSupportedModels } from "../../formal/conformance/adapters/index.mjs";
 import {
   DEFAULT_ROOT,
   canonicalFsPath,
@@ -887,6 +887,59 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
     return cfgPropsCache.get(filePath);
   };
 
+  const adaptersIndexPath = path.join(root, "formal", "conformance", "adapters", "index.mjs");
+  let registeredModels = new Set();
+  if (!fs.existsSync(adaptersIndexPath)) {
+    addViolation(
+      "LP-DOC-001",
+      adaptersIndexPath,
+      1,
+      "Missing formal/conformance/adapters/index.mjs.",
+      "Maintain TLA+ conformance adapters for all formal/*.tla models in formal/conformance/adapters/index.mjs."
+    );
+  } else {
+    if (canonicalFsPath(root) === canonicalFsPath(DEFAULT_ROOT)) {
+      registeredModels = new Set(listSupportedModels());
+    } else {
+      const idxText = stripTsComments(fs.readFileSync(adaptersIndexPath, "utf8"));
+      for (const m of idxText.matchAll(/\bmodel\s*:\s*["']([A-Za-z0-9_]+)["']/g)) {
+        registeredModels.add(m[1]);
+      }
+      const adaptersDir = path.dirname(adaptersIndexPath);
+      for (const imp of idxText.matchAll(/from\s+["'](\.\/[^"']+)["']/g)) {
+        const modPath = path.join(adaptersDir, imp[1]);
+        if (fs.existsSync(modPath)) {
+          const modText = stripTsComments(fs.readFileSync(modPath, "utf8"));
+          for (const m of modText.matchAll(/\bmodel\s*:\s*["']([A-Za-z0-9_]+)["']/g)) {
+            registeredModels.add(m[1]);
+          }
+        }
+      }
+    }
+    for (const model of [...formalModels].sort()) {
+      if (!registeredModels.has(model)) {
+        addViolation(
+          "LP-DOC-001",
+          adaptersIndexPath,
+          1,
+          `TLA+ model '${model}.tla' has no registered conformance adapter in formal/conformance/adapters/index.mjs.`,
+          `Add and register a conformance adapter for '${model}' in formal/conformance/adapters/index.mjs.`
+        );
+      }
+    }
+    for (const model of [...registeredModels].sort()) {
+      if (!formalModels.has(model)) {
+        addViolation(
+          "LP-DOC-001",
+          adaptersIndexPath,
+          1,
+          `Registered conformance adapter '${model}' has no matching formal/${model}.tla.`,
+          `Remove stale adapter '${model}' or add formal/${model}.tla.`
+        );
+      }
+    }
+  }
+
   const expectedInventoryPath = path.join(root, "formal", "conformance", "runners", "android", "expected-traces.json");
   if (!fs.existsSync(expectedInventoryPath)) {
     addViolation(
@@ -921,7 +974,7 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
         );
       } else {
         const expectedMap = new Map();
-        const hasAdaptersIndex = fs.existsSync(path.join(root, "formal", "conformance", "adapters", "index.mjs"));
+        const hasAdaptersIndex = fs.existsSync(adaptersIndexPath);
         for (const entry of inventory.traces) {
           if (!entry || typeof entry.traceId !== "string" || typeof entry.model !== "string" || typeof entry.feature !== "string") {
             addViolation(
@@ -953,7 +1006,7 @@ export function checkDocAndModelIntegrity(root = DEFAULT_ROOT, violations = []) 
               "Reference an existing formal/*.tla model in expected-traces.json."
             );
           }
-          if (hasAdaptersIndex && getAdapter(entry.model) === null) {
+          if (hasAdaptersIndex && !registeredModels.has(entry.model)) {
             addViolation(
               "LP-DOC-001",
               expectedInventoryPath,

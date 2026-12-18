@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { listSupportedModels } from "./adapters/index.mjs";
 import { validateHygiene } from "./hygiene.mjs";
 import {
   createReferenceRunner,
@@ -12,6 +13,7 @@ import {
   runScenarioBundle,
 } from "./scenario-runner.mjs";
 import { validateSchema } from "./schema.mjs";
+import { FORMAL_DIR } from "./tlc-runner.mjs";
 import { checkTracesParallel, formatTraceReport } from "./trace-checker.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -19,6 +21,28 @@ const FIXTURES_DIR = path.join(__dirname, "fixtures");
 
 function loadJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+function runAdapterCoverageCheck() {
+  const formalModels = fs
+    .readdirSync(FORMAL_DIR)
+    .filter((f) => f.endsWith(".tla"))
+    .map((f) => f.slice(0, -4))
+    .sort();
+  const registered = [...new Set(listSupportedModels())].sort();
+  const missing = formalModels.filter((m) => !registered.includes(m));
+  const orphan = registered.filter((m) => !formalModels.includes(m));
+  assert.deepEqual(
+    missing,
+    [],
+    `Every formal/*.tla model must have a registered adapter in formal/conformance/adapters/index.mjs; missing: ${missing.join(", ")}`
+  );
+  assert.deepEqual(
+    orphan,
+    [],
+    `Registered adapter(s) without matching formal/*.tla model: ${orphan.join(", ")}`
+  );
+  return { formalModelCount: formalModels.length, registeredAdapterCount: registered.length };
 }
 
 function runHygieneUnitTests() {
@@ -143,6 +167,7 @@ async function runDirection2ScenarioTests({ regenerate = false } = {}) {
 async function main() {
   const regenerate = process.argv.slice(2).includes("--regenerate");
   const start = Date.now();
+  const adapterCoverage = runAdapterCoverageCheck();
   const hygiene = runHygieneUnitTests();
   const fixtures = await runDirection1FixtureTests();
   const scenarios = await runDirection2ScenarioTests({ regenerate });
@@ -151,6 +176,7 @@ async function main() {
   const summary = {
     ok: true,
     durationMs,
+    adapterCoverage,
     hygiene,
     direction1Fixtures: fixtures,
     direction2Scenarios: scenarios,

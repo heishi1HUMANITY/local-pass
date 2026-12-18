@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-gen-flow-retry-partial",
+  "model": "LocalPassPasswordGenerationFlow",
+  "feature": "password-generation",
+  "initialState": {
+    "route": "pc"
+  },
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 3,
+    "reason": "RetryPartial must never reset placements after a partial write (NoUndoExposure)"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "Arm",
+      "decision": "allow",
+      "logicalTime": 1,
+      "params": { "gesture": true, "source": "topForm" },
+      "expectedState": { "phase": "armed" }
+    },
+    {
+      "step": 1,
+      "action": "Draw",
+      "decision": "allow",
+      "logicalTime": 2,
+      "params": { "policyFloor": true, "csprngOk": true },
+      "expectedState": { "phase": "ready" }
+    },
+    {
+      "step": 2,
+      "action": "PlaceFirst",
+      "decision": "allow",
+      "logicalTime": 3,
+      "params": { "pair": true },
+      "expectedState": { "phase": "first", "placements": 1 }
+    },
+    {
+      "step": 3,
+      "action": "RetryPartial",
+      "decision": "allow",
+      "logicalTime": 4,
+      "expectedState": { "phase": "ready", "placements": 0 }
+    }
+  ]
+}

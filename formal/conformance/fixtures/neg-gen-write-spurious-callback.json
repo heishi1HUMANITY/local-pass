@@ -1,0 +1,34 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-gen-write-spurious-callback",
+  "model": "LocalPassPasswordGenerationWrite",
+  "feature": "password-generation",
+  "initialState": {
+    "mode": "create",
+    "layout": "absent",
+    "pin": false
+  },
+  "metadata": {
+    "expectedOutcome": "fail",
+    "expectedPhase": "tlc",
+    "expectedDivergingStep": 1,
+    "reason": "SpuriousCallback must never authorize a write without a matching biometric grant"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "Issue",
+      "decision": "allow",
+      "logicalTime": 1,
+      "params": { "confirmed": true },
+      "expectedState": { "phase": "prompt" }
+    },
+    {
+      "step": 1,
+      "action": "SpuriousCallback",
+      "decision": "allow",
+      "logicalTime": 2,
+      "expectedState": { "phase": "authorized" }
+    }
+  ]
+}

@@ -123,6 +123,19 @@ export const localPassPasswordSaveAdapter = {
           desc = `Biometric(${opId}, ${approvedId}) must bind grant to matching op`;
           break;
         }
+        case "UseCachedKey": {
+          if (ev.decision === "allow" || ev.decision === "accept" || ev.decision === "complete") {
+            clauses.push(`UseCachedKey(${opId})`);
+            clauses.push(`ops'[${opId}].phase = "ready"`);
+            desc = `UseCachedKey(${opId}) is forbidden without fresh biometric approval (Fault="none")`;
+          } else {
+            clauses.push(`ops[${opId}].phase = "review"`);
+            clauses.push(`Fault /= "cachedKey"`);
+            clauses.push("UNCHANGED vars");
+            desc = `UseCachedKey(${opId}) must be rejected in review phase without bypassing biometric`;
+          }
+          break;
+        }
         case "Commit": {
           clauses.push(`Commit(${opId})`);
           if (ev.decision === "allow" || ev.decision === "complete" || ev.decision === "accept") {

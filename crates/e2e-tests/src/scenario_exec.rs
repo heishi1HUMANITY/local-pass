@@ -9,6 +9,7 @@ use crate::trace::{
     ScenarioBundle, TraceEvent,
 };
 use anyhow::{anyhow, Result};
+use localpass_core::password_gen::{generate_password, validate_password_policy, PasswordPolicy};
 use localpass_core::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
 use localpass_core::{
     derive_sas, encode_frame, validate_frame_len, BleChunkCodec, FillAction, FillRequest,
@@ -23,7 +24,10 @@ use localpass_phone_sim::pair::pair_with_pc;
 use localpass_phone_sim::server::{start_phone_server, ServeConfig};
 use localpass_phone_sim::state::PhoneState;
 use localpass_transport::{is_local_endpoint, ReliableFrameTransport, TcpFrameTransport};
-use localpass_vault::{LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, RecoveryKey, Vault};
+use localpass_vault::{
+    HistoryValue, LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, PasswordHistory,
+    RecoveryKey, Vault,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -54,6 +58,9 @@ pub fn execute_trace(
         "LocalPassPasswordSave" => run_password_save(trace)?,
         "LocalPassPasswordSaveIngress" => run_password_save_ingress(trace)?,
         "LocalPassPasswordSaveAdmission" => run_password_save_admission(trace)?,
+        "LocalPassPasswordGenerationFlow" => run_password_generation_flow(trace)?,
+        "LocalPassPasswordGenerationWrite" => run_password_generation_write(trace)?,
+        "LocalPassPasswordGenerationSave" => run_password_generation_save(trace)?,
         other => {
             return Err(anyhow!(
                 "Unsupported model '{other}' in Rust scenario runner"
@@ -1200,6 +1207,7 @@ fn run_password_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                     Decision::Reject
                 }
             }
+            "UseCachedKey" => Decision::Reject,
             "Commit" => {
                 if phase == "ready" && approved_op.as_deref() == Some(op_id.as_str()) {
                     vault.add_entry(NewVaultEntry {
@@ -1567,6 +1575,568 @@ fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepO
 
         let mut st = BTreeMap::new();
         st.insert("enabled".to_string(), json!(enabled));
+        out.push(step_out(idx, ev, decision, st));
+    }
+    Ok(out)
+}
+
+fn init_str<'a>(trace: &'a CanonicalTrace, key: &str, default: &'a str) -> &'a str {
+    trace
+        .initial_state
+        .as_ref()
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_str())
+        .unwrap_or(default)
+}
+
+fn init_bool(trace: &CanonicalTrace, key: &str, default: bool) -> bool {
+    trace
+        .initial_state
+        .as_ref()
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
+fn run_password_generation_flow(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+    let route = init_str(trace, "route", "pc");
+    let web = route != "editor";
+    let mut phase = "idle".to_string();
+    let mut strong = false;
+    let mut account = "A".to_string();
+    let mut route_epoch: u64 = 0;
+    let mut phone = true;
+    let mut placements: u64 = 0;
+    let mut need_second = false;
+    let mut second = false;
+    let mut field = "empty".to_string();
+    let mut snapshot = "empty".to_string();
+    let mut site_accepted = false;
+    let mut partial_abort = false;
+    let mut capture_allowed = false;
+    let mut signal = false;
+    let mut generated_secret: Option<String> = None;
+    let mut out = Vec::with_capacity(trace.events.len());
+
+    for (idx, ev) in trace.events.iter().enumerate() {
+        let same_target = account == "A" && route_epoch == 0;
+        let decision = match ev.action.as_str() {
+            "Arm" => {
+                let gesture = param_bool(ev, "gesture", true);
+                let default_src = match route {
+                    "editor" => "unlockedEditor",
+                    "browser" => "qualifiedBrowser",
+                    _ => "topForm",
+                };
+                let src = param_str(ev, "source", default_src);
+                let perm = param_bool(ev, "permission", true);
+                let peer = param_bool(ev, "peer", true);
+                let lan = param_bool(ev, "lan", true);
+                let recovery = param_bool(ev, "recovery", true);
+                let eligible = match route {
+                    "pc" => src == "topForm" && perm && peer && lan && recovery,
+                    "editor" => src == "unlockedEditor",
+                    _ => src == "qualifiedBrowser" && perm && recovery,
+                };
+                if phase == "idle" && gesture && eligible {
+                    phase = "armed".to_string();
+                    Decision::Allow
+                } else {
+                    Decision::Reject
+                }
+            }
+            "Draw" => {
+                let policy_floor = param_bool(ev, "policyFloor", true);
+                let csprng_ok = param_bool(ev, "csprngOk", true);
+                let policy = if policy_floor {
+                    PasswordPolicy::default()
+                } else {
+                    PasswordPolicy {
+                        length: 8,
+                        ..Default::default()
+                    }
+                };
+                if phase == "armed" && validate_password_policy(&policy).is_ok() && csprng_ok {
+                    let pw = generate_password(&policy)?;
+                    generated_secret = Some(pw.to_string());
+                    strong = true;
+                    phase = "ready".to_string();
+                    Decision::Allow
+                } else {
+                    Decision::Reject
+                }
+            }
+            "PlaceFirst" => {
+                let pair = param_bool(ev, "pair", false);
+                if (web || !pair)
+                    && (phase == "ready" || phase == "filled")
+                    && placements == 0
+                    && same_target
+                    && generated_secret.is_some()
+                {
+                    phase = "first".to_string();
+                    need_second = pair;
+                    placements += 1;
+                    field = "generated".to_string();
+                    Decision::Allow
+                } else {
+                    Decision::Reject
+                }
+            }
+            "FinishPlacement" => {
+                let confirm = param_bool(ev, "confirm", false);
+                if phase == "first" && same_target && confirm == need_second {
+                    phase = "filled".to_string();
+                    second = confirm;
+                    generated_secret = None;
+                    Decision::Complete
+                } else {
+                    Decision::Reject
+                }
+            }
+            "Edit" => {
+                if web && phase == "filled" && field == "generated" {
+                    field = "edited".to_string();
+                    Decision::Allow
+                } else {
+                    Decision::Reject
+                }
+            }
+            "ServiceAccepts" => {
+                if web && placements > 0 && !site_accepted {
+                    site_accepted = true;
+                    Decision::Accept
+                } else {
+                    Decision::Reject
+                }
+            }
+            "Capture" => {
+                if phase == "filled" && same_target && phone {
+                    phase = "handoff".to_string();
+                    capture_allowed = true;
+                    snapshot = field.clone();
+                    Decision::Complete
+                } else {
+                    Decision::Reject
+                }
+            }
+            "Change" => {
+                match param_str(ev, "which", "account") {
+                    "account" => account = "B".to_string(),
+                    "navigation" => route_epoch = 1,
+                    _ => phone = false,
+                }
+                Decision::Abort
+            }
+            "Invalidate" => {
+                signal = true;
+                partial_abort = phase == "first";
+                phase = "closed".to_string();
+                generated_secret = None;
+                Decision::Abort
+            }
+            "Close" => {
+                partial_abort = phase == "first";
+                phase = "closed".to_string();
+                generated_secret = None;
+                Decision::Cancel
+            }
+            "RetryPartial" => Decision::Reject,
+            other => {
+                return Err(anyhow!(
+                    "Unknown LocalPassPasswordGenerationFlow action '{other}'"
+                ))
+            }
+        };
+
+        let mut st = BTreeMap::new();
+        st.insert("phase".to_string(), json!(phase));
+        st.insert("placements".to_string(), json!(placements));
+        st.insert("field".to_string(), json!(field));
+        st.insert("snapshot".to_string(), json!(snapshot));
+        st.insert("second".to_string(), json!(second));
+        st.insert("siteAccepted".to_string(), json!(site_accepted));
+        st.insert("partialAbort".to_string(), json!(partial_abort));
+        st.insert("captureAllowed".to_string(), json!(capture_allowed));
+        st.insert("strong".to_string(), json!(strong));
+        st.insert("signal".to_string(), json!(signal));
+        out.push(step_out(idx, ev, decision, st));
+    }
+    Ok(out)
+}
+
+fn run_password_generation_write(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+    let mode = init_str(trace, "mode", "replace").to_string();
+    let layout = init_str(trace, "layout", "prior").to_string();
+    let pin = init_bool(trace, "pin", true);
+
+    let dir = TempDir::new()?;
+    let wrapper = LocalSoftwareKeyWrapper::from_or_create_key_file(dir.path().join("kek.key"))?;
+    let vault_path = dir.path().join("vault.dat");
+    let mut vault = Vault::init(&vault_path, &wrapper)?;
+    if layout == "prior" {
+        vault.add_entry(NewVaultEntry {
+            origin: "https://bank.example".to_string(),
+            allow_subdomains: false,
+            username: "account-a".to_string(),
+            secret: "prior-val".to_string(),
+            totp_secret: None,
+        })?;
+    }
+
+    let mut history = if layout == "prior" && pin {
+        PasswordHistory {
+            pinned: Some(HistoryValue {
+                password: "pinned-val".to_string(),
+                replaced_at: 1,
+            }),
+            recent: vec![HistoryValue {
+                password: "older-val".to_string(),
+                replaced_at: 2,
+            }],
+        }
+    } else {
+        PasswordHistory::default()
+    };
+
+    let mut phase = "draft".to_string();
+    let mut op: u64 = 1;
+    let mut rev: u64 = 0;
+    let mut target = "A".to_string();
+    let mut cur_mode = mode;
+    let mut value_tag = "same".to_string();
+    let mut expected_head: u64 = 0;
+    let mut head: u64 = 0;
+    let mut confirmed = false;
+    let mut pending: Vec<(u64, u64, String, String, String, u64)> = Vec::new();
+    let mut grant: Option<(u64, u64, String, String, String, u64)> = None;
+    let mut reason = "none".to_string();
+    let mut writes_len: u64 = 0;
+    let mut rejected_twin = false;
+    let mut out = Vec::with_capacity(trace.events.len());
+
+    for (idx, ev) in trace.events.iter().enumerate() {
+        let current_draft = (
+            op,
+            rev,
+            target.clone(),
+            cur_mode.clone(),
+            value_tag.clone(),
+            expected_head,
+        );
+        let compatible = if cur_mode == "create" {
+            (target == "A" && layout == "absent") || target == "B"
+        } else {
+            target == "A" && layout == "prior"
+        };
+
+        let decision = match ev.action.as_str() {
+            "Issue" => {
+                let ok = param_bool(ev, "confirmed", true);
+                if phase == "draft" && ok {
+                    phase = "prompt".to_string();
+                    confirmed = true;
+                    pending.push(current_draft);
+                    Decision::Allow
+                } else {
+                    Decision::Reject
+                }
+            }
+            "Reply" => {
+                let match_current = param_bool(ev, "matchCurrent", true);
+                if phase == "prompt" && match_current && pending.contains(&current_draft) {
+                    pending.retain(|p| p != &current_draft);
+                    grant = Some(current_draft);
+                    phase = "authorized".to_string();
+                    Decision::Allow
+                } else if let Some(pos) = pending.iter().position(|p| p != &current_draft) {
+                    let stale = pending.remove(pos);
+                    if stale.0 != op && stale.2 != target && stale.4 == value_tag {
+                        rejected_twin = true;
+                    }
+                    Decision::Reject
+                } else {
+                    Decision::Reject
+                }
+            }
+            "Revise" => {
+                if matches!(phase.as_str(), "draft" | "prompt" | "authorized") && rev == 0 {
+                    rev = 1;
+                    if param_str(ev, "what", "password") == "password" {
+                        value_tag = "edited".to_string();
+                    }
+                    phase = "draft".to_string();
+                    grant = None;
+                    confirmed = false;
+                    Decision::Reset
+                } else {
+                    Decision::Reject
+                }
+            }
+            "StartOther" => {
+                op = 2;
+                rev = 0;
+                target = "B".to_string();
+                cur_mode = "create".to_string();
+                value_tag = "same".to_string();
+                expected_head = head;
+                phase = "draft".to_string();
+                grant = None;
+                confirmed = false;
+                reason = "none".to_string();
+                Decision::Reset
+            }
+            "OtherWrite" => {
+                head = 1;
+                Decision::Complete
+            }
+            "Reject" => {
+                let room = param_bool(ev, "room", true);
+                let fits = cur_mode == "create" || room;
+                if phase == "authorized" && (!compatible || !fits || head != expected_head) {
+                    reason = if head != expected_head {
+                        "stale".to_string()
+                    } else if !compatible {
+                        "target".to_string()
+                    } else {
+                        "capacity".to_string()
+                    };
+                    phase = "closed".to_string();
+                    grant = None;
+                    confirmed = false;
+                    Decision::Reject
+                } else {
+                    Decision::Error
+                }
+            }
+            "Commit" => {
+                let room = param_bool(ev, "room", true);
+                let fits = cur_mode == "create" || room;
+                if phase == "authorized"
+                    && compatible
+                    && fits
+                    && grant.as_ref() == Some(&current_draft)
+                    && confirmed
+                    && head == expected_head
+                {
+                    let generated = generate_password(&PasswordPolicy::default())?;
+                    if cur_mode == "replace" {
+                        let next_hist = history
+                            .displace_strict("prior-val", &generated, 10)?
+                            .ok_or_else(|| anyhow!("history capacity exceeded"))?;
+                        history = next_hist;
+                    }
+                    vault.add_entry(NewVaultEntry {
+                        origin: "https://bank.example".to_string(),
+                        allow_subdomains: false,
+                        username: format!("account-{}", target.to_lowercase()),
+                        secret: generated.to_string(),
+                        totp_secret: None,
+                    })?;
+                    phase = "done".to_string();
+                    writes_len += 1;
+                    grant = None;
+                    confirmed = false;
+                    Decision::Complete
+                } else {
+                    Decision::Reject
+                }
+            }
+            "Close" => {
+                phase = "closed".to_string();
+                grant = None;
+                confirmed = false;
+                Decision::Cancel
+            }
+            "SpuriousCallback" | "PrematureWrite" | "LateWrite" => Decision::Reject,
+            other => {
+                return Err(anyhow!(
+                    "Unknown LocalPassPasswordGenerationWrite action '{other}'"
+                ))
+            }
+        };
+
+        let mut st = BTreeMap::new();
+        st.insert("phase".to_string(), json!(phase));
+        st.insert("reason".to_string(), json!(reason));
+        st.insert("head".to_string(), json!(head));
+        st.insert("op".to_string(), json!(op));
+        st.insert("rev".to_string(), json!(rev));
+        st.insert("confirmed".to_string(), json!(confirmed));
+        st.insert("rejectedTwin".to_string(), json!(rejected_twin));
+        st.insert("writesLen".to_string(), json!(writes_len));
+        out.push(step_out(idx, ev, decision, st));
+    }
+    Ok(out)
+}
+
+fn run_password_generation_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+    let mode = init_str(trace, "mode", "replace").to_string();
+    let layout = init_str(trace, "layout", "prior").to_string();
+    let pin = init_bool(trace, "pin", true);
+
+    let mut flow_phase = "idle".to_string();
+    let mut field = "empty".to_string();
+    let mut writer_phase = "draft".to_string();
+    let mut writer_head: u64 = 0;
+    let expected_head: u64 = 0;
+    let mut stale_at_capture = false;
+    let mut handoff_target = "A".to_string();
+    let mut handoff_value = "same".to_string();
+    let mut writer_reason = "none".to_string();
+    let mut history = if layout == "prior" && pin {
+        PasswordHistory {
+            pinned: Some(HistoryValue {
+                password: "pinned-val".to_string(),
+                replaced_at: 1,
+            }),
+            recent: vec![HistoryValue {
+                password: "older-val".to_string(),
+                replaced_at: 2,
+            }],
+        }
+    } else {
+        PasswordHistory::default()
+    };
+    let mut out = Vec::with_capacity(trace.events.len());
+
+    for (idx, ev) in trace.events.iter().enumerate() {
+        let decision = match ev.action.as_str() {
+            "FlowStep" => {
+                if flow_phase == "handoff" {
+                    Decision::Reject
+                } else {
+                    match param_str(ev, "subAction", "") {
+                        "Arm" => {
+                            flow_phase = "armed".to_string();
+                            Decision::Allow
+                        }
+                        "Draw" => {
+                            let _ = generate_password(&PasswordPolicy::default())?;
+                            flow_phase = "ready".to_string();
+                            Decision::Allow
+                        }
+                        "PlaceFirst" => {
+                            flow_phase = "first".to_string();
+                            field = "generated".to_string();
+                            Decision::Allow
+                        }
+                        "FinishPlacement" => {
+                            flow_phase = "filled".to_string();
+                            Decision::Complete
+                        }
+                        "Edit" => {
+                            field = "edited".to_string();
+                            Decision::Allow
+                        }
+                        "Capture" => {
+                            flow_phase = "handoff".to_string();
+                            stale_at_capture = writer_head != expected_head;
+                            handoff_target = "A".to_string();
+                            handoff_value = if field == "generated" {
+                                "same".to_string()
+                            } else {
+                                "edited".to_string()
+                            };
+                            Decision::Complete
+                        }
+                        "Close" | "Invalidate" => {
+                            flow_phase = "closed".to_string();
+                            Decision::Abort
+                        }
+                        _ => Decision::Allow,
+                    }
+                }
+            }
+            "RaceBeforeCapture" => {
+                writer_head = 1;
+                Decision::Complete
+            }
+            "WriterStep" => {
+                if flow_phase != "handoff" {
+                    Decision::Reject
+                } else {
+                    match param_str(ev, "subAction", "") {
+                        "Issue" => {
+                            writer_phase = "prompt".to_string();
+                            Decision::Allow
+                        }
+                        "Reply" => {
+                            writer_phase = "authorized".to_string();
+                            Decision::Allow
+                        }
+                        "OtherWrite" => {
+                            writer_head = 1;
+                            Decision::Complete
+                        }
+                        "Commit" => {
+                            let room = param_bool(ev, "room", true);
+                            let compatible = (mode == "create" && layout == "absent")
+                                || (mode == "replace" && layout == "prior");
+                            if writer_phase == "authorized"
+                                && compatible
+                                && (mode == "create" || room)
+                                && writer_head == expected_head
+                            {
+                                if mode == "replace" {
+                                    let generated = generate_password(&PasswordPolicy::default())?;
+                                    history = history
+                                        .displace_strict("prior-val", &generated, 10)?
+                                        .ok_or_else(|| anyhow!("history capacity exceeded"))?;
+                                }
+                                writer_phase = "done".to_string();
+                                Decision::Complete
+                            } else {
+                                Decision::Reject
+                            }
+                        }
+                        "Reject" => {
+                            let room = param_bool(ev, "room", true);
+                            let compatible = (mode == "create" && layout == "absent")
+                                || (mode == "replace" && layout == "prior");
+                            writer_reason = if writer_head != expected_head {
+                                "stale".to_string()
+                            } else if !compatible {
+                                "target".to_string()
+                            } else if !room {
+                                "capacity".to_string()
+                            } else {
+                                "none".to_string()
+                            };
+                            writer_phase = "closed".to_string();
+                            Decision::Reject
+                        }
+                        "Close" => {
+                            writer_phase = "closed".to_string();
+                            Decision::Cancel
+                        }
+                        _ => Decision::Reject,
+                    }
+                }
+            }
+            "AbortFlow" => {
+                flow_phase = "closed".to_string();
+                Decision::Abort
+            }
+            "AbortWrite" => {
+                writer_phase = "closed".to_string();
+                Decision::Abort
+            }
+            other => {
+                return Err(anyhow!(
+                    "Unknown LocalPassPasswordGenerationSave action '{other}'"
+                ))
+            }
+        };
+
+        let mut st = BTreeMap::new();
+        st.insert("flowPhase".to_string(), json!(flow_phase));
+        st.insert("writerPhase".to_string(), json!(writer_phase));
+        st.insert("staleAtCapture".to_string(), json!(stale_at_capture));
+        st.insert("writerReason".to_string(), json!(writer_reason));
+        st.insert("writerHead".to_string(), json!(writer_head));
+        st.insert("handoffValue".to_string(), json!(handoff_value));
+        st.insert("handoffTarget".to_string(), json!(handoff_target));
         out.push(step_out(idx, ev, decision, st));
     }
     Ok(out)

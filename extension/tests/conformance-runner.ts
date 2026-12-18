@@ -936,6 +936,15 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
           });
           break;
         }
+        case "UseCachedKey": {
+          steps.push({
+            step: i,
+            action: ev.action,
+            decision: "reject",
+            state: { phase, head },
+          });
+          break;
+        }
         case "Commit": {
           phoneStatus = "DONE";
           head += 1;

@@ -935,3 +935,48 @@ test("LP-CI-001 rejects outer-loop-fuzz.yml fabricating PASS for unexecuted chec
   );
 });
 
+test("LP-DOC-001 enforces 1:1 conformance adapter registration for every formal/*.tla model", () => {
+  // Missing adapters/index.mjs
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      fs.rmSync(path.join(root, "formal/conformance/adapters/index.mjs"));
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /Missing formal\/conformance\/adapters\/index\.mjs/.test(v.message)),
+        `Expected missing adapters/index.mjs violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+
+  // Missing adapter for BetaModel + orphan adapter for GhostModel
+  withTempFixture(
+    (root) => {
+      createValidDocModelFixture(root);
+      writeFixtureFile(
+        root,
+        "formal/conformance/adapters/index.mjs",
+        `const ADAPTERS = new Map([
+  ["AlphaModel", { model: "AlphaModel" }],
+  ["GhostModel", { model: "GhostModel" }],
+]);
+export function listSupportedModels() { return Array.from(ADAPTERS.keys()); }
+`
+      );
+    },
+    (root) => {
+      const violations = checkDocAndModelIntegrity(root);
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /BetaModel\.tla.*no registered conformance adapter/.test(v.message)),
+        `Expected missing BetaModel adapter violation, got: ${JSON.stringify(violations)}`
+      );
+      assert.ok(
+        violations.some((v) => v.ruleId === "LP-DOC-001" && /GhostModel.*no matching formal\/GhostModel\.tla/.test(v.message)),
+        `Expected orphan GhostModel adapter violation, got: ${JSON.stringify(violations)}`
+      );
+    }
+  );
+});
+

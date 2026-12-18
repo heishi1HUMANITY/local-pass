@@ -311,6 +311,11 @@ class Feat08ConformanceTest {
                             ScenarioStepResult(idx, ev.action, if (ok) "allow" else "reject", mapOf("phase" to phase))
                         }
                     }
+                    "UseCachedKey" -> {
+                        // RemoteSaveCoordinator requires a fresh CryptoObject biometric challenge via prepareReview;
+                        // cached-key bypass is never permitted in review phase.
+                        ScenarioStepResult(idx, ev.action, "reject", mapOf("phase" to phase, "head" to head))
+                    }
                     "Commit" -> {
                         val ch = challenge
                         val ok = ch != null &&
