@@ -10,6 +10,19 @@ const wasmPkgDir = path.join(rootDir, ".wasm-pkg");
 const wasmBinarySrc = path.join(wasmPkgDir, "localpass_wasm_bg.wasm");
 const isTestMode = process.argv.includes("--test");
 
+function assertBundleIsolation(bundleName, metafile, forbiddenPatterns) {
+  const inputs = Object.keys(metafile?.inputs ?? {}).map((p) => p.replace(/\\/g, "/"));
+  for (const input of inputs) {
+    for (const { pattern, reason } of forbiddenPatterns) {
+      if (pattern.test(input)) {
+        throw new Error(
+          `[LP-ARCH-002] Bundle '${bundleName}' transitively includes forbidden module '${input}': ${reason}`
+        );
+      }
+    }
+  }
+}
+
 async function buildExtension() {
   if (!existsSync(wasmBinarySrc)) {
     throw new Error(
@@ -21,11 +34,12 @@ async function buildExtension() {
   mkdirSync(path.join(distDir, "icons"), { recursive: true });
   mkdirSync(path.join(distDir, "wasm"), { recursive: true });
 
-  await Promise.all([
+  const [bgRes, contentRes, popupRes] = await Promise.all([
     esbuild.build({
       entryPoints: [path.join(rootDir, "src", "background.ts")],
       outfile: path.join(distDir, "background.js"),
       bundle: true,
+      metafile: true,
       format: "esm",
       platform: "browser",
       target: "chrome120",
@@ -35,6 +49,7 @@ async function buildExtension() {
       entryPoints: [path.join(rootDir, "src", "content.ts")],
       outfile: path.join(distDir, "content.js"),
       bundle: true,
+      metafile: true,
       format: "iife",
       platform: "browser",
       target: "chrome120",
@@ -44,11 +59,26 @@ async function buildExtension() {
       entryPoints: [path.join(rootDir, "src", "popup", "popup.ts")],
       outfile: path.join(distDir, "popup.js"),
       bundle: true,
+      metafile: true,
       format: "esm",
       platform: "browser",
       target: "chrome120",
       sourcemap: process.argv.includes("--dev") || process.argv.includes("--test"),
     }),
+  ]);
+
+  assertBundleIsolation("content.js", contentRes.metafile, [
+    { pattern: /(?:^|\/)src\/background(?:[/.-]|$)/, reason: "content must not import background modules" },
+    { pattern: /(?:^|\/)src\/popup(?:[/.-]|$)/, reason: "content must not import popup modules" },
+    { pattern: /(?:^|\/)(?:\.wasm-pkg\/|src\/shared\/(?:wasm-|origin\.|password-generator\.))/, reason: "content must not import WASM or core origin/password-generator modules" },
+  ]);
+  assertBundleIsolation("background.js", bgRes.metafile, [
+    { pattern: /(?:^|\/)src\/content(?:[/.-]|$)/, reason: "background must not import content modules" },
+    { pattern: /(?:^|\/)src\/popup(?:[/.-]|$)/, reason: "background must not import popup modules" },
+  ]);
+  assertBundleIsolation("popup.js", popupRes.metafile, [
+    { pattern: /(?:^|\/)src\/content(?:[/.-]|$)/, reason: "popup must not import content modules" },
+    { pattern: /(?:^|\/)src\/background(?:[/.-]|$)/, reason: "popup must not import background modules" },
   ]);
 
   cpSync(

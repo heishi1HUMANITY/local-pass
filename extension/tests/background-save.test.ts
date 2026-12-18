@@ -647,3 +647,194 @@ test("post-quote opening invalidate sends save_cancel and subsequent prepare awa
   assert.equal(env.ports.length, 2);
   await broker.invalidate(true);
 });
+
+test("SaveBroker rejects unauthorized senders across every command in SAVE_COMMAND_POLICY and wipes candidate passwords", async () => {
+  const { SAVE_COMMAND_POLICY } = await import("../src/background-save.js");
+  const env = environment();
+  const broker = new SaveBroker();
+
+  const popupMessages = [
+    { type: "LOCALPASS_SAVE_PREPARE" as const, phoneId: "phone", mode: "create" as const, account: "" },
+    {
+      type: "LOCALPASS_GEN_PREPARE_AND_FILL" as const,
+      phoneId: "phone",
+      mode: "create" as const,
+      account: "alice",
+      policy: {
+        length: 24,
+        classes: {
+          uppercase: { enabled: true, required: true },
+          lowercase: { enabled: true, required: true },
+          digits: { enabled: true, required: true },
+          punctuation: { enabled: true, required: true },
+        },
+        excluded: [],
+      },
+      targetModeConfirmed: true,
+      recoveryConfirmed: true,
+    },
+    { type: "LOCALPASS_SAVE_VIEW" as const },
+    { type: "LOCALPASS_SAVE_CANCEL" as const },
+    { type: "LOCALPASS_SAVE_DISMISS" as const },
+    { type: "LOCALPASS_SAVE_STATUS" as const },
+  ];
+
+  const contentMessages = [
+    {
+      type: "LOCALPASS_SAVE_CANDIDATE" as const,
+      operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+      username: "alice",
+      password: "top-secret-password",
+      destination: "https://example.com/finish",
+      deadlineMs: Date.now() + 5000,
+    },
+    {
+      type: "LOCALPASS_SAVE_ABORT" as const,
+      operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+    },
+  ];
+
+  const testedTypes = new Set<string>([
+    ...popupMessages.map((m) => m.type),
+    ...contentMessages.map((m) => m.type),
+  ]);
+  assert.deepEqual([...testedTypes].sort(), Object.keys(SAVE_COMMAND_POLICY).sort());
+
+  const badPopupSenders: chrome.runtime.MessageSender[] = [
+    env.content,
+    { id: "other-ext", url: "chrome-extension://extension/popup.html" } as chrome.runtime.MessageSender,
+    { id: "extension", url: "chrome-extension://extension/options.html" } as chrome.runtime.MessageSender,
+    { id: "extension", tab: env.tab, url: "chrome-extension://extension/popup.html" } as chrome.runtime.MessageSender,
+    {} as chrome.runtime.MessageSender,
+  ];
+
+  for (const msg of popupMessages) {
+    for (const sender of badPopupSenders) {
+      const res = await broker.handle(msg, sender) as { ok: boolean };
+      assert.equal(res.ok, false, `${msg.type} must reject unauthorized sender`);
+    }
+  }
+  assert.equal(env.ports.length, 0, "unauthorized popup save commands must never open native ports");
+
+  // Arm a legitimate save first so unauthorized content senders cannot hijack or abort it
+  const armed = await broker.handle(
+    { type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" },
+    env.popup
+  ) as { ok: boolean };
+  assert.equal(armed.ok, true);
+
+  const badContentSenders: chrome.runtime.MessageSender[] = [
+    env.popup,
+    { ...env.content, frameId: 1 } as chrome.runtime.MessageSender,
+    { ...env.content, id: "other-ext" } as chrome.runtime.MessageSender,
+    { id: "extension", frameId: 0, documentId: "doc-1" } as chrome.runtime.MessageSender,
+  ];
+
+  for (const sender of badContentSenders) {
+    const candidatePayload = {
+      type: "LOCALPASS_SAVE_CANDIDATE" as const,
+      operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+      username: "alice",
+      password: "do-not-leak-password",
+      destination: "https://example.com/finish",
+      deadlineMs: Date.now() + 5000,
+    };
+    const candRes = await broker.handle(candidatePayload, sender) as { ok: boolean };
+    assert.equal(candRes.ok, false);
+    assert.equal(candidatePayload.password, "", "unauthorized candidate must still wipe password immediately");
+
+    const abortRes = await broker.handle(
+      { type: "LOCALPASS_SAVE_ABORT", operationId: "AAAAAAAAAAAAAAAAAAAAAA" },
+      sender
+    ) as { ok: boolean };
+    assert.equal(abortRes.ok, false);
+  }
+
+  // Legitimate arm must still be intact and never received save_password
+  assert.equal(env.ports[0]?.commands.some((c) => c.cmd === "save_password"), false);
+  await broker.invalidate(true);
+});
+
+test("serializePersistedReceipt enforces exact 3-field key set and SaveBroker persists only { phoneId, operationId, status }", async () => {
+  const {
+    PERSISTED_RECEIPT_KEYS,
+    SAVE_RECEIPT_STORAGE_KEY,
+    serializePersistedReceipt,
+  } = await import("../src/background-save.js");
+  const { ensureWasmReady } = await import("../src/shared/wasm-runtime.js");
+  await ensureWasmReady();
+
+  const valid = serializePersistedReceipt({
+    phoneId: "phone-1",
+    operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+    status: "PENDING",
+  });
+  assert.deepEqual(Object.keys(valid).sort(), [...PERSISTED_RECEIPT_KEYS].sort());
+  assert.equal(Object.isFrozen(valid), true);
+
+  // Extra fields (including secrets or internal flags) must throw deterministically
+  const extraFieldCases: unknown[] = [
+    { phoneId: "phone-1", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "PENDING", password: "leak" },
+    { phoneId: "phone-1", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "PENDING", username: "alice" },
+    { phoneId: "phone-1", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "PENDING", origin: "https://example.com" },
+    { phoneId: "phone-1", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "PENDING", cancelRequested: false },
+    { phoneId: "phone-1", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "PENDING", [Symbol("extra")]: "leak" },
+    { phoneId: "phone-1", operationId: "AAAAAAAAAAAAAAAAAAAAAA" },
+    null,
+    ["phone-1", "AAAAAAAAAAAAAAAAAAAAAA", "PENDING"],
+    { phoneId: "", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "PENDING" },
+    { phoneId: "phone\n1", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "PENDING" },
+    { phoneId: "phone-1", operationId: "not-valid-op", status: "PENDING" },
+    { phoneId: "phone-1", operationId: "AAAAAAAAAAAAAAAAAAAAAA", status: "BOGUS" },
+  ];
+  for (const bad of extraFieldCases) {
+    assert.throws(
+      () => serializePersistedReceipt(bad as Parameters<typeof serializePersistedReceipt>[0]),
+      /Persisted save receipt/,
+      `Expected serializePersistedReceipt to reject ${String(bad)}`
+    );
+  }
+
+  // End-to-end SaveBroker session storage writes must carry strictly the 3 receipt keys
+  const env = environment();
+  const sessionWrites: Array<Record<string, unknown>> = [];
+  const store: Record<string, unknown> = {};
+  (env.api as Record<string, unknown>).storage = {
+    session: {
+      get: async (key: string) => (key in store ? { [key]: store[key] } : {}),
+      set: async (items: Record<string, unknown>) => {
+        sessionWrites.push(items);
+        Object.assign(store, items);
+      },
+      remove: async (key: string) => {
+        delete store[key];
+      },
+    },
+  };
+
+  const broker = new SaveBroker();
+  await broker.handle({ type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone-1", mode: "create", account: "" }, env.popup);
+  await broker.handle(
+    {
+      type: "LOCALPASS_SAVE_CANDIDATE",
+      operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+      username: "alice",
+      password: "very-secret-password",
+      destination: "https://example.com/finish",
+      deadlineMs: Date.now() + 5000,
+    },
+    env.content
+  );
+  await broker.handle({ type: "LOCALPASS_SAVE_CANCEL" }, env.popup);
+
+  assert.ok(sessionWrites.length >= 2, "expected initial UNKNOWN and updated status session writes");
+  for (const write of sessionWrites) {
+    assert.deepEqual(Object.keys(write), [SAVE_RECEIPT_STORAGE_KEY]);
+    const payload = write[SAVE_RECEIPT_STORAGE_KEY] as Record<string, unknown>;
+    assert.deepEqual(Object.keys(payload).sort(), ["operationId", "phoneId", "status"]);
+    assert.equal(Object.prototype.hasOwnProperty.call(payload, "password"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(payload, "username"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(payload, "cancelRequested"), false);
+  }
+});
+

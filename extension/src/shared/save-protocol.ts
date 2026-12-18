@@ -1,5 +1,19 @@
 import type { SaveMode, SaveStatus } from "./generated/native-protocol.js";
-import type { PasswordPolicy } from "./password-generator.js";
+
+export type PasswordClassId = "uppercase" | "lowercase" | "digits" | "punctuation";
+
+export interface PasswordClassPolicy {
+  enabled: boolean;
+  required: boolean;
+}
+
+export type PasswordPolicyClasses = Record<PasswordClassId, PasswordClassPolicy>;
+
+export interface PasswordPolicy {
+  length: number;
+  classes: PasswordPolicyClasses;
+  excluded: string[];
+}
 
 export {
   type SaveControlData,

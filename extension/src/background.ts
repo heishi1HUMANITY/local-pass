@@ -1,7 +1,12 @@
 import { LocalhostRegistrationController, LOCALHOST_SCRIPT_ID, LOCALHOST_REGISTRATION } from "./background-localhost.js";
-import { SaveBroker } from "./background-save.js";
+import { SAVE_COMMAND_POLICY, SaveBroker } from "./background-save.js";
 import type { SaveMessage } from "./shared/save-protocol.js";
 import { BackgroundController } from "./background-core.js";
+import {
+  toMessageSenderInfo,
+  verifyContentChromeSender,
+  verifyPopupChromeSender,
+} from "./background-sender.js";
 import { ensureWasmReady } from "./shared/wasm-runtime.js";
 import type {
   BackgroundRequest,
@@ -186,10 +191,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   const type = (message as { type: string }).type;
-  if (type === "LOCALPASS_SAVE_PREPARE" || type === "LOCALPASS_GEN_PREPARE_AND_FILL" ||
-      type === "LOCALPASS_SAVE_CANDIDATE" ||
-      type === "LOCALPASS_SAVE_CANCEL" || type === "LOCALPASS_SAVE_STATUS" || type === "LOCALPASS_SAVE_DISMISS" ||
-      type === "LOCALPASS_SAVE_VIEW" || type === "LOCALPASS_SAVE_ABORT") {
+  if (Object.prototype.hasOwnProperty.call(SAVE_COMMAND_POLICY, type)) {
     void ensureWasmReady()
       .then(() => saveBroker.handle(message as SaveMessage, sender))
       .then(sendResponse)
@@ -197,9 +199,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   const req = message as BackgroundRequest;
-  const verifiedPopup = sender.id === chrome.runtime.id && sender.tab === undefined &&
-    sender.url === chrome.runtime.getURL("popup.html");
-  if (req.type === "LOCALPASS_SET_PREFERENCES" && verifiedPopup) {
+  const verifiedPopup = verifyPopupChromeSender(sender);
+  if (req.type === "LOCALPASS_SET_PREFERENCES" && verifiedPopup !== null) {
     void localhostRegistration.setEnabled(req.allowDevLocalhost === true).then((ok) => {
       sendResponse(ok ? { ok: true, data: { allowDevLocalhost: req.allowDevLocalhost === true } }
         : { ok: false, errorCode: "LOCALHOST_REGISTRATION_FAILED", error: "Could not update localhost access." });
@@ -213,34 +214,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   void ensureWasmReady()
     .then(async () => {
       if (req.type === "LOCALPASS_ADMIT_LOCALHOST") {
-        if (sender.id !== chrome.runtime.id || !sender.tab || typeof sender.tab.id !== "number" ||
-            !Number.isInteger(sender.frameId) || (sender.frameId ?? -1) < 0) {
+        if (verifyContentChromeSender(sender) === null) {
           return { ok: false, errorCode: "FORBIDDEN_SENDER", error: "Localhost admission requires a content sender." };
         }
         const enabled = await localhostRegistration.reconcileLocalhostRegistration("admission");
         if (!enabled) return { ok: false, errorCode: "LOCALHOST_DISABLED", error: "Localhost access is disabled." };
       }
       const statusEpoch = localhostRegistration.currentEpoch();
-      const response = await controller.handleMessage(req, {
-        id: sender.id,
-        isPopupContext:
-          sender.id === chrome.runtime.id &&
-          sender.tab === undefined &&
-          sender.url === chrome.runtime.getURL("popup.html"),
-        tab: sender.tab
-          ? {
-              id: sender.tab.id,
-              url: sender.tab.url,
-              active: sender.tab.active,
-              windowId: sender.tab.windowId,
-            }
-          : undefined,
-        frameId: sender.frameId,
-        documentId: sender.documentId,
-        origin: sender.origin,
-        url: sender.url,
-      }, req.type === "LOCALPASS_ADMIT_LOCALHOST" ? true : undefined);
-      if (verifiedPopup && (req.type === "LOCALPASS_GET_PREFERENCES" || req.type === "LOCALPASS_GET_STATUS")) {
+      const response = await controller.handleMessage(
+        req,
+        toMessageSenderInfo(sender),
+        req.type === "LOCALPASS_ADMIT_LOCALHOST" ? true : undefined
+      );
+      if (verifiedPopup !== null && (req.type === "LOCALPASS_GET_PREFERENCES" || req.type === "LOCALPASS_GET_STATUS")) {
         const data = response.data as { allowDevLocalhost?: unknown; allow_dev_localhost?: unknown } | undefined;
         const enabled = response.ok && (req.type === "LOCALPASS_GET_STATUS"
           ? data?.allow_dev_localhost === true : data?.allowDevLocalhost === true);

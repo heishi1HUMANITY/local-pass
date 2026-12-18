@@ -111,6 +111,7 @@ test("extension source code never references navigator.clipboard or chrome.stora
   for (const rel of [
     "src/background.ts",
     "src/background-core.ts",
+    "src/background-sender.ts",
     "src/content.ts",
     "src/content-core.ts",
     "src/popup/popup.ts",
@@ -803,3 +804,97 @@ test("stale status cannot cross a localhost preference epoch", async () => {
   assert.equal(registered, true);
   assert.equal(manager.isAdmissionAllowed(), true);
 });
+
+test("BackgroundController rejects unauthorized senders across every privileged command in BACKGROUND_COMMAND_POLICY", async () => {
+  const { BACKGROUND_COMMAND_POLICY } = await import("../src/background-core.js");
+  const nativeCalls: NativeCommand[] = [];
+  const controller = new BackgroundController({
+    extensionId: "ext-trusted",
+    sendNativeMessage: async <T>(_hostName: string, msg: NativeCommand) => {
+      nativeCalls.push(msg);
+      return { ok: true, cmd: msg.cmd, data: {} as T, error: null };
+    },
+    queryActiveTab: async () => ({ id: 42, url: "https://example.com/login" }),
+    getTab: async (tabId: number) => ({ id: tabId, url: "https://example.com/login" }),
+    sendTabMessage: async () => ({ ok: true, filledFields: 1 }),
+  });
+
+  const popupRequests = [
+    { type: "LOCALPASS_GET_PREFERENCES" as const },
+    { type: "LOCALPASS_SET_PREFERENCES" as const, allowDevLocalhost: true },
+    { type: "LOCALPASS_GET_ACTIVE_TAB_INFO" as const },
+    { type: "LOCALPASS_GET_STATUS" as const },
+    { type: "LOCALPASS_START_PAIR" as const, pcName: "pc" },
+    { type: "LOCALPASS_WAIT_PAIR" as const },
+    { type: "LOCALPASS_GET_PAIR_STATUS" as const },
+    { type: "LOCALPASS_CONFIRM_PAIR" as const, sessionId: "s1", confirmed: true },
+    { type: "LOCALPASS_LIST_DEVICES" as const },
+    { type: "LOCALPASS_REMOVE_DEVICE" as const, phoneId: "phone-1" },
+    { type: "LOCALPASS_FILL_ACTIVE_TAB" as const, action: "login" as const },
+  ];
+
+  const contentRequests = [
+    { type: "LOCALPASS_REQUEST_FILL" as const, action: "login" as const },
+    { type: "LOCALPASS_ADMIT_LOCALHOST" as const },
+  ];
+
+  // Confirm test covers every single declared command in BACKGROUND_COMMAND_POLICY
+  const testedTypes = new Set<string>([
+    ...popupRequests.map((r) => r.type),
+    ...contentRequests.map((r) => r.type),
+    "LOCALPASS_CANCEL_FILL",
+  ]);
+  assert.deepEqual([...testedTypes].sort(), Object.keys(BACKGROUND_COMMAND_POLICY).sort());
+
+  const badPopupSenders = [
+    { id: "ext-trusted", isPopupContext: false, tab: { id: 10, url: "https://example.com" }, frameId: 0 },
+    { id: "ext-trusted", isPopupContext: false },
+    { id: "ext-trusted", isPopupContext: true, tab: { id: 10, url: "https://example.com" } },
+    { id: "ext-foreign", isPopupContext: true },
+  ];
+
+  for (const req of popupRequests) {
+    for (const sender of badPopupSenders) {
+      const res = await controller.handleMessage(req, sender);
+      assert.equal(res.ok, false, `${req.type} must reject unauthorized sender ${JSON.stringify(sender)}`);
+      assert.equal(res.errorCode, "FORBIDDEN_SENDER", `${req.type} must return FORBIDDEN_SENDER`);
+    }
+  }
+
+  const badContentSenders = [
+    { id: "ext-trusted", isPopupContext: true },
+    { id: "ext-trusted", isPopupContext: false },
+    { id: "ext-foreign", isPopupContext: false, tab: { id: 10, url: "https://example.com" }, frameId: 0 },
+    { id: "ext-trusted", isPopupContext: true, tab: { id: 10, url: "https://example.com" }, frameId: 0 },
+  ];
+
+  for (const req of contentRequests) {
+    for (const sender of badContentSenders) {
+      const res = await controller.handleMessage(req, sender);
+      assert.equal(res.ok, false, `${req.type} must reject unauthorized sender ${JSON.stringify(sender)}`);
+      assert.equal(res.errorCode, "FORBIDDEN_SENDER", `${req.type} must return FORBIDDEN_SENDER`);
+    }
+  }
+
+  // LOCALPASS_CANCEL_FILL must reject empty, foreign-extension, and forged-hybrid senders
+  for (const sender of [
+    { id: "ext-trusted", isPopupContext: false },
+    { id: "ext-foreign", isPopupContext: true },
+    { id: "ext-foreign", isPopupContext: false, tab: { id: 10, url: "https://example.com" }, frameId: 0 },
+    { id: "ext-trusted", isPopupContext: true, tab: { id: 10, url: "https://example.com" }, frameId: 0 },
+  ]) {
+    const res = await controller.handleMessage({ type: "LOCALPASS_CANCEL_FILL" }, sender);
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "FORBIDDEN_SENDER");
+  }
+
+  // Unknown message type fails closed with UNKNOWN_MESSAGE even from a verified popup sender
+  const unknown = await controller.handleMessage(
+    { type: "LOCALPASS_UNKNOWN_CMD" } as unknown as Parameters<BackgroundController["handleMessage"]>[0],
+    { id: "ext-trusted", isPopupContext: true }
+  );
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.errorCode, "UNKNOWN_MESSAGE");
+  assert.equal(nativeCalls.length, 0, "unauthorized dispatch must never reach native messaging");
+});
+

@@ -4,6 +4,12 @@ import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
 import { NATIVE_HOST_NAME } from "./shared/protocol.js";
 import { ensureWasmReady, getWasmBindings, isWasmReady } from "./shared/wasm-runtime.js";
 import {
+  verifyPopupChromeSender,
+  verifyTopFrameContentChromeSender,
+  type VerifiedPopupSender,
+  type VerifiedTopFrameContentSender,
+} from "./background-sender.js";
+import {
   utf8Length,
   type GenDisarmMessage,
   type GenFillAck,
@@ -23,10 +29,23 @@ type Arm = { tabId: number; windowId: number; documentId: string; origin: string
   handoff: boolean; receiving: boolean; expectedDestination: string | null;
   navigationUrl: string | null; navigationTimer: TimerHandle | null; isGeneration: boolean };
 type Receipt = { phoneId: string; operationId: string; status: SaveStatus; cancelRequested: boolean };
-type PersistedReceipt = { phoneId: string; operationId: string; status: SaveStatus };
+export type PersistedReceipt = { readonly phoneId: string; readonly operationId: string; readonly status: SaveStatus };
 
 export const SAVE_CANCEL_ACK_TIMEOUT_MS = 2000;
 export const SAVE_RECEIPT_STORAGE_KEY = "localpass_save_receipt_v1";
+export const PERSISTED_RECEIPT_KEYS = Object.freeze(["phoneId", "operationId", "status"] as const);
+const PERSISTED_RECEIPT_KEY_SET: ReadonlySet<string> = new Set(PERSISTED_RECEIPT_KEYS);
+
+export const SAVE_COMMAND_POLICY: Readonly<Record<SaveMessage["type"], "popup" | "content-top-frame">> = Object.freeze({
+  LOCALPASS_SAVE_PREPARE: "popup",
+  LOCALPASS_GEN_PREPARE_AND_FILL: "popup",
+  LOCALPASS_SAVE_VIEW: "popup",
+  LOCALPASS_SAVE_CANCEL: "popup",
+  LOCALPASS_SAVE_DISMISS: "popup",
+  LOCALPASS_SAVE_STATUS: "popup",
+  LOCALPASS_SAVE_CANDIDATE: "content-top-frame",
+  LOCALPASS_SAVE_ABORT: "content-top-frame",
+});
 
 type SessionStorageArea = {
   get(keys: string): Promise<Record<string, unknown>>;
@@ -38,26 +57,58 @@ function isTerminalSaveStatus(status: SaveStatus): boolean {
   return status === "DONE" || status === "NOT_SAVED";
 }
 
-function parsePersistedReceipt(raw: unknown): Receipt | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const keys = Object.keys(raw);
-  if (keys.length !== 3 || !keys.every((k) => k === "phoneId" || k === "operationId" || k === "status")) {
-    return null;
+function assertExactReceiptKeySet(value: unknown): asserts value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Persisted save receipt must be a plain object.");
   }
-  const obj = raw as Record<string, unknown>;
-  const phoneId = obj.phoneId;
-  const operationId = obj.operationId;
-  const status = obj.status;
+  const ownNames = Object.getOwnPropertyNames(value);
+  const ownSymbols = Object.getOwnPropertySymbols(value);
+  if (
+    ownSymbols.length !== 0 ||
+    ownNames.length !== PERSISTED_RECEIPT_KEYS.length ||
+    !ownNames.every((key) => PERSISTED_RECEIPT_KEY_SET.has(key))
+  ) {
+    throw new Error(
+      `Persisted save receipt must contain strictly { ${PERSISTED_RECEIPT_KEYS.join(", ")} }.`
+    );
+  }
+}
+
+export function serializePersistedReceipt(candidate: PersistedReceipt): Readonly<PersistedReceipt> {
+  assertExactReceiptKeySet(candidate);
+  const phoneId = candidate.phoneId;
+  const operationId = candidate.operationId;
+  const status = candidate.status;
   if (typeof phoneId !== "string" || phoneId.length === 0 || phoneId.length > 256 || /[\u0000-\u001f\u007f]/.test(phoneId)) {
-    return null;
+    throw new Error("Persisted save receipt has an invalid phoneId.");
   }
   if (typeof operationId !== "string" || !getWasmBindings().validate_save_operation_id(operationId)) {
-    return null;
+    throw new Error("Persisted save receipt has an invalid operationId.");
   }
   if (!validStatus(status)) {
+    throw new Error("Persisted save receipt has an invalid status.");
+  }
+  const serialized: PersistedReceipt = Object.freeze({
+    phoneId,
+    operationId,
+    status,
+  });
+  assertExactReceiptKeySet(serialized);
+  return serialized;
+}
+
+function parsePersistedReceipt(raw: unknown): Receipt | null {
+  try {
+    const validated = serializePersistedReceipt(raw as PersistedReceipt);
+    return {
+      phoneId: validated.phoneId,
+      operationId: validated.operationId,
+      status: validated.status,
+      cancelRequested: false,
+    };
+  } catch {
     return null;
   }
-  return { phoneId, operationId, status, cancelRequested: false };
 }
 
 const portCancelInFlight = new WeakMap<chrome.runtime.Port, Promise<void>>();
@@ -239,16 +290,20 @@ export class SaveBroker {
     return hydration;
   }
 
+  private persistReceipt(epoch: number, receipt: Receipt): Promise<void> {
+    const persisted = serializePersistedReceipt({
+      phoneId: receipt.phoneId,
+      operationId: receipt.operationId,
+      status: receipt.status,
+    });
+    return this.enqueueStorageWrite(epoch, (s) => s.set({ [SAVE_RECEIPT_STORAGE_KEY]: persisted }));
+  }
+
   private setReceipt(receipt: Receipt): Promise<void> {
     const epoch = ++this.receiptEpoch;
     this.receiptHydrated = true;
     this.receipt = receipt;
-    const persisted: PersistedReceipt = {
-      phoneId: receipt.phoneId,
-      operationId: receipt.operationId,
-      status: receipt.status,
-    };
-    return this.enqueueStorageWrite(epoch, (s) => s.set({ [SAVE_RECEIPT_STORAGE_KEY]: persisted }));
+    return this.persistReceipt(epoch, receipt);
   }
 
   private updateReceiptStatus(receipt: Receipt, nextStatus: SaveStatus): Promise<void> {
@@ -259,12 +314,7 @@ export class SaveBroker {
     if (receipt.status === nextStatus) return Promise.resolve();
     receipt.status = nextStatus;
     const epoch = ++this.receiptEpoch;
-    const persisted: PersistedReceipt = {
-      phoneId: receipt.phoneId,
-      operationId: receipt.operationId,
-      status: receipt.status,
-    };
-    return this.enqueueStorageWrite(epoch, (s) => s.set({ [SAVE_RECEIPT_STORAGE_KEY]: persisted }));
+    return this.persistReceipt(epoch, receipt);
   }
 
   private clearReceipt(): Promise<void> {
@@ -275,23 +325,58 @@ export class SaveBroker {
   }
 
   async handle(message: SaveMessage, sender: chrome.runtime.MessageSender): Promise<object> {
-    const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL("popup.html");
-    if (message.type === "LOCALPASS_SAVE_CANDIDATE") return this.candidate(message, sender);
-    if (message.type === "LOCALPASS_SAVE_ABORT") {
-      const arm = this.arm;
-      if (arm && sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id === arm.tabId &&
-          sender.documentId === arm.documentId && message.operationId === arm.operationId) {
-        await this.invalidate(true); return { ok: true };
-      }
-      return { ok: false };
+    if (!Object.prototype.hasOwnProperty.call(SAVE_COMMAND_POLICY, message.type)) {
+      return { ok: false, error: "Save unavailable." };
     }
-    if (!popup) return { ok: false, error: "Save unavailable." };
+    const policy = SAVE_COMMAND_POLICY[message.type];
+    if (policy === "content-top-frame") {
+      if (message.type === "LOCALPASS_SAVE_CANDIDATE") {
+        let secret = message.password;
+        message.password = "";
+        const verifiedContent = verifyTopFrameContentChromeSender(sender);
+        if (!verifiedContent) {
+          secret = "";
+          return { ok: false, error: "Save unavailable." };
+        }
+        return this.candidate(message, secret, verifiedContent);
+      }
+      if (message.type === "LOCALPASS_SAVE_ABORT") {
+        const verifiedContent = verifyTopFrameContentChromeSender(sender);
+        if (!verifiedContent) {
+          return { ok: false };
+        }
+        return this.handleContentAbort(message.operationId, verifiedContent);
+      }
+      return { ok: false, error: "Save unavailable." };
+    }
+
+    const verifiedPopup = verifyPopupChromeSender(sender);
+    if (!verifiedPopup) return { ok: false, error: "Save unavailable." };
+    return this.dispatchPopupSaveCommand(message, verifiedPopup);
+  }
+
+  private async handleContentAbort(
+    operationId: string,
+    sender: VerifiedTopFrameContentSender
+  ): Promise<object> {
+    const arm = this.arm;
+    if (arm && sender.tab.id === arm.tabId && sender.documentId === arm.documentId && operationId === arm.operationId) {
+      await this.invalidate(true);
+      return { ok: true };
+    }
+    return { ok: false };
+  }
+
+  private async dispatchPopupSaveCommand(
+    message: SaveMessage,
+    _verifiedPopup: VerifiedPopupSender
+  ): Promise<object> {
     if (!this.receiptHydrated) {
       if (this.getSessionStorage()) await this.ensureReceiptHydrated();
       else this.receiptHydrated = true;
     }
-    if (message.type === "LOCALPASS_SAVE_PREPARE") return this.prepare(message.phoneId, message.mode, message.account);
-    if (message.type === "LOCALPASS_GEN_PREPARE_AND_FILL") return this.prepareAndFill(message);
+    if (message.type === "LOCALPASS_SAVE_PREPARE") return this.prepare(message.phoneId, message.mode, message.account, _verifiedPopup);
+    if (message.type === "LOCALPASS_GEN_PREPARE_AND_FILL") return this.prepareAndFill(message, _verifiedPopup);
     if (message.type === "LOCALPASS_SAVE_VIEW") {
       if (this.arm && !this.arm.handoff) {
         if (this.genBinding?.operationId === this.arm.operationId && this.genBinding.state === "FILLED") {
@@ -310,10 +395,10 @@ export class SaveBroker {
       this.genOutcome = null;
       return { ok: true };
     }
-    return this.status();
+    return this.status(_verifiedPopup);
   }
 
-  private async prepare(phoneId: string, mode: SaveMode, account: string): Promise<object> {
+  private async prepare(phoneId: string, mode: SaveMode, account: string, _verifiedPopup: VerifiedPopupSender): Promise<object> {
     if (this.arm || this.openingToken || this.receipt || this.genBinding || typeof phoneId !== "string" || !phoneId || typeof account !== "string" || (mode !== "create" && mode !== "replace") ||
         (mode === "replace" ? !validAccount(account) : account !== "")) return { ok: false, error: "Save unavailable." };
     this.genOutcome = null;
@@ -409,7 +494,10 @@ export class SaveBroker {
     }
   }
 
-  private async prepareAndFill(message: GenPrepareAndFillMessage): Promise<object> {
+  private async prepareAndFill(
+    message: GenPrepareAndFillMessage,
+    _verifiedPopup: VerifiedPopupSender
+  ): Promise<object> {
     if (this.arm || this.openingToken || this.receipt || this.genBinding) {
       return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save or generation is already active." };
     }
@@ -667,12 +755,15 @@ export class SaveBroker {
     }
   }
 
-  private async candidate(message: SaveCandidate, sender: chrome.runtime.MessageSender): Promise<object> {
+  private async candidate(
+    message: SaveCandidate,
+    initialSecret: string,
+    sender: VerifiedTopFrameContentSender
+  ): Promise<object> {
     const arm = this.arm;
     const gen = this.genBinding;
-    let secret = message.password;
-    message.password = "";
-    if (!arm || sender.id !== chrome.runtime.id || sender.frameId !== 0 || sender.tab?.id !== arm.tabId ||
+    let secret = initialSecret;
+    if (!arm || sender.tab.id !== arm.tabId ||
         sender.documentId !== arm.documentId || canonicalOriginField(sender.origin) !== arm.origin ||
         canonicalHttpsOrigin(sender.url) !== arm.origin || message.operationId !== arm.operationId) {
       secret = "";
@@ -867,7 +958,7 @@ export class SaveBroker {
       return reply.ok && validStatus(reply.data?.status) ? reply.data.status : "UNKNOWN";
     } catch { return "UNKNOWN"; } finally { try { port.disconnect(); } catch { /* closed */ } }
   }
-  private async status(): Promise<object> {
+  private async status(_verifiedPopup: VerifiedPopupSender): Promise<object> {
     const arm = this.arm;
     if (arm && !arm.handoff) {
       if (this.genBinding?.operationId === arm.operationId && this.genBinding.state === "FILLED") {
