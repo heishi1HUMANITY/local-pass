@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -38,6 +43,18 @@ jobs:
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.sha }}" \
             --github-output "$GITHUB_OUTPUT"
+      - name: Enforce Two-Surface Spec & TCB Boundary Gate (LP-FORMAL-001)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
+        run: |
+          node scripts/check-spec-change-gate.mjs \
+            --event "${{ github.event_name }}" \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.sha }}" \
+            --labels-env PR_LABELS_JSON \
+            --step-summary "$GITHUB_STEP_SUMMARY"
       - run: node scripts/guardrails.mjs
       - run: node --test scripts/guardrails.test.mjs
       - run: node --test scripts/pentest-installer.test.mjs
