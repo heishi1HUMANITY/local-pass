@@ -6,7 +6,22 @@ import androidx.compose.runtime.setValue
 import com.localpass.app.VaultUnlockSession
 import com.localpass.app.conformance.RuntimeTransition
 import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.crypto.BackupVaultSnapshot
+import com.localpass.app.vault.BackupMergeConflictKind
+import com.localpass.app.vault.BackupMergePlan
+import com.localpass.app.vault.BackupMergeResolution
 import kotlinx.coroutines.launch
+
+internal class PendingBackupMerge(
+    val snapshot: BackupVaultSnapshot,
+    val plan: BackupMergePlan,
+    val expectedGeneration: Long,
+    val expectedUnlockEpoch: Long
+) {
+    override fun toString(): String =
+        "PendingBackupMerge(add=${plan.addCount}, unchanged=${plan.unchangedCount}, " +
+            "conflicts=${plan.conflicts.size}, expectedGeneration=$expectedGeneration, expectedUnlockEpoch=$expectedUnlockEpoch)"
+}
 
 internal class BackupDraft(private val session: VaultUnlockSession?) {
     var generatedRecoveryKeyDisplay by mutableStateOf<String?>(null)
@@ -14,6 +29,58 @@ internal class BackupDraft(private val session: VaultUnlockSession?) {
     var importRecoveryKeyInput by mutableStateOf("")
     var importPassphrase by mutableStateOf("")
     var mergeEntries by mutableStateOf(false)
+    var pendingMerge by mutableStateOf<PendingBackupMerge?>(null)
+        private set
+    var pendingMergeDecisions by mutableStateOf<Map<String, BackupMergeResolution>>(emptyMap())
+
+    fun stagePendingMerge(currentSession: VaultUnlockSession?, pending: PendingBackupMerge): Boolean {
+        if (!belongsTo(currentSession)) {
+            clearPendingMerge()
+            return false
+        }
+        pendingMerge = pending
+        pendingMergeDecisions = pending.plan.conflicts.associate { it.conflictId to BackupMergeResolution.KEEP_LOCAL }
+        return true
+    }
+
+    fun setMergeResolution(conflictId: String, resolution: BackupMergeResolution) {
+        val current = pendingMerge ?: return
+        val conflict = current.plan.conflicts.firstOrNull { it.conflictId == conflictId } ?: return
+        val next = pendingMergeDecisions.toMutableMap()
+        if (resolution == BackupMergeResolution.KEEP_BOTH &&
+            conflict.kind != BackupMergeConflictKind.SAME_ORIGIN_USERNAME
+        ) {
+            return
+        }
+        if (resolution == BackupMergeResolution.REPLACE_LOCAL) {
+            // Enforce mutual exclusion when multiple conflicts target the same localEntryId.
+            for (other in current.plan.conflicts) {
+                if (other.conflictId != conflictId &&
+                    other.localEntryId == conflict.localEntryId &&
+                    next[other.conflictId] == BackupMergeResolution.REPLACE_LOCAL
+                ) {
+                    next[other.conflictId] = BackupMergeResolution.KEEP_LOCAL
+                }
+            }
+        }
+        next[conflictId] = resolution
+        pendingMergeDecisions = next
+    }
+
+    fun setAllMergeResolutions(resolution: BackupMergeResolution) {
+        val current = pendingMerge ?: return
+        if (resolution == BackupMergeResolution.REPLACE_LOCAL) {
+            val uniqueTargets = current.plan.conflicts.map { it.localEntryId }.toSet()
+            if (uniqueTargets.size != current.plan.conflicts.size) return
+        }
+        if (resolution == BackupMergeResolution.KEEP_BOTH) return
+        pendingMergeDecisions = current.plan.conflicts.associate { it.conflictId to resolution }
+    }
+
+    fun clearPendingMerge() {
+        pendingMerge = null
+        pendingMergeDecisions = emptyMap()
+    }
 
     fun belongsTo(currentSession: VaultUnlockSession?): Boolean =
         session != null && session === currentSession
@@ -31,6 +98,7 @@ internal class BackupDraft(private val session: VaultUnlockSession?) {
         importRecoveryKeyInput = ""
         importPassphrase = ""
         mergeEntries = false
+        clearPendingMerge()
     }
 }
 

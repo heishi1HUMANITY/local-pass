@@ -428,21 +428,41 @@ class VaultRepository internal constructor(
     }
 
     @Synchronized
-    fun importSnapshot(snapshot: BackupVaultSnapshot, merge: Boolean = false, expectedGeneration: Long, expectedUnlockEpoch: Long? = null): Int {
+    fun planMergeSnapshot(
+        snapshot: BackupVaultSnapshot,
+        expectedGeneration: Long,
+        expectedUnlockEpoch: Long? = null
+    ): BackupMergePlan {
+        if (expectedUnlockEpoch != null) check(activeUnlockEpoch == expectedUnlockEpoch) { "Vault unlock session expired" }
+        checkGeneration(expectedGeneration)
+        val dek = unlockedDek ?: error("Vault must be unlocked to plan backup merge")
+        return VaultBackupMerge.plan(storage, dek, unlockedEntries, snapshot)
+    }
+
+    @Synchronized
+    fun importSnapshot(
+        snapshot: BackupVaultSnapshot,
+        merge: Boolean = false,
+        expectedGeneration: Long,
+        expectedUnlockEpoch: Long? = null,
+        mergeResolutions: Map<String, BackupMergeDecision> = emptyMap(),
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+    ): Int {
         if (expectedUnlockEpoch != null) check(activeUnlockEpoch == expectedUnlockEpoch) { "Vault unlock session expired" }
         checkGeneration(expectedGeneration)
         val dek = unlockedDek ?: error("Vault must be unlocked to import backup")
-        val imported = VaultBackupCodec.encrypt(storage, dek, snapshot)
-        val updated = if (merge) {
-            val entries = unlockedEntries.associateByTo(linkedMapOf()) { it.metadata.entryId }
-            entries.putAll(imported)
-            entries.values.toList()
-        } else imported.values.toList()
+        val (updated, count) = if (merge) {
+            val result = VaultBackupMerge.apply(storage, dek, unlockedEntries, snapshot, mergeResolutions, nowEpochSec)
+            result.entries to result.changedCount
+        } else {
+            val imported = VaultBackupCodec.encrypt(storage, dek, snapshot)
+            imported.values.toList() to imported.size
+        }
         persistEntries(dek, updated)
         RuntimeTransitionBus.emitTo(transitionObserver) {
-            RuntimeTransition.BackupRestoreCommitted(imported.size, merge)
+            RuntimeTransition.BackupRestoreCommitted(count, merge)
         }
-        return imported.size
+        return count
     }
 
     /**

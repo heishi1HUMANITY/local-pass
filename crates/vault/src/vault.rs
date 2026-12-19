@@ -303,6 +303,339 @@ impl Drop for Vault {
     }
 }
 
+/// Classification of a conflicting incoming LPBK backup entry (`spec/protocol.md` §7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeConflictKind {
+    OriginDivergence,
+    SameId,
+    SameOriginUsername,
+}
+
+/// User-selected resolution for a single LPBK merge conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeResolution {
+    KeepLocal,
+    ReplaceLocal,
+    KeepBoth,
+}
+
+/// Explicit resolution decision including confirmation flags required for replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeDecision {
+    pub resolution: MergeResolution,
+    pub confirmed: bool,
+    pub origin_rebind_confirmed: bool,
+}
+
+impl MergeDecision {
+    pub fn keep_local() -> Self {
+        Self {
+            resolution: MergeResolution::KeepLocal,
+            confirmed: false,
+            origin_rebind_confirmed: false,
+        }
+    }
+
+    pub fn replace_local(confirmed: bool, origin_rebind_confirmed: bool) -> Self {
+        Self {
+            resolution: MergeResolution::ReplaceLocal,
+            confirmed,
+            origin_rebind_confirmed,
+        }
+    }
+
+    pub fn keep_both() -> Self {
+        Self {
+            resolution: MergeResolution::KeepBoth,
+            confirmed: false,
+            origin_rebind_confirmed: false,
+        }
+    }
+}
+
+/// Non-secret metadata describing a single LPBK merge conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeConflict {
+    pub conflict_id: String,
+    pub kind: MergeConflictKind,
+    pub local_entry_id: String,
+    pub backup_entry_id: String,
+    pub local_origin: String,
+    pub backup_origin: String,
+    pub local_username: String,
+    pub backup_username: String,
+    pub local_updated_at: u64,
+    pub backup_updated_at: u64,
+    pub local_has_history: bool,
+    pub username_changed: bool,
+}
+
+/// Pre-commit summary of a deterministic LPBK merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePlan {
+    pub add_count: usize,
+    pub unchanged_count: usize,
+    pub conflicts: Vec<MergeConflict>,
+}
+
+/// Summary returned after committing a deterministic LPBK merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeCommitSummary {
+    pub added: usize,
+    pub replaced: usize,
+    pub kept_local: usize,
+    pub kept_both: usize,
+    pub unchanged: usize,
+}
+
+/// Rejects ISO control characters and Unicode Bidi override code points in usernames.
+pub fn has_forbidden_username_codepoint(username: &str) -> bool {
+    username.chars().any(|ch| {
+        let code = ch as u32;
+        ch.is_control()
+            || code == 0x061C
+            || code == 0x200E
+            || code == 0x200F
+            || (0x202A..=0x202E).contains(&code)
+            || (0x2066..=0x2069).contains(&code)
+    })
+}
+
+fn validate_and_canonicalize_snapshot(
+    snapshot: &VaultSnapshot,
+) -> Result<Vec<VaultEntry>, VaultError> {
+    if snapshot.v != VAULT_FORMAT_VERSION {
+        return Err(VaultError::InvalidBackupFormat(format!(
+            "unsupported backup snapshot version {}",
+            snapshot.v
+        )));
+    }
+    let max_ts = i64::MAX as u64;
+    if snapshot.created_at > max_ts {
+        return Err(VaultError::InvalidBackupFormat(
+            "backup snapshot timestamp exceeds i64::MAX".into(),
+        ));
+    }
+    let validator = OriginValidator::new(true);
+    let mut validated = Vec::with_capacity(snapshot.entries.len());
+    let mut ids = std::collections::HashSet::new();
+    for entry in &snapshot.entries {
+        if entry.entry_id.is_empty()
+            || entry.entry_id.chars().count() > 128
+            || entry.entry_id.chars().any(char::is_control)
+            || !ids.insert(&entry.entry_id)
+        {
+            return Err(VaultError::InvalidBackupFormat(
+                "invalid or duplicate vault entry ID".into(),
+            ));
+        }
+        if entry.created_at > max_ts || entry.updated_at > max_ts {
+            return Err(VaultError::InvalidBackupFormat(
+                "backup entry timestamp exceeds i64::MAX".into(),
+            ));
+        }
+        if entry.username.trim().is_empty() || has_forbidden_username_codepoint(&entry.username) {
+            return Err(VaultError::InvalidBackupFormat(
+                "invalid or unsafe backup username".into(),
+            ));
+        }
+        if entry.secret.is_empty() {
+            return Err(VaultError::InvalidBackupFormat(
+                "backup entry secret must not be empty".into(),
+            ));
+        }
+        if let Some(secret) = &entry.totp_secret {
+            crate::totp::decode_totp_secret(secret)?;
+        }
+        let canon = validator.canonicalize(&entry.origin)?;
+        let mut cloned = VaultEntry::from(entry);
+        cloned.origin = canon.canonical;
+        validated.push(cloned);
+    }
+    Ok(validated)
+}
+
+struct ClassifiedEntry {
+    backup: VaultEntry,
+    outcome: ClassifiedOutcome,
+}
+
+enum ClassifiedOutcome {
+    AddNew,
+    Unchanged,
+    Conflict(MergeConflict),
+}
+
+fn classify_merge(
+    local_entries: &[VaultEntry],
+    backup_entries: Vec<VaultEntry>,
+) -> (MergePlan, Vec<ClassifiedEntry>) {
+    let mut add_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut conflicts = Vec::new();
+    let mut classified = Vec::with_capacity(backup_entries.len());
+
+    let local_by_id: std::collections::HashMap<&str, &VaultEntry> = local_entries
+        .iter()
+        .map(|e| (e.entry_id.as_str(), e))
+        .collect();
+
+    for backup in backup_entries {
+        if let Some(local) = local_by_id.get(backup.entry_id.as_str()) {
+            if local.origin != backup.origin {
+                let conflict = MergeConflict {
+                    conflict_id: backup.entry_id.clone(),
+                    kind: MergeConflictKind::OriginDivergence,
+                    local_entry_id: local.entry_id.clone(),
+                    backup_entry_id: backup.entry_id.clone(),
+                    local_origin: local.origin.clone(),
+                    backup_origin: backup.origin.clone(),
+                    local_username: local.username.clone(),
+                    backup_username: backup.username.clone(),
+                    local_updated_at: local.updated_at,
+                    backup_updated_at: backup.updated_at,
+                    local_has_history: !local.password_history.is_empty(),
+                    username_changed: local.username != backup.username,
+                };
+                conflicts.push(conflict.clone());
+                classified.push(ClassifiedEntry {
+                    backup,
+                    outcome: ClassifiedOutcome::Conflict(conflict),
+                });
+            } else if local.allow_subdomains == backup.allow_subdomains
+                && local.username == backup.username
+                && local.secret == backup.secret
+                && local.totp_secret == backup.totp_secret
+            {
+                unchanged_count += 1;
+                classified.push(ClassifiedEntry {
+                    backup,
+                    outcome: ClassifiedOutcome::Unchanged,
+                });
+            } else {
+                let conflict = MergeConflict {
+                    conflict_id: backup.entry_id.clone(),
+                    kind: MergeConflictKind::SameId,
+                    local_entry_id: local.entry_id.clone(),
+                    backup_entry_id: backup.entry_id.clone(),
+                    local_origin: local.origin.clone(),
+                    backup_origin: backup.origin.clone(),
+                    local_username: local.username.clone(),
+                    backup_username: backup.username.clone(),
+                    local_updated_at: local.updated_at,
+                    backup_updated_at: backup.updated_at,
+                    local_has_history: !local.password_history.is_empty(),
+                    username_changed: local.username != backup.username,
+                };
+                conflicts.push(conflict.clone());
+                classified.push(ClassifiedEntry {
+                    backup,
+                    outcome: ClassifiedOutcome::Conflict(conflict),
+                });
+            }
+            continue;
+        }
+
+        let matching_origin_user: Vec<&VaultEntry> = local_entries
+            .iter()
+            .filter(|e| e.origin == backup.origin && e.username == backup.username)
+            .collect();
+
+        if matching_origin_user.is_empty() {
+            add_count += 1;
+            classified.push(ClassifiedEntry {
+                backup,
+                outcome: ClassifiedOutcome::AddNew,
+            });
+            continue;
+        }
+
+        let exact_match = matching_origin_user.iter().any(|local| {
+            local.allow_subdomains == backup.allow_subdomains
+                && local.secret == backup.secret
+                && local.totp_secret == backup.totp_secret
+        });
+        if exact_match {
+            unchanged_count += 1;
+            classified.push(ClassifiedEntry {
+                backup,
+                outcome: ClassifiedOutcome::Unchanged,
+            });
+            continue;
+        }
+
+        let best = matching_origin_user
+            .into_iter()
+            .min_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.entry_id.as_bytes().cmp(b.entry_id.as_bytes()))
+            })
+            .expect("non-empty matching_origin_user");
+
+        let conflict = MergeConflict {
+            conflict_id: backup.entry_id.clone(),
+            kind: MergeConflictKind::SameOriginUsername,
+            local_entry_id: best.entry_id.clone(),
+            backup_entry_id: backup.entry_id.clone(),
+            local_origin: best.origin.clone(),
+            backup_origin: backup.origin.clone(),
+            local_username: best.username.clone(),
+            backup_username: backup.username.clone(),
+            local_updated_at: best.updated_at,
+            backup_updated_at: backup.updated_at,
+            local_has_history: !best.password_history.is_empty(),
+            username_changed: false,
+        };
+        conflicts.push(conflict.clone());
+        classified.push(ClassifiedEntry {
+            backup,
+            outcome: ClassifiedOutcome::Conflict(conflict),
+        });
+    }
+
+    conflicts.sort_by(|a, b| {
+        a.backup_entry_id
+            .as_bytes()
+            .cmp(b.backup_entry_id.as_bytes())
+            .then_with(|| a.backup_origin.as_bytes().cmp(b.backup_origin.as_bytes()))
+            .then_with(|| {
+                a.backup_username
+                    .as_bytes()
+                    .cmp(b.backup_username.as_bytes())
+            })
+    });
+
+    (
+        MergePlan {
+            add_count,
+            unchanged_count,
+            conflicts,
+        },
+        classified,
+    )
+}
+
+fn resolve_replacement_history(
+    local: &VaultEntry,
+    backup: &VaultEntry,
+    kind: MergeConflictKind,
+    now_epoch_sec: u64,
+) -> PasswordHistory {
+    if kind == MergeConflictKind::OriginDivergence || local.username != backup.username {
+        return PasswordHistory::default();
+    }
+    if local.secret == backup.secret {
+        return local.password_history.clone();
+    }
+    local
+        .password_history
+        .displace_strict(&local.secret, &backup.secret, now_epoch_sec)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| local.password_history.clone())
+}
+
 impl Vault {
     /// Initializes a brand-new vault at `path`, generates a 256-bit DEK, wraps it via `wrapper`,
     /// writes the zero-knowledge encrypted file to disk, and returns the unlocked `Vault`.
@@ -677,6 +1010,164 @@ impl Vault {
         })
     }
 
+    /// Plans a deterministic LPBK merge without modifying the vault (`spec/protocol.md` §7.3).
+    pub fn plan_merge_snapshot(&self, snapshot: &VaultSnapshot) -> Result<MergePlan, VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        let validated = validate_and_canonicalize_snapshot(snapshot)?;
+        let (plan, _) = classify_merge(&self.entries, validated);
+        Ok(plan)
+    }
+
+    /// Commits a deterministic LPBK merge using explicit conflict decisions (`spec/protocol.md` §7.3).
+    ///
+    /// Conflicts omitted from `decisions` always default to `MergeResolution::KeepLocal`.
+    pub fn merge_snapshot(
+        &mut self,
+        snapshot: VaultSnapshot,
+        decisions: &std::collections::BTreeMap<String, MergeDecision>,
+        now_epoch_sec: u64,
+    ) -> Result<MergeCommitSummary, VaultError> {
+        if !self.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        if now_epoch_sec > i64::MAX as u64 {
+            return Err(VaultError::InvalidBackupFormat(
+                "now_epoch_sec exceeds i64::MAX".into(),
+            ));
+        }
+        let validated = validate_and_canonicalize_snapshot(&snapshot)?;
+        let (plan, classified) = classify_merge(&self.entries, validated);
+
+        let conflict_map: std::collections::HashMap<&str, &MergeConflict> = plan
+            .conflicts
+            .iter()
+            .map(|c| (c.conflict_id.as_str(), c))
+            .collect();
+
+        let mut replace_targets = std::collections::HashSet::new();
+        for (conflict_id, decision) in decisions {
+            let conflict = conflict_map.get(conflict_id.as_str()).ok_or_else(|| {
+                VaultError::InvalidBackupFormat(format!(
+                    "unknown merge conflict ID '{conflict_id}'"
+                ))
+            })?;
+            match decision.resolution {
+                MergeResolution::KeepLocal => {}
+                MergeResolution::KeepBoth => {
+                    if conflict.kind != MergeConflictKind::SameOriginUsername {
+                        return Err(VaultError::InvalidBackupFormat(format!(
+                            "KEEP_BOTH is not allowed for conflict kind {:?} ('{conflict_id}')",
+                            conflict.kind
+                        )));
+                    }
+                }
+                MergeResolution::ReplaceLocal => {
+                    if !decision.confirmed {
+                        return Err(VaultError::InvalidBackupFormat(format!(
+                            "REPLACE_LOCAL requires explicit confirmation for '{conflict_id}'"
+                        )));
+                    }
+                    if conflict.kind == MergeConflictKind::OriginDivergence
+                        && !decision.origin_rebind_confirmed
+                    {
+                        return Err(VaultError::InvalidBackupFormat(format!(
+                            "ORIGIN_DIVERGENCE REPLACE_LOCAL requires origin_rebind_confirmed for '{conflict_id}'"
+                        )));
+                    }
+                    if !replace_targets.insert(conflict.local_entry_id.as_str()) {
+                        return Err(VaultError::InvalidBackupFormat(format!(
+                            "multiple REPLACE_LOCAL decisions target local entry '{}'",
+                            conflict.local_entry_id
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut next_entries = self.entries.clone();
+        let mut added = 0usize;
+        let mut replaced = 0usize;
+        let mut kept_local = 0usize;
+        let mut kept_both = 0usize;
+        let mut unchanged = 0usize;
+
+        for item in classified {
+            match item.outcome {
+                ClassifiedOutcome::AddNew => {
+                    next_entries.push(item.backup);
+                    added += 1;
+                }
+                ClassifiedOutcome::Unchanged => {
+                    unchanged += 1;
+                }
+                ClassifiedOutcome::Conflict(conflict) => {
+                    let decision = decisions
+                        .get(&conflict.conflict_id)
+                        .copied()
+                        .unwrap_or_else(MergeDecision::keep_local);
+                    match decision.resolution {
+                        MergeResolution::KeepLocal => {
+                            kept_local += 1;
+                        }
+                        MergeResolution::KeepBoth => {
+                            next_entries.push(item.backup);
+                            kept_both += 1;
+                        }
+                        MergeResolution::ReplaceLocal => {
+                            let target = next_entries
+                                .iter_mut()
+                                .find(|e| e.entry_id == conflict.local_entry_id)
+                                .ok_or_else(|| {
+                                    VaultError::InvalidBackupFormat(
+                                        "target local entry disappeared during merge".into(),
+                                    )
+                                })?;
+                            let history = resolve_replacement_history(
+                                target,
+                                &item.backup,
+                                conflict.kind,
+                                now_epoch_sec,
+                            );
+                            let (origin, created_at) = match conflict.kind {
+                                MergeConflictKind::OriginDivergence => {
+                                    (item.backup.origin.clone(), item.backup.created_at)
+                                }
+                                MergeConflictKind::SameId
+                                | MergeConflictKind::SameOriginUsername => {
+                                    (target.origin.clone(), target.created_at)
+                                }
+                            };
+                            let updated = VaultEntry {
+                                entry_id: target.entry_id.clone(),
+                                origin,
+                                allow_subdomains: item.backup.allow_subdomains,
+                                username: item.backup.username.clone(),
+                                secret: item.backup.secret.clone(),
+                                totp_secret: item.backup.totp_secret.clone(),
+                                password_history: history,
+                                created_at,
+                                updated_at: item.backup.updated_at,
+                            };
+                            *target = updated;
+                            replaced += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.commit_entries(next_entries)?;
+        Ok(MergeCommitSummary {
+            added,
+            replaced,
+            kept_local,
+            kept_both,
+            unchanged,
+        })
+    }
+
     /// Imports entries from a restored `VaultSnapshot`, canonicalizing origins and persisting.
     pub fn restore_snapshot(&mut self, snapshot: VaultSnapshot) -> Result<(), VaultError> {
         #[cfg(feature = "conformance-trace")]
@@ -972,5 +1463,331 @@ mod tests {
             recent: Vec::new(),
         };
         assert!(vault.upsert_entry(entry).is_err());
+    }
+
+    fn make_backup_entry(
+        entry_id: &str,
+        origin: &str,
+        username: &str,
+        secret: &str,
+        created_at: u64,
+        updated_at: u64,
+    ) -> BackupVaultEntry {
+        BackupVaultEntry {
+            entry_id: entry_id.to_string(),
+            origin: origin.to_string(),
+            allow_subdomains: false,
+            username: username.to_string(),
+            secret: secret.to_string(),
+            totp_secret: None,
+            created_at,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn merge_snapshot_preserves_local_newer_entry_and_history_by_default() {
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+        let mut vault = Vault::in_memory(&wrapper).unwrap();
+        let mut local = VaultEntry {
+            entry_id: "id-1".to_string(),
+            origin: "https://bank.example".to_string(),
+            allow_subdomains: false,
+            username: "alice".to_string(),
+            secret: "new-pw".to_string(),
+            totp_secret: None,
+            password_history: PasswordHistory::default()
+                .displace_strict("old-pw", "new-pw", 100)
+                .unwrap()
+                .unwrap(),
+            created_at: 10,
+            updated_at: 200,
+        };
+        vault.upsert_entry(local.clone()).unwrap();
+
+        let snap = VaultSnapshot {
+            v: 1,
+            created_at: 150,
+            entries: vec![
+                make_backup_entry("id-1", "https://bank.example", "alice", "older-pw", 10, 50),
+                make_backup_entry("id-2", "https://shop.example", "bob", "shop-pw", 20, 30),
+            ],
+        };
+        let plan = vault.plan_merge_snapshot(&snap).unwrap();
+        assert_eq!(plan.add_count, 1);
+        assert_eq!(plan.unchanged_count, 0);
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].kind, MergeConflictKind::SameId);
+        assert!(plan.conflicts[0].local_has_history);
+
+        let summary = vault
+            .merge_snapshot(snap, &std::collections::BTreeMap::new(), 300)
+            .unwrap();
+        assert_eq!(summary.added, 1);
+        assert_eq!(summary.kept_local, 1);
+        assert_eq!(summary.replaced, 0);
+
+        local = vault.get_entry("id-1").unwrap().unwrap();
+        assert_eq!(local.secret, "new-pw");
+        assert_eq!(local.updated_at, 200);
+        assert_eq!(
+            local.password_history.pinned.as_ref().unwrap().password,
+            "old-pw"
+        );
+        assert!(vault.get_entry("id-2").unwrap().is_some());
+    }
+
+    #[test]
+    fn merge_same_id_username_change_clears_history_while_same_username_preserves() {
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+        let mut vault = Vault::in_memory(&wrapper).unwrap();
+        let hist = PasswordHistory::default()
+            .displace_strict("acct-a-old", "acct-a-now", 100)
+            .unwrap()
+            .unwrap();
+        vault
+            .upsert_entry(VaultEntry {
+                entry_id: "id-same".to_string(),
+                origin: "https://svc.example".to_string(),
+                allow_subdomains: false,
+                username: "alice".to_string(),
+                secret: "acct-a-now".to_string(),
+                totp_secret: None,
+                password_history: hist.clone(),
+                created_at: 10,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        // Same username: preserve & displace history
+        let same_user_snap = VaultSnapshot {
+            v: 1,
+            created_at: 200,
+            entries: vec![make_backup_entry(
+                "id-same",
+                "https://svc.example",
+                "alice",
+                "acct-a-backup",
+                10,
+                200,
+            )],
+        };
+        let mut decisions = std::collections::BTreeMap::new();
+        decisions.insert(
+            "id-same".to_string(),
+            MergeDecision::replace_local(true, false),
+        );
+        vault
+            .merge_snapshot(same_user_snap, &decisions, 250)
+            .unwrap();
+        let after_same = vault.get_entry("id-same").unwrap().unwrap();
+        assert_eq!(after_same.secret, "acct-a-backup");
+        assert_eq!(
+            after_same
+                .password_history
+                .pinned
+                .as_ref()
+                .unwrap()
+                .password,
+            "acct-a-old"
+        );
+        assert_eq!(after_same.password_history.recent[0].password, "acct-a-now");
+
+        // Username changed: clear history so Account A passwords never leak onto Account B
+        let diff_user_snap = VaultSnapshot {
+            v: 1,
+            created_at: 300,
+            entries: vec![make_backup_entry(
+                "id-same",
+                "https://svc.example",
+                "bob",
+                "acct-b-pw",
+                10,
+                300,
+            )],
+        };
+        let plan = vault.plan_merge_snapshot(&diff_user_snap).unwrap();
+        assert!(plan.conflicts[0].username_changed);
+        vault
+            .merge_snapshot(diff_user_snap, &decisions, 350)
+            .unwrap();
+        let after_diff = vault.get_entry("id-same").unwrap().unwrap();
+        assert_eq!(after_diff.username, "bob");
+        assert_eq!(after_diff.secret, "acct-b-pw");
+        assert!(after_diff.password_history.is_empty());
+    }
+
+    #[test]
+    fn merge_origin_divergence_enforces_rebind_confirmation_and_clears_history() {
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+        let mut vault = Vault::in_memory(&wrapper).unwrap();
+        vault
+            .upsert_entry(VaultEntry {
+                entry_id: "id-div".to_string(),
+                origin: "https://old.example".to_string(),
+                allow_subdomains: false,
+                username: "alice".to_string(),
+                secret: "old-secret".to_string(),
+                totp_secret: None,
+                password_history: PasswordHistory::default()
+                    .displace_strict("older", "old-secret", 50)
+                    .unwrap()
+                    .unwrap(),
+                created_at: 10,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        let snap = VaultSnapshot {
+            v: 1,
+            created_at: 200,
+            entries: vec![make_backup_entry(
+                "id-div",
+                "https://new.example",
+                "alice",
+                "new-secret",
+                20,
+                200,
+            )],
+        };
+
+        // Missing origin_rebind_confirmed -> rejected
+        let mut bad = std::collections::BTreeMap::new();
+        bad.insert(
+            "id-div".to_string(),
+            MergeDecision::replace_local(true, false),
+        );
+        assert!(vault.merge_snapshot(snap.clone(), &bad, 210).is_err());
+
+        // KEEP_BOTH disallowed for ORIGIN_DIVERGENCE
+        let mut bad_both = std::collections::BTreeMap::new();
+        bad_both.insert("id-div".to_string(), MergeDecision::keep_both());
+        assert!(vault.merge_snapshot(snap.clone(), &bad_both, 210).is_err());
+
+        // Explicit confirmation succeeds, updates origin/created_at, clears history
+        let mut ok = std::collections::BTreeMap::new();
+        ok.insert(
+            "id-div".to_string(),
+            MergeDecision::replace_local(true, true),
+        );
+        vault.merge_snapshot(snap, &ok, 210).unwrap();
+        let updated = vault.get_entry("id-div").unwrap().unwrap();
+        assert_eq!(updated.origin, "https://new.example");
+        assert_eq!(updated.created_at, 20);
+        assert_eq!(updated.updated_at, 200);
+        assert!(updated.password_history.is_empty());
+    }
+
+    #[test]
+    fn merge_same_origin_username_rejects_double_replace_and_supports_keep_both() {
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+        let mut vault = Vault::in_memory(&wrapper).unwrap();
+        vault
+            .upsert_entry(VaultEntry {
+                entry_id: "local-1".to_string(),
+                origin: "https://app.example".to_string(),
+                allow_subdomains: false,
+                username: "alice".to_string(),
+                secret: "local-pw".to_string(),
+                totp_secret: None,
+                password_history: PasswordHistory::default(),
+                created_at: 10,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        let snap = VaultSnapshot {
+            v: 1,
+            created_at: 200,
+            entries: vec![
+                make_backup_entry("bak-1", "https://app.example", "alice", "pw-a", 15, 150),
+                make_backup_entry("bak-2", "https://app.example", "alice", "pw-b", 16, 160),
+            ],
+        };
+
+        // Two REPLACE_LOCAL targeting the same local_entry_id -> fail closed
+        let mut double_replace = std::collections::BTreeMap::new();
+        double_replace.insert(
+            "bak-1".to_string(),
+            MergeDecision::replace_local(true, false),
+        );
+        double_replace.insert(
+            "bak-2".to_string(),
+            MergeDecision::replace_local(true, false),
+        );
+        assert!(vault
+            .merge_snapshot(snap.clone(), &double_replace, 210)
+            .is_err());
+
+        // KEEP_BOTH adds backup entry while preserving local entry
+        let mut decisions = std::collections::BTreeMap::new();
+        decisions.insert("bak-1".to_string(), MergeDecision::keep_both());
+        decisions.insert("bak-2".to_string(), MergeDecision::keep_local());
+        let summary = vault.merge_snapshot(snap, &decisions, 210).unwrap();
+        assert_eq!(summary.kept_both, 1);
+        assert_eq!(summary.kept_local, 1);
+        assert_eq!(vault.list_entries().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn merge_validation_rejects_overflow_timestamps_bidi_username_and_empty_secret() {
+        let wrapper = LocalSoftwareKeyWrapper::generate();
+        let vault = Vault::in_memory(&wrapper).unwrap();
+
+        let bad_ts = VaultSnapshot {
+            v: 1,
+            created_at: 1,
+            entries: vec![make_backup_entry(
+                "id-1",
+                "https://a.example",
+                "alice",
+                "pw",
+                1,
+                (i64::MAX as u64) + 1,
+            )],
+        };
+        assert!(vault.plan_merge_snapshot(&bad_ts).is_err());
+
+        let bad_bidi = VaultSnapshot {
+            v: 1,
+            created_at: 1,
+            entries: vec![make_backup_entry(
+                "id-1",
+                "https://a.example",
+                "alice\u{202E}evil",
+                "pw",
+                1,
+                2,
+            )],
+        };
+        assert!(vault.plan_merge_snapshot(&bad_bidi).is_err());
+
+        let bad_blank = VaultSnapshot {
+            v: 1,
+            created_at: 1,
+            entries: vec![make_backup_entry(
+                "id-1",
+                "https://a.example",
+                "   ",
+                "pw",
+                1,
+                2,
+            )],
+        };
+        assert!(vault.plan_merge_snapshot(&bad_blank).is_err());
+
+        let bad_secret = VaultSnapshot {
+            v: 1,
+            created_at: 1,
+            entries: vec![make_backup_entry(
+                "id-1",
+                "https://a.example",
+                "alice",
+                "",
+                1,
+                2,
+            )],
+        };
+        assert!(vault.plan_merge_snapshot(&bad_secret).is_err());
     }
 }

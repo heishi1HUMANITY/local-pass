@@ -133,6 +133,49 @@ class BackupDraftTest {
         assertEquals("", draft.importRecoveryKeyInput)
         assertEquals("", draft.importPassphrase)
         assertFalse(draft.mergeEntries)
+        assertNull(draft.pendingMerge)
+        assertTrue(draft.pendingMergeDecisions.isEmpty())
+    }
+
+    @Test
+    fun pendingMergeRejectsStaleSessionAndClearsOnLock() {
+        val session = VaultUnlockSession()
+        val otherSession = VaultUnlockSession()
+        val draft = BackupDraft(session)
+        val snap = com.localpass.app.crypto.BackupVaultSnapshot(version = 1, createdAt = 10L, entries = emptyList())
+        val conflict = com.localpass.app.vault.BackupMergeConflict(
+            conflictId = "c-1",
+            kind = com.localpass.app.vault.BackupMergeConflictKind.SAME_ID,
+            localEntryId = "c-1",
+            backupEntryId = "c-1",
+            localOrigin = "https://bank.example",
+            backupOrigin = "https://bank.example",
+            localUsername = "alice",
+            backupUsername = "alice",
+            localUpdatedAt = 200L,
+            backupUpdatedAt = 100L,
+            localHasHistory = true,
+            localHasNativeAppBinding = true,
+            usernameChanged = false
+        )
+        val pending = PendingBackupMerge(
+            snapshot = snap,
+            plan = com.localpass.app.vault.BackupMergePlan(0, 0, listOf(conflict)),
+            expectedGeneration = 3L,
+            expectedUnlockEpoch = 1L
+        )
+        assertFalse(draft.stagePendingMerge(null, pending))
+        assertNull(draft.pendingMerge)
+        assertFalse(draft.stagePendingMerge(otherSession, pending))
+        assertNull(draft.pendingMerge)
+        assertTrue(draft.stagePendingMerge(session, pending))
+        assertEquals(
+            com.localpass.app.vault.BackupMergeResolution.KEEP_LOCAL,
+            draft.pendingMergeDecisions["c-1"]
+        )
+        draft.clearIfSessionEnded(null)
+        assertNull(draft.pendingMerge)
+        assertTrue(draft.pendingMergeDecisions.isEmpty())
     }
 
     @Test

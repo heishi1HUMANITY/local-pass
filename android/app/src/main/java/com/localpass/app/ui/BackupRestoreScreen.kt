@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -54,6 +55,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.localpass.app.vault.BackupMergeConflictKind
+import com.localpass.app.vault.BackupMergeDecision
+import com.localpass.app.vault.BackupMergeResolution
 import com.localpass.app.vault.VaultRepository
 
 internal enum class BackupSubpage { HUB, EXPORT, RESTORE }
@@ -77,7 +81,9 @@ internal fun BackupRestoreScreen(
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     clipboardController: RecoveryKeyClipboardController? = null,
     onExportBackupBytesWithEpoch: (suspend (ByteArray, String?, Long?) -> ByteArray)? = null,
-    onImportBackupBytesWithEpoch: (suspend (ByteArray, ByteArray, String?, Boolean, Long, Long?) -> Int)? = null
+    onImportBackupBytesWithEpoch: (suspend (ByteArray, ByteArray, String?, Boolean, Long, Long?) -> Int)? = null,
+    onPrepareBackupMergeWithEpoch: (suspend (ByteArray, ByteArray, String?, Long, Long?) -> PendingBackupMerge)? = null,
+    onCommitBackupMergeWithEpoch: (suspend (PendingBackupMerge, Map<String, BackupMergeDecision>) -> Int)? = null
 ) {
     val strings = LocalAppStrings.current
     val colors = MaterialTheme.colorScheme
@@ -95,6 +101,8 @@ internal fun BackupRestoreScreen(
     var backupInProgress by remember(session) { mutableStateOf(false) }
     var pendingPicker by remember { mutableStateOf<PendingBackupPicker?>(null) }
     var subpage by remember(session) { mutableStateOf(initialSubpage) }
+    var showMergeConfirmDialog by remember(session) { mutableStateOf(false) }
+    var originRebindChecked by remember(session) { mutableStateOf(false) }
     val currentPickerActive = pendingPicker?.canComplete(draft, session) == true
     val controlsEnabled = !backupInProgress && !currentPickerActive
 
@@ -104,6 +112,8 @@ internal fun BackupRestoreScreen(
                 activeBackupJob?.cancel()
                 activeBackupJob = null
                 backupInProgress = false
+                showMergeConfirmDialog = false
+                originRebindChecked = false
                 effectiveClipboardController.clearNow()
                 draft.clearIfSessionEnded(state.unlockSession)
             }
@@ -180,6 +190,46 @@ internal fun BackupRestoreScreen(
         }
     }
 
+    fun commitPendingMerge(pending: PendingBackupMerge) {
+        val commitFn = onCommitBackupMergeWithEpoch ?: return
+        val decisions = pending.plan.conflicts.associate { conflict ->
+            val selected = draft.pendingMergeDecisions[conflict.conflictId] ?: BackupMergeResolution.KEEP_LOCAL
+            val decision = when (selected) {
+                BackupMergeResolution.KEEP_LOCAL -> BackupMergeDecision.keepLocal()
+                BackupMergeResolution.KEEP_BOTH -> BackupMergeDecision.keepBoth()
+                BackupMergeResolution.REPLACE_LOCAL -> BackupMergeDecision.replaceLocal(
+                    confirmed = true,
+                    originRebindConfirmed = conflict.kind == BackupMergeConflictKind.ORIGIN_DIVERGENCE && originRebindChecked
+                )
+            }
+            conflict.conflictId to decision
+        }
+        showMergeConfirmDialog = false
+        originRebindChecked = false
+        backupInProgress = true
+        activeBackupJob = coroutineScope.launch {
+            try {
+                val count = withContext(ioDispatcher) {
+                    commitFn(pending, decisions)
+                }
+                draft.clearPendingMerge()
+                if (sessionIsCurrent()) onStatusMessage("Restored $count entries from encrypted backup.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e is IllegalStateException) {
+                    draft.clearPendingMerge()
+                }
+                if (sessionIsCurrent() || e is VaultRepository.UncertainVaultWriteException) {
+                    onStatusMessage("Backup restore failed: ${e.message}")
+                }
+            } finally {
+                backupInProgress = false
+                activeBackupJob = null
+            }
+        }
+    }
+
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -192,20 +242,34 @@ internal fun BackupRestoreScreen(
         val expectedGen = picker.expectedGeneration
         val capturedSession = session ?: return@rememberLauncherForActivityResult
         val capturedEpoch = capturedSession.epoch
+        val prepareMergeFn = if (merge) onPrepareBackupMergeWithEpoch else null
         backupInProgress = true
         activeBackupJob = coroutineScope.launch {
             try {
-                val count = withContext(ioDispatcher) {
-                    val rawKey = BackupCrypto.decodeRecoveryKey(keyInput)
-                    try {
-                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                            ?: error("Unable to read backup file")
-                        currentCoroutineContext().ensureActive()
-                        onImportBackupBytesWithEpoch?.invoke(bytes, rawKey, passphrase, merge, expectedGen, capturedEpoch)
-                            ?: onImportBackupBytes(bytes, rawKey, passphrase, merge, expectedGen)
-                    } finally { rawKey.zeroize() }
+                if (prepareMergeFn != null) {
+                    val staged = withContext(ioDispatcher) {
+                        val rawKey = BackupCrypto.decodeRecoveryKey(keyInput)
+                        try {
+                            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                ?: error("Unable to read backup file")
+                            currentCoroutineContext().ensureActive()
+                            prepareMergeFn(bytes, rawKey, passphrase, expectedGen, capturedEpoch)
+                        } finally { rawKey.zeroize() }
+                    }
+                    draft.stagePendingMerge(vault.value.unlockSession, staged)
+                } else {
+                    val count = withContext(ioDispatcher) {
+                        val rawKey = BackupCrypto.decodeRecoveryKey(keyInput)
+                        try {
+                            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                ?: error("Unable to read backup file")
+                            currentCoroutineContext().ensureActive()
+                            onImportBackupBytesWithEpoch?.invoke(bytes, rawKey, passphrase, merge, expectedGen, capturedEpoch)
+                                ?: onImportBackupBytes(bytes, rawKey, passphrase, merge, expectedGen)
+                        } finally { rawKey.zeroize() }
+                    }
+                    if (sessionIsCurrent()) onStatusMessage("Restored $count entries from encrypted backup.")
                 }
-                if (sessionIsCurrent()) onStatusMessage("Restored $count entries from encrypted backup.")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (sessionIsCurrent() || e is VaultRepository.UncertainVaultWriteException)
@@ -250,7 +314,14 @@ internal fun BackupRestoreScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                BackButtonRow(onBack = { if (!backupInProgress) subpage = BackupSubpage.HUB })
+                BackButtonRow(onBack = {
+                    if (!backupInProgress) {
+                        draft.clearPendingMerge()
+                        showMergeConfirmDialog = false
+                        originRebindChecked = false
+                        subpage = BackupSubpage.HUB
+                    }
+                })
                 if (statusMessage != null) StatusNote(statusMessage)
                 Text(strings.exportBackupCardTitle, style = MaterialTheme.typography.headlineSmall)
 
@@ -333,7 +404,14 @@ internal fun BackupRestoreScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                BackButtonRow(onBack = { if (!backupInProgress) subpage = BackupSubpage.HUB })
+                BackButtonRow(onBack = {
+                    if (!backupInProgress) {
+                        draft.clearPendingMerge()
+                        showMergeConfirmDialog = false
+                        originRebindChecked = false
+                        subpage = BackupSubpage.HUB
+                    }
+                })
                 if (statusMessage != null) StatusNote(statusMessage)
                 Text(strings.restoreBackupCardTitle, style = MaterialTheme.typography.headlineSmall)
 
@@ -364,7 +442,17 @@ internal fun BackupRestoreScreen(
                     LocalPassSegmentedControl(
                         options = listOf(strings.restoreMerge, strings.restoreReplace),
                         selectedIndex = if (draft.mergeEntries) 0 else 1,
-                        onSelect = { idx -> if (controlsEnabled && sessionIsCurrent()) draft.mergeEntries = (idx == 0) },
+                        onSelect = { idx ->
+                            if (controlsEnabled && sessionIsCurrent()) {
+                                val nextMerge = (idx == 0)
+                                draft.mergeEntries = nextMerge
+                                if (!nextMerge) {
+                                    draft.clearPendingMerge()
+                                    showMergeConfirmDialog = false
+                                    originRebindChecked = false
+                                }
+                            }
+                        },
                         enabled = controlsEnabled
                     )
                     Text(
@@ -374,6 +462,9 @@ internal fun BackupRestoreScreen(
                     )
                     LocalPassButton(
                         onClick = {
+                            draft.clearPendingMerge()
+                            showMergeConfirmDialog = false
+                            originRebindChecked = false
                             launchPicker(BackupPicker.Import, session) {
                                 importLauncher.launch(arrayOf("*/*"))
                             }
@@ -384,6 +475,194 @@ internal fun BackupRestoreScreen(
                         Icon(Icons.Default.Download, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(strings.selectLpbkAndRestore)
+                    }
+                }
+
+                val pendingMerge = draft.pendingMerge
+                if (pendingMerge != null) {
+                    val plan = pendingMerge.plan
+                    val decisions = draft.pendingMergeDecisions
+                    val hasSharedLocalTarget = plan.conflicts.map { it.localEntryId }.toSet().size != plan.conflicts.size
+                    val replaceConflicts = plan.conflicts.filter {
+                        (decisions[it.conflictId] ?: BackupMergeResolution.KEEP_LOCAL) == BackupMergeResolution.REPLACE_LOCAL
+                    }
+                    val needsOriginRebind = replaceConflicts.any {
+                        it.kind == BackupMergeConflictKind.ORIGIN_DIVERGENCE
+                    }
+
+                    Panel {
+                        Text(strings.mergeReviewTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = strings.mergeSummaryCounts(plan.addCount, plan.unchangedCount, plan.conflicts.size),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant
+                        )
+
+                        if (plan.conflicts.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                LocalPassOutlinedButton(
+                                    onClick = {
+                                        if (controlsEnabled && sessionIsCurrent()) {
+                                            draft.setAllMergeResolutions(BackupMergeResolution.KEEP_LOCAL)
+                                        }
+                                    },
+                                    enabled = controlsEnabled,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(strings.mergeKeepAllLocal)
+                                }
+                                LocalPassOutlinedButton(
+                                    onClick = {
+                                        if (controlsEnabled && sessionIsCurrent()) {
+                                            draft.setAllMergeResolutions(BackupMergeResolution.REPLACE_LOCAL)
+                                        }
+                                    },
+                                    enabled = controlsEnabled && !hasSharedLocalTarget,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(strings.mergeReplaceAll)
+                                }
+                            }
+                            if (hasSharedLocalTarget) {
+                                Text(
+                                    text = strings.mergeSharedTargetNote,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.tertiary
+                                )
+                            }
+                        }
+
+                        plan.conflicts.forEach { conflict ->
+                            val selected = decisions[conflict.conflictId] ?: BackupMergeResolution.KEEP_LOCAL
+                            val options = if (conflict.kind == BackupMergeConflictKind.SAME_ORIGIN_USERNAME) {
+                                listOf(
+                                    BackupMergeResolution.KEEP_LOCAL to strings.mergeKeepLocal,
+                                    BackupMergeResolution.REPLACE_LOCAL to strings.mergeReplaceLocal,
+                                    BackupMergeResolution.KEEP_BOTH to strings.mergeKeepBoth
+                                )
+                            } else {
+                                listOf(
+                                    BackupMergeResolution.KEEP_LOCAL to strings.mergeKeepLocal,
+                                    BackupMergeResolution.REPLACE_LOCAL to strings.mergeReplaceLocal
+                                )
+                            }
+                            val tsLabel = when {
+                                conflict.localUpdatedAt > conflict.backupUpdatedAt -> strings.mergeLocalNewer
+                                conflict.backupUpdatedAt > conflict.localUpdatedAt -> strings.mergeBackupNewer
+                                else -> strings.mergeSameTimestamp
+                            }
+                            Panel {
+                                val originLine = if (conflict.kind == BackupMergeConflictKind.ORIGIN_DIVERGENCE) {
+                                    "${conflict.localOrigin} -> ${conflict.backupOrigin}"
+                                } else {
+                                    conflict.localOrigin
+                                }
+                                Text(originLine, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                val userLine = if (conflict.usernameChanged) {
+                                    "${conflict.localUsername} -> ${conflict.backupUsername}"
+                                } else {
+                                    conflict.localUsername
+                                }
+                                Text(userLine, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                Text(tsLabel, style = MaterialTheme.typography.labelSmall, color = colors.tertiary)
+                                if (conflict.kind == BackupMergeConflictKind.ORIGIN_DIVERGENCE) {
+                                    Text(strings.mergeOriginChangedBadge, style = MaterialTheme.typography.bodySmall, color = colors.error)
+                                } else if (conflict.usernameChanged) {
+                                    Text(strings.mergeUsernameChangedBadge, style = MaterialTheme.typography.bodySmall, color = colors.error)
+                                }
+                                if (conflict.localHasHistory) {
+                                    Text(strings.mergeHasHistoryBadge, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                }
+                                if (conflict.localHasNativeAppBinding) {
+                                    Text(strings.mergeHasBindingBadge, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                }
+                                LocalPassSegmentedControl(
+                                    options = options.map { it.second },
+                                    selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0),
+                                    onSelect = { idx ->
+                                        if (controlsEnabled && sessionIsCurrent()) {
+                                            draft.setMergeResolution(conflict.conflictId, options[idx].first)
+                                        }
+                                    },
+                                    enabled = controlsEnabled
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            LocalPassOutlinedButton(
+                                onClick = {
+                                    draft.clearPendingMerge()
+                                    showMergeConfirmDialog = false
+                                    originRebindChecked = false
+                                },
+                                enabled = controlsEnabled,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(strings.mergeCancelButton)
+                            }
+                            LocalPassButton(
+                                onClick = {
+                                    if (!controlsEnabled || !sessionIsCurrent()) return@LocalPassButton
+                                    if (replaceConflicts.isNotEmpty()) {
+                                        originRebindChecked = false
+                                        showMergeConfirmDialog = true
+                                    } else {
+                                        commitPendingMerge(pendingMerge)
+                                    }
+                                },
+                                enabled = controlsEnabled,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(strings.mergeCommitButton)
+                            }
+                        }
+                    }
+
+                    if (showMergeConfirmDialog && replaceConflicts.isNotEmpty()) {
+                        SecureAlertDialog(
+                            onDismissRequest = { showMergeConfirmDialog = false; originRebindChecked = false },
+                            onRemask = { showMergeConfirmDialog = false; originRebindChecked = false },
+                            title = { Text(strings.mergeConfirmTitle) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(strings.mergeConfirmDesc(replaceConflicts.size))
+                                    if (needsOriginRebind) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = originRebindChecked,
+                                                onCheckedChange = { originRebindChecked = it }
+                                            )
+                                            Text(
+                                                strings.mergeConfirmOriginRebind,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                LocalPassButton(
+                                    onClick = { commitPendingMerge(pendingMerge) },
+                                    enabled = !needsOriginRebind || originRebindChecked
+                                ) {
+                                    Text(strings.mergeConfirmAction)
+                                }
+                            },
+                            dismissButton = {
+                                LocalPassOutlinedButton(
+                                    onClick = { showMergeConfirmDialog = false; originRebindChecked = false }
+                                ) {
+                                    Text(strings.mergeCancelButton)
+                                }
+                            }
+                        )
                     }
                 }
             }
