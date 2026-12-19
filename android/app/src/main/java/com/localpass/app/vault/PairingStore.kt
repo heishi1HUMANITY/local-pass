@@ -1,6 +1,9 @@
 package com.localpass.app.vault
 
 import android.os.Build
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.RuntimeTransitionListener
 import com.localpass.app.crypto.PairingKeyWrapper
 import com.localpass.app.crypto.zeroize
 import com.localpass.app.crypto.NoiseCrypto
@@ -76,7 +79,20 @@ class PendingPairingHandshake(
  * Persists the Phone's identity (UUID, display name, X25519 static keypair)
  * and paired PC public keys inside app-private storage (excluded from backups).
  */
-class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWrapper) {
+class PairingStore(
+    private val storeDir: File,
+    private val wrapper: PairingKeyWrapper
+) {
+    @Volatile
+    private var transitionObserver: RuntimeTransitionListener? = null
+
+    internal constructor(
+        storeDir: File,
+        wrapper: PairingKeyWrapper,
+        transitionObserver: RuntimeTransitionListener
+    ) : this(storeDir, wrapper) {
+        this.transitionObserver = transitionObserver
+    }
     private val storeFile = File(storeDir, "pairing_store.enc")
     private val legacyFile = File(storeDir, "pairing_store.json")
     private val revocationIntent = File(storeDir, "save-revoke.pending")
@@ -206,6 +222,9 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
                         syncStoreDirectory()
                     }
                 }
+                RuntimeTransitionBus.emitTo(transitionObserver) {
+                    RuntimeTransition.SavePolicyUpdated(pcSaveEnabled, browserSaveEnabled, savePeerKeys.size)
+                }
             } catch (error: Exception) {
                 // Failed grants must never become effective in this process.
                 pcSaveEnabled = before.pcEnabled && pcEnabled
@@ -225,6 +244,9 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
         pairedPcs[record.pcId] = record
         try {
             persistLocked()
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.PairingTrustCommitted(accepted = true)
+            }
         } catch (error: Exception) {
             if (previous == null) pairedPcs.remove(record.pcId) else pairedPcs[record.pcId] = previous
             throw error
@@ -241,6 +263,9 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
                 pairedPcs.remove(pcId)
                 try {
                     persistLocked()
+                    RuntimeTransitionBus.emitTo(transitionObserver) {
+                        RuntimeTransition.PairingUnpaired(removed = true)
+                    }
                 } catch (error: Exception) {
                     pairedPcs[pcId] = previous
                     throw error
@@ -255,10 +280,20 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
      */
     suspend fun initiatePairing(qr: PairingQrPayload): PendingPairingHandshake =
         withContext(Dispatchers.IO) {
-            require(System.currentTimeMillis() / 1000L < qr.exp) { "Pairing QR code has expired" }
+            val notExpired = System.currentTimeMillis() / 1000L < qr.exp
+            if (!notExpired) {
+                RuntimeTransitionBus.emitTo(transitionObserver) {
+                    RuntimeTransition.PairingInitiated(validToken = false, keyConflict = false, accepted = false)
+                }
+                throw IllegalArgumentException("Pairing QR code has expired")
+            }
             val existing = findById(qr.pcId)
-            require(existing == null || existing.pcPub.contentEquals(qr.pcPub)) {
-                "PC ID already belongs to another key. Remove it before pairing again."
+            val keyConflict = existing != null && !existing.pcPub.contentEquals(qr.pcPub)
+            if (keyConflict) {
+                RuntimeTransitionBus.emitTo(transitionObserver) {
+                    RuntimeTransition.PairingInitiated(validToken = true, keyConflict = true, accepted = false)
+                }
+                throw IllegalArgumentException("PC ID already belongs to another key. Remove it before pairing again.")
             }
             var lastError: Exception? = null
             for (endpoint in qr.endpoints) {
@@ -286,6 +321,9 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
                         request.zeroize()
                     }
                     CborCodec.requirePairingReady(noise.decrypt(transport.readFrame()))
+                    RuntimeTransitionBus.emitTo(transitionObserver) {
+                        RuntimeTransition.PairingInitiated(validToken = true, keyConflict = false, accepted = true)
+                    }
                     handedOff = true
                     return@withContext PendingPairingHandshake(qr, noise.sas, endpoint, socket, transport, noise)
                 } catch (error: kotlinx.coroutines.CancellationException) {
@@ -309,6 +347,9 @@ class PairingStore(private val storeDir: File, private val wrapper: PairingKeyWr
                 require(remaining > 0) { "Pairing QR code has expired" }
                 pending.socket.soTimeout = remaining.toInt()
                 pending.transport.writeFrame(pending.noise.encrypt(CborCodec.encodePairingConfirmation(confirmed)))
+                RuntimeTransitionBus.emitTo(transitionObserver) {
+                    RuntimeTransition.PairingSasDecided(confirmed = confirmed)
+                }
                 if (confirmed) {
                     val result = CborCodec.decodePairingResponse(pending.noise.decrypt(pending.transport.readFrame()))
                     require(result.accepted) { result.error ?: "PC rejected pairing" }

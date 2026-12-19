@@ -1,5 +1,9 @@
 import { createNativeDomAccess, getDeepActiveElement, getFormInputs, getInputForm, isTrulyVisible, type DomAccessAdapter } from "./content/dom-safe.js";
 import {
+  sanitizeOriginTag,
+  type ExtensionTransitionObserver,
+} from "./shared/runtime-observer.js";
+import {
   MAX_USE_TTL_MS,
   type InjectCredentialsAck,
   type InjectCredentialsMessage,
@@ -153,6 +157,7 @@ export interface InjectParams {
   now?: () => number;
   ctx?: InputSetterContext;
   dom?: DomAccessAdapter;
+  onTransition?: ExtensionTransitionObserver;
 }
 
 /**
@@ -164,6 +169,7 @@ export function injectCredentialsIntoDom(
 ): InjectCredentialsAck {
   const now = params.now ?? (() => Date.now());
   const { message } = params;
+  const originTag = sanitizeOriginTag(params.currentOrigin);
 
   try {
     if (
@@ -171,6 +177,7 @@ export function injectCredentialsIntoDom(
       params.currentOrigin === "null" ||
       params.currentOrigin !== message.expectedOrigin
     ) {
+      params.onTransition?.({ kind: "content_inject_rejected", reason: "frame", originTag });
       return {
         ok: false,
         filledFields: 0,
@@ -192,6 +199,7 @@ export function injectCredentialsIntoDom(
         currentTime - message.issuedAtMs <= message.maxUseTtlMs
       )
     ) {
+      params.onTransition?.({ kind: "content_inject_rejected", reason: "ttl", originTag });
       return {
         ok: false,
         filledFields: 0,
@@ -200,6 +208,7 @@ export function injectCredentialsIntoDom(
     }
 
     if (params.strictTargetBinding === true && params.preferredPasswordInput == null) {
+      params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
       return {
         ok: false,
         filledFields: 0,
@@ -208,13 +217,18 @@ export function injectCredentialsIntoDom(
     }
 
     const dom = params.dom ?? createNativeDomAccess(params.doc);
-    if (!dom) return { ok: false, filledFields: 0, error: "Native DOM access unavailable." };
+    if (!dom) {
+      params.onTransition?.({ kind: "content_inject_rejected", reason: "dom", originTag });
+      return { ok: false, filledFields: 0, error: "Native DOM access unavailable." };
+    }
     if (message.action === "totp") {
       const input = findOtpInput(params.doc, dom);
       if (!input || !/^\d{6}$/.test(message.secret)) {
+        params.onTransition?.({ kind: "content_inject_rejected", reason: "otp", originTag });
         return { ok: false, filledFields: 0, error: "No unambiguous OTP input or valid code." };
       }
       setNativeInputValue(input, message.secret, dom);
+      params.onTransition?.({ kind: "content_inject_delivered", filledFields: 1, originTag });
       return { ok: true, filledFields: 1 };
     }
 
@@ -232,6 +246,7 @@ export function injectCredentialsIntoDom(
         !passwordInputs.includes(bound) ||
         focusedOtherPassword
       ) {
+        params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
         return {
           ok: false,
           filledFields: 0,
@@ -242,6 +257,7 @@ export function injectCredentialsIntoDom(
     } else if (passwordInputs.length === 1) {
       targetPassword = passwordInputs[0] ?? null;
     } else if (passwordInputs.length > 1) {
+      params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
       return {
         ok: false,
         filledFields: 0,
@@ -250,6 +266,7 @@ export function injectCredentialsIntoDom(
     }
 
     if (!targetPassword) {
+      params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
       return {
         ok: false,
         filledFields: 0,
@@ -272,11 +289,13 @@ export function injectCredentialsIntoDom(
     if (!dom.connected(targetPassword) || !currentPasswords.includes(targetPassword) ||
         (activeElement != null && activeElement !== targetPassword &&
          currentPasswords.includes(activeElement as HTMLInputElement))) {
+      params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
       return { ok: false, filledFields, error: "Password input changed before injection." };
     }
     setNativeInputValue(targetPassword, message.secret, dom);
     filledFields += 1;
 
+    params.onTransition?.({ kind: "content_inject_delivered", filledFields, originTag });
     return { ok: true, filledFields };
   } finally {
     message.secret = "";

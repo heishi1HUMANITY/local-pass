@@ -36,10 +36,20 @@ interface PairingKeyWrapper {
 
 class MissingDeviceKekException : InvalidKeyException("Device vault key is missing")
 
-internal fun Throwable.isUnavailableVaultKey(): Boolean =
-    generateSequence(this) { it.cause }.take(8).any {
+internal fun Throwable.isUnavailableVaultKey(): Boolean {
+    val unavailable = generateSequence(this) { it.cause }.take(8).any {
         it is KeyPermanentlyInvalidatedException || it is MissingDeviceKekException
     }
+    if (unavailable) {
+        val invalidated = generateSequence(this) { it.cause }.take(8).any {
+            it is KeyPermanentlyInvalidatedException
+        }
+        com.localpass.app.conformance.RuntimeTransitionBus.emit {
+            com.localpass.app.conformance.RuntimeTransition.VaultKeyUnavailable(invalidated = invalidated)
+        }
+    }
+    return unavailable
+}
 
 class KeystoreManager(
     private val context: Context,

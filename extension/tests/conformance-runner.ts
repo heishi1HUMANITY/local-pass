@@ -13,6 +13,10 @@ import type {
   TraceDecision,
   TraceEvent,
 } from "./conformance-helpers.js";
+import {
+  ExtensionTraceCollector,
+  type TransitionMutator,
+} from "./conformance-observer.js";
 
 export type Scenario = ScenarioBundle["scenarios"][number];
 
@@ -232,7 +236,10 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
 }
 
-async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOutput[]> {
+async function executeProtocolScenario(
+  scenario: Scenario,
+  transitionMutator?: TransitionMutator
+): Promise<RunnerStepOutput[]> {
   const steps: RunnerStepOutput[] = [];
   let pendingReq: "none" | "active" = "none";
   let pendingOrigin = "https://bank.example";
@@ -242,6 +249,7 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
   const seenReqIds = new Set<string>();
   const clock = 1000;
   const { doc, EventCtor } = createDomForFill();
+  const collector = new ExtensionTraceCollector({ mutator: transitionMutator });
 
   const pending: {
     nativeResolve: ((res: NativeResponse<unknown>) => void) | null;
@@ -276,9 +284,11 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
         message: msg,
         now: () => clock,
         ctx: { EventCtor },
+        onTransition: collector.observer,
       }),
     now: () => clock,
     fillTimeoutMs: 5000,
+    onTransition: collector.observer,
   });
 
   for (let i = 0; i < scenario.trace.events.length; i++) {
@@ -287,6 +297,7 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
     const params = ev.params ?? {};
 
     if (ev.action === "SendFillRequest") {
+      collector.take();
       const originUrl = toSyntheticOriginUrl(ids.originId);
       const targetUrl = toSyntheticOriginUrl(ids.targetId ?? ids.originId);
       currentReqId = ids.reqId ?? "1";
@@ -311,7 +322,12 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
       });
       await flushMicrotasks();
 
-      if (immediateRes !== null || pending.nativeResolve === null) {
+      const stepEvents = collector.take();
+      assert.ok(stepEvents.length > 0, `SendFillRequest at step ${i} emitted no runtime transitions`);
+      const started = stepEvents.some((e) => e.kind === "bg_fill_started");
+      const rejected = stepEvents.some((e) => e.kind === "bg_fill_preflight_rejected");
+
+      if (!started || rejected || immediateRes !== null || pending.nativeResolve === null) {
         await fillPromise;
         pendingReq = "none";
         inFlightFill = null;
@@ -332,9 +348,10 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
         });
       }
     } else if (ev.action === "PhoneBiometricApprove") {
+      collector.take();
       const biometricApproved = params.biometricApproved !== false;
       const ttlMs = typeof params.ttlMs === "number" ? params.ttlMs : 5000;
-      let ok = false;
+      let delivered = false;
       if (pending.nativeResolve && inFlightFill && pendingReq === "active") {
         const resolveFn = pending.nativeResolve;
         pending.nativeResolve = null;
@@ -350,12 +367,14 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
           },
           error: null,
         });
-        const res = await inFlightFill;
+        await inFlightFill;
         inFlightFill = null;
-        ok = res.ok;
+        const stepEvents = collector.take();
+        assert.ok(stepEvents.length > 0, `PhoneBiometricApprove at step ${i} emitted no runtime transitions`);
+        delivered = stepEvents.some((e) => e.kind === "bg_fill_delivered");
       }
       pendingReq = "none";
-      if (ok) {
+      if (delivered) {
         deliveredCount += 1;
         steps.push({
           step: i,
@@ -372,6 +391,7 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
         });
       }
     } else if (ev.action === "PhoneDeny") {
+      collector.take();
       if (pending.nativeResolve && inFlightFill) {
         const resolveFn = pending.nativeResolve;
         pending.nativeResolve = null;
@@ -383,6 +403,11 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
         });
         await inFlightFill;
         inFlightFill = null;
+        const stepEvents = collector.take();
+        assert.ok(
+          stepEvents.some((e) => e.kind === "bg_fill_response_received" && !e.accepted),
+          `PhoneDeny at step ${i} did not emit rejected bg_fill_response_received`
+        );
       }
       pendingReq = "none";
       steps.push({
@@ -392,8 +417,9 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
         state: { deliveredCount, pendingReq: "none", vaultLocked: true },
       });
     } else if (ev.action === "AttackerReplay") {
+      collector.take();
       activeReqIdForNative = ids.reqId ?? currentReqId;
-      const replayRes = await controller.handleMessage(
+      await controller.handleMessage(
         { type: "LOCALPASS_REQUEST_FILL", action: "login" },
         {
           isPopupContext: false,
@@ -403,10 +429,13 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
           url: `${pendingOrigin}/login`,
         }
       );
+      const stepEvents = collector.take();
+      assert.ok(stepEvents.length > 0, `AttackerReplay at step ${i} emitted no runtime transitions`);
+      const replayDelivered = stepEvents.some((e) => e.kind === "bg_fill_delivered");
       steps.push({
         step: i,
         action: ev.action,
-        decision: replayRes.ok ? "allow" : "reject",
+        decision: replayDelivered ? "allow" : "reject",
         state: { deliveredCount, pendingReq: "none" },
       });
     } else {
@@ -417,7 +446,10 @@ async function executeProtocolScenario(scenario: Scenario): Promise<RunnerStepOu
   return steps;
 }
 
-async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOutput[]> {
+async function executeAutofillScenario(
+  scenario: Scenario,
+  transitionMutator?: TransitionMutator
+): Promise<RunnerStepOutput[]> {
   const steps: RunnerStepOutput[] = [];
   let clock = 1000;
   let phase = "idle";
@@ -429,6 +461,7 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
   let currentTabUrl: string | null = "https://bank.example/login";
   let currentFrameOrigin = "https://bank.example";
   const { doc, inputs, EventCtor } = createDomForFill();
+  const collector = new ExtensionTraceCollector({ mutator: transitionMutator });
 
   const pending: {
     nativeResolve: ((res: NativeResponse<unknown>) => void) | null;
@@ -457,9 +490,11 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         message: msg,
         now: () => clock,
         ctx: { EventCtor },
+        onTransition: collector.observer,
       }),
     now: () => clock,
     fillTimeoutMs: 5000,
+    onTransition: collector.observer,
   });
 
   for (let i = 0; i < scenario.trace.events.length; i++) {
@@ -469,6 +504,7 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
 
     switch (ev.action) {
       case "StartFillRequest": {
+        collector.take();
         const reqNum = Number.parseInt(ids.reqId ?? "1", 10) || 1;
         boundOrigin = toSyntheticOriginUrl(ids.originId);
         currentTabUrl = `${boundOrigin}/login`;
@@ -483,7 +519,10 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         );
         await flushMicrotasks();
 
-        if (pending.nativeResolve !== null) {
+        const stepEvents = collector.take();
+        const started = stepEvents.some((e) => e.kind === "bg_fill_started");
+
+        if (started && pending.nativeResolve !== null) {
           phase = "requested";
           activeReqId = reqNum;
           phonePendingStatus = "PENDING";
@@ -517,11 +556,21 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         break;
       }
       case "ExpireRequest": {
+        collector.take();
         if (inFlightFill) {
           controller.expireActiveFillIfDue();
           await inFlightFill;
           inFlightFill = null;
         }
+        const stepEvents = collector.take();
+        assert.ok(
+          stepEvents.some(
+            (e) =>
+              e.kind === "bg_fill_cancelled" &&
+              (e.errorCode === "EXPIRED" || e.errorCode === "TIMEOUT")
+          ),
+          `ExpireRequest at step ${i} did not emit EXPIRED/TIMEOUT bg_fill_cancelled`
+        );
         assert.equal(controller.getActiveFillId(), 0);
         phase = "timedOut";
         activeReqId = 0;
@@ -535,12 +584,18 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         break;
       }
       case "CancelRequest": {
+        collector.take();
         if (inFlightFill) {
           pending.nativeResolve = null;
           controller.cancelActiveFill("Fill cancelled", "CANCELLED");
           await inFlightFill;
           inFlightFill = null;
         }
+        const stepEvents = collector.take();
+        assert.ok(
+          stepEvents.some((e) => e.kind === "bg_fill_cancelled"),
+          `CancelRequest at step ${i} did not emit bg_fill_cancelled`
+        );
         assert.equal(controller.getActiveFillId(), 0);
         phase = "cancelled";
         activeReqId = 0;
@@ -554,6 +609,7 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         break;
       }
       case "ReceivePhoneResponse": {
+        collector.take();
         if (activeReqId !== 0 && phonePendingStatus === "APPROVED" && pending.nativeResolve && inFlightFill) {
           const resolveFn = pending.nativeResolve;
           pending.nativeResolve = null;
@@ -570,12 +626,15 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
             error: null,
           });
           await flushMicrotasks();
-          phase = "received";
-          hasPcResponse = true;
+          const stepEvents = collector.take();
+          const accepted = stepEvents.some((e) => e.kind === "bg_fill_response_received" && e.accepted);
+          assert.ok(stepEvents.length > 0, `ReceivePhoneResponse at step ${i} emitted no transitions`);
+          phase = accepted ? "received" : phase;
+          hasPcResponse = accepted;
           steps.push({
             step: i,
             action: ev.action,
-            decision: "allow",
+            decision: accepted ? "allow" : "reject",
             state: { phase, activeReqId, phonePendingStatus, hasPcResponse, deliveredCount },
           });
         } else {
@@ -597,6 +656,15 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
             });
             await flushMicrotasks();
             assert.equal(lateData.secret, "");
+            const stepEvents = collector.take();
+            assert.ok(
+              stepEvents.some(
+                (e) =>
+                  e.kind === "bg_fill_late_response_discarded" ||
+                  (e.kind === "bg_fill_response_received" && !e.accepted)
+              ),
+              `Late ReceivePhoneResponse at step ${i} did not emit discard/reject transition`
+            );
           }
           hasPcResponse = false;
           steps.push({
@@ -660,18 +728,21 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         break;
       }
       case "DeliverCredential": {
-        let ok = false;
+        collector.take();
+        let delivered = false;
         if (pending.getTabResolve && inFlightFill) {
           const resolveTab = pending.getTabResolve;
           pending.getTabResolve = null;
           resolveTab(currentTabUrl === null ? null : { id: 101, url: currentTabUrl });
-          const res = await inFlightFill;
+          await inFlightFill;
           inFlightFill = null;
-          ok = res.ok;
+          const stepEvents = collector.take();
+          assert.ok(stepEvents.length > 0, `DeliverCredential at step ${i} emitted no runtime transitions`);
+          delivered = stepEvents.some((e) => e.kind === "bg_fill_delivered");
         }
         hasPcResponse = false;
         activeReqId = 0;
-        if (ok) {
+        if (delivered) {
           deliveredCount += 1;
           phase = "delivered";
           steps.push({
@@ -692,19 +763,26 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
         break;
       }
       case "DiscardCredential": {
-        let errorCode: string | undefined;
+        collector.take();
+        let isTtlTimeout = false;
         if (pending.getTabResolve && inFlightFill) {
           const resolveTab = pending.getTabResolve;
           pending.getTabResolve = null;
           resolveTab(currentTabUrl === null ? null : { id: 101, url: currentTabUrl });
-          const res = await inFlightFill;
+          await inFlightFill;
           inFlightFill = null;
-          errorCode = res.errorCode;
+          const stepEvents = collector.take();
+          assert.ok(stepEvents.length > 0, `DiscardCredential at step ${i} emitted no runtime transitions`);
+          isTtlTimeout = stepEvents.some(
+            (e) =>
+              (e.kind === "content_inject_rejected" && e.reason === "ttl") ||
+              (e.kind === "bg_fill_target_aborted" && e.reason === "ttl")
+          );
         }
         hasPcResponse = false;
         activeReqId = 0;
         phase = "discarded";
-        const decision: TraceDecision = errorCode === "EXPIRED" ? "timeout" : "abort";
+        const decision: TraceDecision = isTtlTimeout ? "timeout" : "abort";
         steps.push({
           step: i,
           action: ev.action,
@@ -721,7 +799,10 @@ async function executeAutofillScenario(scenario: Scenario): Promise<RunnerStepOu
   return steps;
 }
 
-async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerStepOutput[]> {
+async function executeSaveIngressScenario(
+  scenario: Scenario,
+  transitionMutator?: TransitionMutator
+): Promise<RunnerStepOutput[]> {
   const steps: RunnerStepOutput[] = [];
   let permission = false;
   let focused = true;
@@ -738,7 +819,8 @@ async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerSte
     getFocused: () => focused,
     getPhoneStatus: () => "PENDING",
   });
-  const broker = new SaveBroker();
+  const collector = new ExtensionTraceCollector({ mutator: transitionMutator });
+  const broker = new SaveBroker({ onTransition: collector.observer });
 
   try {
     for (let i = 0; i < scenario.trace.events.length; i++) {
@@ -767,11 +849,18 @@ async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerSte
             now: clock,
           });
           if (gestureAllowed) {
+            collector.take();
             const prepared = (await broker.handle(
               { type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" },
               env.popup
             )) as { ok: boolean; data?: { operationId?: string } };
-            if (prepared.ok) {
+            const stepEvents = collector.take();
+            const quoteAccepted = stepEvents.some((e) => e.kind === "save_quote_result" && e.accepted);
+            assert.ok(
+              stepEvents.some((e) => e.kind === "save_quote_result"),
+              `Arm at step ${i} did not emit save_quote_result`
+            );
+            if (quoteAccepted) {
               operationId = prepared.data?.operationId ?? operationId;
               phase = "quoted";
               steps.push({ step: i, action: ev.action, decision: "allow", state: { phase } });
@@ -816,6 +905,7 @@ async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerSte
           break;
         }
         case "Deliver": {
+          collector.take();
           const candidate = {
             type: "LOCALPASS_SAVE_CANDIDATE" as const,
             operationId,
@@ -824,12 +914,20 @@ async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerSte
             destination: "https://bank.example/finish",
             deadlineMs,
           };
-          const res = (await broker.handle(
+          await broker.handle(
             candidate,
             sourceOK ? env.content : env.badContent
-          )) as { ok: boolean };
-          if (res.ok && phase === "pc") {
+          );
+          const stepEvents = collector.take();
+          assert.ok(
+            stepEvents.some((e) => e.kind === "save_candidate_result"),
+            `Deliver at step ${i} did not emit save_candidate_result`
+          );
+          const accepted = stepEvents.some((e) => e.kind === "save_candidate_result" && e.accepted);
+          if (accepted && phase === "pc") {
             phase = "phone";
+            steps.push({ step: i, action: ev.action, decision: "complete", state: { phase } });
+          } else if (accepted) {
             steps.push({ step: i, action: ev.action, decision: "complete", state: { phase } });
           } else {
             steps.push({ step: i, action: ev.action, decision: "reject", state: { phase } });
@@ -837,10 +935,16 @@ async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerSte
           break;
         }
         case "Invalidate": {
+          collector.take();
           const revoke = params.revoke !== undefined ? Boolean(params.revoke) : true;
           if (revoke) permission = false;
           else sourceOK = false;
           await broker.invalidate(true);
+          const stepEvents = collector.take();
+          assert.ok(
+            stepEvents.some((e) => e.kind === "save_invalidated"),
+            `Invalidate at step ${i} did not emit save_invalidated`
+          );
           if (phase === "quoted" || phase === "pc") phase = "closed";
           steps.push({ step: i, action: ev.action, decision: "cancel", state: { phase } });
           break;
@@ -858,7 +962,10 @@ async function executeSaveIngressScenario(scenario: Scenario): Promise<RunnerSte
   return steps;
 }
 
-async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerStepOutput[]> {
+async function executePasswordSaveScenario(
+  scenario: Scenario,
+  transitionMutator?: TransitionMutator
+): Promise<RunnerStepOutput[]> {
   const steps: RunnerStepOutput[] = [];
   let phase = "idle";
   let head = 0;
@@ -870,7 +977,8 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
     getFocused: () => true,
     getPhoneStatus: () => phoneStatus,
   });
-  const broker = new SaveBroker();
+  const collector = new ExtensionTraceCollector({ mutator: transitionMutator });
+  const broker = new SaveBroker({ onTransition: collector.observer });
 
   try {
     for (let i = 0; i < scenario.trace.events.length; i++) {
@@ -880,11 +988,18 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
 
       switch (ev.action) {
         case "Quote": {
+          collector.take();
           const prepared = (await broker.handle(
             { type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "replace", account: "primary" },
             env.popup
           )) as { ok: boolean; data?: { operationId?: string } };
-          if (prepared.ok) {
+          const stepEvents = collector.take();
+          assert.ok(
+            stepEvents.some((e) => e.kind === "save_quote_result"),
+            `Quote at step ${i} did not emit save_quote_result`
+          );
+          const accepted = stepEvents.some((e) => e.kind === "save_quote_result" && e.accepted);
+          if (accepted) {
             operationId = prepared.data?.operationId ?? operationId;
             phase = "quoted";
             steps.push({ step: i, action: ev.action, decision: "allow", state: { phase } });
@@ -894,9 +1009,10 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
           break;
         }
         case "Capture": {
+          collector.take();
           const verified = (params.source ?? "verified") === "verified";
           const account = ids.accountId ?? "primary";
-          const res = (await broker.handle(
+          await broker.handle(
             {
               type: "LOCALPASS_SAVE_CANDIDATE",
               operationId,
@@ -906,17 +1022,24 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
               deadlineMs: Date.now() + 5000,
             },
             verified ? env.content : env.badContent
-          )) as { ok: boolean };
-          phase = res.ok ? "candidate" : "closed";
-          steps.push({ step: i, action: ev.action, decision: res.ok ? "allow" : "reject", state: { phase } });
+          );
+          const stepEvents = collector.take();
+          assert.ok(
+            stepEvents.some((e) => e.kind === "save_candidate_result"),
+            `Capture at step ${i} did not emit save_candidate_result`
+          );
+          const accepted = stepEvents.some((e) => e.kind === "save_candidate_result" && e.accepted);
+          phase = accepted ? "candidate" : "closed";
+          steps.push({ step: i, action: ev.action, decision: accepted ? "allow" : "reject", state: { phase } });
           break;
         }
         case "ConfirmServiceSuccess": {
-          const statusRes = (await broker.handle({ type: "LOCALPASS_SAVE_STATUS" }, env.popup)) as {
-            ok: boolean;
-            data?: { status?: string };
-          };
-          phase = statusRes.ok && statusRes.data?.status === "PENDING" ? "review" : "closed";
+          collector.take();
+          await broker.handle({ type: "LOCALPASS_SAVE_STATUS" }, env.popup);
+          const stepEvents = collector.take();
+          const statusEvent = stepEvents.find((e) => e.kind === "save_status_queried");
+          assert.ok(statusEvent, `ConfirmServiceSuccess at step ${i} did not emit save_status_queried`);
+          phase = statusEvent.status === "PENDING" ? "review" : "closed";
           steps.push({
             step: i,
             action: ev.action,
@@ -953,12 +1076,18 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
           break;
         }
         case "Receipt": {
-          const receiptRes = (await broker.handle({ type: "LOCALPASS_SAVE_STATUS" }, env.popup)) as {
-            ok: boolean;
-            data?: { status?: string };
-          };
-          if (receiptRes.ok && receiptRes.data?.status === "DONE") {
+          collector.take();
+          await broker.handle({ type: "LOCALPASS_SAVE_STATUS" }, env.popup);
+          const statusEvents = collector.take();
+          const statusEvent = statusEvents.find((e) => e.kind === "save_status_queried");
+          assert.ok(statusEvent, `Receipt at step ${i} did not emit save_status_queried`);
+          if (statusEvent.status === "DONE") {
             await broker.handle({ type: "LOCALPASS_SAVE_DISMISS" }, env.popup);
+            const dismissEvents = collector.take();
+            assert.ok(
+              dismissEvents.some((e) => e.kind === "save_dismissed"),
+              `Receipt at step ${i} did not emit save_dismissed`
+            );
           }
           phase = typeof params.nextPhase === "string" ? params.nextPhase : "reported";
           steps.push({ step: i, action: ev.action, decision: "complete", state: { phase } });
@@ -967,8 +1096,14 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
         case "Cancel": {
           const isOwner = params.isOwner !== false;
           if (isOwner) {
+            collector.take();
             phoneStatus = "NOT_SAVED";
             await broker.handle({ type: "LOCALPASS_SAVE_CANCEL" }, env.popup);
+            const stepEvents = collector.take();
+            assert.ok(
+              stepEvents.some((e) => e.kind === "save_invalidated"),
+              `Cancel at step ${i} did not emit save_invalidated`
+            );
             phase = "cancelled";
             steps.push({ step: i, action: ev.action, decision: "cancel", state: { phase } });
           } else {
@@ -977,8 +1112,14 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
           break;
         }
         case "FailOrExpire": {
+          collector.take();
           phoneStatus = "NOT_SAVED";
           await broker.invalidate(true);
+          const stepEvents = collector.take();
+          assert.ok(
+            stepEvents.some((e) => e.kind === "save_invalidated"),
+            `FailOrExpire at step ${i} did not emit save_invalidated`
+          );
           phase = "failed";
           steps.push({ step: i, action: ev.action, decision: "timeout", state: { phase } });
           break;
@@ -995,16 +1136,19 @@ async function executePasswordSaveScenario(scenario: Scenario): Promise<RunnerSt
   return steps;
 }
 
-async function executeScenarioAsync(scenario: Scenario): Promise<RunnerStepOutput[]> {
+async function executeScenarioAsync(
+  scenario: Scenario,
+  transitionMutator?: TransitionMutator
+): Promise<RunnerStepOutput[]> {
   switch (scenario.trace.model) {
     case "LocalPassProtocol":
-      return executeProtocolScenario(scenario);
+      return executeProtocolScenario(scenario, transitionMutator);
     case "LocalPassAutofill":
-      return executeAutofillScenario(scenario);
+      return executeAutofillScenario(scenario, transitionMutator);
     case "LocalPassPasswordSaveIngress":
-      return executeSaveIngressScenario(scenario);
+      return executeSaveIngressScenario(scenario, transitionMutator);
     case "LocalPassPasswordSave":
-      return executePasswordSaveScenario(scenario);
+      return executePasswordSaveScenario(scenario, transitionMutator);
     default:
       throw new Error(`Unsupported scenario model "${scenario.trace.model}".`);
   }
@@ -1013,20 +1157,22 @@ async function executeScenarioAsync(scenario: Scenario): Promise<RunnerStepOutpu
 export function createExtensionScenarioRunner(options?: {
   target?: string;
   faultOverride?: FaultOverride;
+  transitionMutator?: TransitionMutator;
 }): ExtensionScenarioRunner {
   const target = options?.target ?? "extension";
   const faultOverride = options?.faultOverride;
+  const transitionMutator = options?.transitionMutator;
   const preparedSteps = new Map<string, RunnerStepOutput[]>();
 
   return {
     target,
     async prepareScenario(scenario: Scenario) {
-      const steps = await executeScenarioAsync(scenario);
+      const steps = await executeScenarioAsync(scenario, transitionMutator);
       preparedSteps.set(scenario.scenarioId, steps);
     },
     async prepareBundle(bundle: ScenarioBundle) {
       for (const scenario of bundle.scenarios) {
-        const steps = await executeScenarioAsync(scenario);
+        const steps = await executeScenarioAsync(scenario, transitionMutator);
         preparedSteps.set(scenario.scenarioId, steps);
       }
     },

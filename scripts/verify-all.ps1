@@ -250,6 +250,7 @@ try {
         $ffiRes = Invoke-ExternalCommand -FilePath "cargo" -Arguments @("build", "--locked", "-p", "localpass-core-ffi") -WorkingDirectory $RepoRoot -StreamOutput:$VerboseOutput -ShowOutputOnFailure
         if ($ffiRes.ExitCode -ne 0) { throw "cargo build --locked -p localpass-core-ffi failed" }
 
+        [void](Resolve-TlcJar -Root $RepoRoot)
         $androidCounts = Invoke-AndroidUnitTests -RepoRoot $RepoRoot -GradlewPath $gradlewPath -BuildId $buildId -GitRev $gitRev -StreamOutput:$VerboseOutput
         $androidTestsStatus = "PASS"
         $androidSummary = "$($androidCounts.Passed) passed, 0 failed ($($androidCounts.Skipped) skipped) across $($androidCounts.Suites) Gradle JUnit suites"

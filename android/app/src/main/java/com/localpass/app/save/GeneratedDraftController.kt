@@ -1,5 +1,8 @@
 package com.localpass.app.save
 
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.RuntimeTransitionListener
 import com.localpass.app.crypto.PasswordGenerationPolicy
 import com.localpass.app.crypto.PasswordGenerator
 import com.localpass.app.crypto.PolicyValidationResult
@@ -63,6 +66,7 @@ internal class GeneratedDraftController(
     private val surfaceCoordinator: SensitiveSurfaceCoordinator,
     private val elapsed: () -> Long,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val transitionObserver: RuntimeTransitionListener? = null,
     private val onExpiredOrClosed: ((String?) -> Unit)? = null,
 ) : Closeable {
     private val random = SecureRandom()
@@ -119,20 +123,45 @@ internal class GeneratedDraftController(
         initialPolicy: PasswordGenerationPolicy = PasswordGenerationPolicy(),
     ): Boolean = vault.withWriterAuthority {
         expireIfNeeded()
-        if (closed || active != null) return@withWriterAuthority false
-        if (!vault.isUnlocked()) return@withWriterAuthority false
-        if (metadata.origin.scheme != "https") return@withWriterAuthority false
-        if (vault.currentGeneration() != metadata.expectedGeneration) return@withWriterAuthority false
+        val modeTag = metadata.mode.name.lowercase()
+        if (closed || active != null) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
+            return@withWriterAuthority false
+        }
+        if (!vault.isUnlocked()) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
+            return@withWriterAuthority false
+        }
+        if (metadata.origin.scheme != "https") {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
+            return@withWriterAuthority false
+        }
+        if (vault.currentGeneration() != metadata.expectedGeneration) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
+            return@withWriterAuthority false
+        }
         when (metadata.mode) {
-            VaultRepository.GeneratedWriteMode.CREATE -> if (metadata.expectedEntryId != null) return@withWriterAuthority false
-            VaultRepository.GeneratedWriteMode.REPLACE -> if (metadata.expectedEntryId.isNullOrBlank()) return@withWriterAuthority false
+            VaultRepository.GeneratedWriteMode.CREATE -> if (metadata.expectedEntryId != null) {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
+                return@withWriterAuthority false
+            }
+            VaultRepository.GeneratedWriteMode.REPLACE -> if (metadata.expectedEntryId.isNullOrBlank()) {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
+                return@withWriterAuthority false
+            }
         }
 
         val validation = PasswordGenerator.validatePolicy(initialPolicy)
-        if (validation !is PolicyValidationResult.Valid) return@withWriterAuthority false
+        if (validation !is PolicyValidationResult.Valid) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
+            return@withWriterAuthority false
+        }
 
         val lease = surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.GENERATED_EDITOR)
-            ?: return@withWriterAuthority false
+            ?: run {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
+                return@withWriterAuthority false
+            }
 
         val now = elapsed()
         val expiresAt = plus(now, DRAFT_TTL_MS)
@@ -153,6 +182,7 @@ internal class GeneratedDraftController(
             )
         } catch (_: Exception) {
             lease.close()
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = false) }
             return@withWriterAuthority false
         }
 
@@ -170,6 +200,7 @@ internal class GeneratedDraftController(
         active = draft
         draft.expiryJob = scheduleExpiry(draft, expiresAt)
         publishState(draft)
+        RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftOpened(modeTag, accepted = true) }
         true
     }
 
@@ -195,16 +226,24 @@ internal class GeneratedDraftController(
 
     fun regenerate(): Boolean = vault.withWriterAuthority {
         expireIfNeeded()
-        val draft = active ?: return@withWriterAuthority false
-        if (!vault.isUnlocked()) {
-            closeDraft(draft, "Vault locked.")
+        val draft = active ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftRegenerated(accepted = false) }
             return@withWriterAuthority false
         }
-        if (draft.biometricLease != null) return@withWriterAuthority false
+        if (!vault.isUnlocked()) {
+            closeDraft(draft, "Vault locked.")
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftRegenerated(accepted = false) }
+            return@withWriterAuthority false
+        }
+        if (draft.biometricLease != null) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftRegenerated(accepted = false) }
+            return@withWriterAuthority false
+        }
         val validation = PasswordGenerator.validatePolicy(draft.policy)
         draft.policyValidation = validation
         if (validation !is PolicyValidationResult.Valid) {
             publishState(draft)
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftRegenerated(accepted = false) }
             return@withWriterAuthority false
         }
         val nextChars = try {
@@ -216,6 +255,7 @@ internal class GeneratedDraftController(
             )
         } catch (_: Exception) {
             expireIfNeeded()
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftRegenerated(accepted = false) }
             return@withWriterAuthority false
         }
         draft.closeBiometric()
@@ -224,6 +264,7 @@ internal class GeneratedDraftController(
         draft.usedInDraft = false
         draft.revision += 1L
         publishState(draft)
+        RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftRegenerated(accepted = true) }
         true
     }
 
@@ -250,18 +291,32 @@ internal class GeneratedDraftController(
     fun prepareSave(createCipher: (VaultRepository.DeviceWrap) -> Cipher): PreparedGeneratedSave? =
         vault.withWriterAuthority {
             expireIfNeeded()
-            val draft = active ?: return@withWriterAuthority null
-            if (!vault.isUnlocked()) {
-                closeDraft(draft, "Vault locked.")
+            val draft = active ?: run {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftBiometricPrepared(accepted = false) }
                 return@withWriterAuthority null
             }
-            val chars = draft.candidateChars ?: return@withWriterAuthority null
-            if (!draft.usedInDraft || draft.biometricLease != null) return@withWriterAuthority null
+            if (!vault.isUnlocked()) {
+                closeDraft(draft, "Vault locked.")
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftBiometricPrepared(accepted = false) }
+                return@withWriterAuthority null
+            }
+            val chars = draft.candidateChars ?: run {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftBiometricPrepared(accepted = false) }
+                return@withWriterAuthority null
+            }
+            if (!draft.usedInDraft || draft.biometricLease != null) {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftBiometricPrepared(accepted = false) }
+                return@withWriterAuthority null
+            }
 
-            val bioLease = draft.lease.tryAcquireBiometric() ?: return@withWriterAuthority null
+            val bioLease = draft.lease.tryAcquireBiometric() ?: run {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftBiometricPrepared(accepted = false) }
+                return@withWriterAuthority null
+            }
             val promptIdentity = Any()
             val passwordBytes = encodeUtf8(chars) ?: run {
                 bioLease.close()
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftBiometricPrepared(accepted = false) }
                 return@withWriterAuthority null
             }
 
@@ -286,6 +341,7 @@ internal class GeneratedDraftController(
             } catch (_: Exception) {
                 passwordBytes.zeroize()
                 bioLease.close()
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftBiometricPrepared(accepted = false) }
                 return@withWriterAuthority null
             }
 
@@ -293,6 +349,7 @@ internal class GeneratedDraftController(
             draft.challenge = challenge
             draft.promptIdentity = promptIdentity
             publishState(draft)
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.GeneratedDraftBiometricPrepared(accepted = true) }
             PreparedGeneratedSave(challenge, promptIdentity, bioLease)
         }
 
@@ -305,10 +362,16 @@ internal class GeneratedDraftController(
         val draft = active
         if (draft == null || draft.challenge !== challenge || draft.promptIdentity !== promptIdentity) {
             challenge.close()
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.GeneratedDraftCommitted(VaultRepository.GeneratedWriteResult.NOT_SAVED.name)
+            }
             return@withWriterAuthority VaultRepository.GeneratedWriteResult.NOT_SAVED
         }
         if (!vault.isUnlocked()) {
             closeDraft(draft, "Vault locked.")
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.GeneratedDraftCommitted(VaultRepository.GeneratedWriteResult.NOT_SAVED.name)
+            }
             return@withWriterAuthority VaultRepository.GeneratedWriteResult.NOT_SAVED
         }
         val result = vault.finishGeneratedWrite(
@@ -328,6 +391,9 @@ internal class GeneratedDraftController(
             },
             nowEpochSec = nowEpochSec,
         )
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.GeneratedDraftCommitted(result.name)
+        }
         closeDraft(draft, reason = null)
         result
     }
@@ -359,7 +425,7 @@ internal class GeneratedDraftController(
     private fun expireIfNeeded() {
         val draft = active ?: return
         if (elapsed() >= draft.expiresAtElapsedMs) {
-            closeDraft(draft, "Generated password draft expired after 60 seconds.")
+            closeDraft(draft, "Generated password draft expired after 60 seconds.", expired = true)
         }
     }
 
@@ -371,7 +437,7 @@ internal class GeneratedDraftController(
                 if (active !== draft || closed) {
                     true
                 } else if (elapsed() >= deadline) {
-                    closeDraft(draft, "Generated password draft expired after 60 seconds.")
+                    closeDraft(draft, "Generated password draft expired after 60 seconds.", expired = true)
                     true
                 } else {
                     false
@@ -381,12 +447,15 @@ internal class GeneratedDraftController(
         }
     }
 
-    private fun closeDraft(draft: ActiveDraft, reason: String?) {
+    private fun closeDraft(draft: ActiveDraft, reason: String?, expired: Boolean = false) {
         if (active === draft) {
             active = null
         }
         draft.closeAll()
         _uiState.value = null
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.GeneratedDraftClosed(expired = expired)
+        }
         if (reason != null) {
             onExpiredOrClosed?.invoke(reason)
         }

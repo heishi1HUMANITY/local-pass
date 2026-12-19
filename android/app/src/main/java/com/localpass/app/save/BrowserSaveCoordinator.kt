@@ -6,6 +6,9 @@ import com.localpass.app.autofill.BrowserSaveAdmission
 import com.localpass.app.autofill.BrowserSaveAuthorization
 import com.localpass.app.autofill.BrowserSaveCandidate
 import com.localpass.app.autofill.BrowserSaveMode
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.RuntimeTransitionListener
 import com.localpass.app.vault.PairingStore
 import com.localpass.app.vault.VaultRepository
 import java.io.Closeable
@@ -32,6 +35,7 @@ internal class BrowserSaveCoordinator(
     private val onReviewClosed: (String) -> Unit,
     private val random: SecureRandom = SecureRandom(),
     private val isBuildSupported: () -> Boolean = BrowserAutofillSession::isSupportedInBuild,
+    private val transitionObserver: RuntimeTransitionListener? = null,
 ) : BrowserSaveAdmission, Closeable {
     private class Pending(
         val source: String,
@@ -105,7 +109,11 @@ internal class BrowserSaveCoordinator(
 
     override fun authorizationIfEnabled(): BrowserSaveAuthorization? = vault.withWriterAuthority {
         expire()
-        if (closed || !isBuildSupported() || !pairings.savePolicy().browserEnabled) return@withWriterAuthority null
+        if (closed || !isBuildSupported() || !pairings.savePolicy().browserEnabled) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAuthorized(allowed = false) }
+            return@withWriterAuthority null
+        }
+        RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAuthorized(allowed = true) }
         BrowserSaveAuthorization(vault.currentGeneration(), policyEpoch)
     }
 
@@ -122,19 +130,32 @@ internal class BrowserSaveCoordinator(
         candidate: BrowserSaveCandidate,
         onTokenIssued: (String) -> Boolean = { true },
     ): String? = candidate.use {
+        val modeTag = if (candidate.mode == BrowserSaveMode.CREATE) "create" else "replace"
         vault.withWriterAuthority {
             expire()
             val now = elapsed()
-            if (closed || !isBuildSupported() || !pairings.savePolicy().browserEnabled) return@withWriterAuthority null
+            if (closed || !isBuildSupported() || !pairings.savePolicy().browserEnabled) {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAdmitted(modeTag, accepted = false) }
+                return@withWriterAuthority null
+            }
             if (candidate.authorization.generation != vault.currentGeneration() ||
                 candidate.authorization.policyEpoch != policyEpoch ||
                 candidate.deadlineElapsedMs <= now
-            ) return@withWriterAuthority null
-            if (pending.size + otherActiveCount() >= MAX_SHARED_SLOTS) return@withWriterAuthority null
+            ) {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAdmitted(modeTag, accepted = false) }
+                return@withWriterAuthority null
+            }
+            if (pending.size + otherActiveCount() >= MAX_SHARED_SLOTS) {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAdmitted(modeTag, accepted = false) }
+                return@withWriterAuthority null
+            }
             if (candidate.identity.packageName.isBlank() ||
                 candidate.username.size !in 1..512 ||
                 candidate.password.size !in 1..1024
-            ) return@withWriterAuthority null
+            ) {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAdmitted(modeTag, accepted = false) }
+                return@withWriterAuthority null
+            }
 
             val tokenBytes = ByteArray(16).also(random::nextBytes)
             val token = try {
@@ -142,12 +163,16 @@ internal class BrowserSaveCoordinator(
             } finally {
                 tokenBytes.fill(0)
             }
-            if (token in pending) return@withWriterAuthority null
+            if (token in pending) {
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAdmitted(modeTag, accepted = false) }
+                return@withWriterAuthority null
+            }
 
             var usernameCopy: ByteArray? = candidate.username.copyOf()
             var passwordCopy: ByteArray? = candidate.password.copyOf()
             try {
                 if (runCatching { onTokenIssued(token) }.getOrDefault(false).not()) {
+                    RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAdmitted(modeTag, accepted = false) }
                     return@withWriterAuthority null
                 }
                 val deadline = minOf(candidate.deadlineElapsedMs, plus(now, CANDIDATE_TTL_MS))
@@ -169,6 +194,7 @@ internal class BrowserSaveCoordinator(
                 usernameCopy = null
                 passwordCopy = null
                 scheduleExpiry(deadline)
+                RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveAdmitted(modeTag, accepted = true) }
                 token
             } finally {
                 usernameCopy?.fill(0)
@@ -183,18 +209,31 @@ internal class BrowserSaveCoordinator(
         createCipher: (VaultRepository.DeviceWrap) -> Cipher,
     ): VaultRepository.AutomaticWriteChallenge? = vault.withWriterAuthority {
         expire()
-        val entry = pending[token] ?: return@withWriterAuthority null
-        if (entry.challenge != null) return@withWriterAuthority null
+        val entry = pending[token] ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveReviewPrepared(accepted = false) }
+            return@withWriterAuthority null
+        }
+        if (entry.challenge != null) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveReviewPrepared(accepted = false) }
+            return@withWriterAuthority null
+        }
         if (closed || !pairings.savePolicy().browserEnabled ||
             entry.policyEpoch != policyEpoch ||
             entry.generation != vault.currentGeneration()
         ) {
             pending.remove(token)
             entry.clear()
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveReviewPrepared(accepted = false) }
             return@withWriterAuthority null
         }
-        val usernameBytes = entry.username ?: return@withWriterAuthority null
-        val password = entry.password ?: return@withWriterAuthority null
+        val usernameBytes = entry.username ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveReviewPrepared(accepted = false) }
+            return@withWriterAuthority null
+        }
+        val password = entry.password ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveReviewPrepared(accepted = false) }
+            return@withWriterAuthority null
+        }
         entry.username = null
         entry.password = null
         entry.deadline = minOf(entry.deadline, plus(elapsed(), REVIEW_TTL_MS))
@@ -209,7 +248,7 @@ internal class BrowserSaveCoordinator(
             } finally {
                 if (decoded.hasArray()) decoded.array().fill('\u0000')
             }
-            vault.prepareAutomaticWrite(
+            val challenge = vault.prepareAutomaticWrite(
                 source = entry.source,
                 operationId = token,
                 origin = entry.origin,
@@ -220,10 +259,13 @@ internal class BrowserSaveCoordinator(
                 promptIdentity = entry.prompt,
                 createCipher = createCipher,
             ).also { entry.challenge = it }
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveReviewPrepared(accepted = true) }
+            challenge
         } catch (_: Exception) {
             password.fill(0)
             pending.remove(token)
             entry.clear()
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.BrowserSaveReviewPrepared(accepted = false) }
             null
         } finally {
             usernameBytes.fill(0)
@@ -238,10 +280,20 @@ internal class BrowserSaveCoordinator(
         valueConfirmed: Boolean,
     ): VaultRepository.AutomaticWriteResult = vault.withWriterAuthority {
         expire()
-        val entry = pending[token] ?: return@withWriterAuthority VaultRepository.AutomaticWriteResult.NOT_SAVED
+        val entry = pending[token] ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.BrowserSaveReviewFinished(VaultRepository.AutomaticWriteResult.NOT_SAVED.name)
+            }
+            return@withWriterAuthority VaultRepository.AutomaticWriteResult.NOT_SAVED
+        }
         if (!serviceConfirmed || !valueConfirmed || closed || !pairings.savePolicy().browserEnabled ||
             entry.policyEpoch != policyEpoch || entry.challenge !== challenge
-        ) return@withWriterAuthority VaultRepository.AutomaticWriteResult.NOT_SAVED
+        ) {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.BrowserSaveReviewFinished(VaultRepository.AutomaticWriteResult.NOT_SAVED.name)
+            }
+            return@withWriterAuthority VaultRepository.AutomaticWriteResult.NOT_SAVED
+        }
 
         val result = vault.finishAutomaticWrite(challenge, entry.prompt, authenticatedCipher, { source, op ->
             pending[op] === entry && source == entry.source && entry.deadline > elapsed() &&
@@ -250,6 +302,9 @@ internal class BrowserSaveCoordinator(
         pending.remove(token)
         runCatching { onReviewClosed(token) }
         entry.clear()
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.BrowserSaveReviewFinished(result.name)
+        }
         if (result == VaultRepository.AutomaticWriteResult.DONE ||
             result == VaultRepository.AutomaticWriteResult.UNKNOWN
         ) {

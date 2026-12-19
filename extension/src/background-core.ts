@@ -14,6 +14,10 @@ import {
   type VerifiedPopupSender,
 } from "./background-sender.js";
 import {
+  sanitizeOriginTag,
+  type ExtensionTransitionObserver,
+} from "./shared/runtime-observer.js";
+import {
   type ActiveTabOriginInfo,
   type BackgroundRequest,
   type BackgroundResponse,
@@ -93,6 +97,7 @@ export interface BackgroundDeps {
   checkTabReceiver?: (tabId: number, options: { frameId: number; documentId?: string }) => Promise<boolean>;
   now?: () => number;
   fillTimeoutMs?: number;
+  onTransition?: ExtensionTransitionObserver;
 }
 
 type FillCancelCode = "CANCELLED" | "EXPIRED" | "TAB_CLOSED" | "TARGET_CHANGED";
@@ -152,6 +157,11 @@ export class BackgroundController {
     active.cancelCode = errorCode;
     active.cancelReason = reason;
     this.activeFill = null;
+    this.deps.onTransition?.({
+      kind: "bg_fill_cancelled",
+      reqId: active.reqId,
+      errorCode,
+    });
     active.resolveCancel();
     return true;
   }
@@ -658,6 +668,15 @@ export class BackgroundController {
       });
 
       if (!frameCheck.ok) {
+        const crossOrigin = frameCheck.errorCode === "ORIGIN_MISMATCH" ||
+          sanitizeOriginTag(trustedFrameUrlOrOrigin) !== sanitizeOriginTag(topLevelUrl);
+        this.deps.onTransition?.({
+          kind: "bg_fill_preflight_rejected",
+          originTag: sanitizeOriginTag(trustedFrameUrlOrOrigin),
+          topOriginTag: sanitizeOriginTag(topLevelUrl),
+          crossOrigin,
+          errorCode: frameCheck.errorCode,
+        });
         return {
           ok: false,
           errorCode: frameCheck.errorCode,
@@ -698,6 +717,13 @@ export class BackgroundController {
               allowDevLocalhost: allowLocalhost,
             });
             if (!liveFrameCheck.ok || liveFrameCheck.origin !== frameCheck.origin) {
+              this.deps.onTransition?.({
+                kind: "bg_fill_preflight_rejected",
+                originTag: sanitizeOriginTag(frame.url),
+                topOriginTag: sanitizeOriginTag(topLevelUrl),
+                crossOrigin: true,
+                errorCode: "ORIGIN_MISMATCH",
+              });
               return {
                 ok: false,
                 errorCode: "ORIGIN_MISMATCH",
@@ -778,6 +804,14 @@ export class BackgroundController {
         allowDevLocalhost: allowLocalhost,
       });
       if (!originCheck.ok) {
+        const tag = sanitizeOriginTag(tab.url);
+        this.deps.onTransition?.({
+          kind: "bg_fill_preflight_rejected",
+          originTag: tag,
+          topOriginTag: tag,
+          crossOrigin: false,
+          errorCode: originCheck.errorCode,
+        });
         return {
           ok: false,
           errorCode: originCheck.errorCode,
@@ -868,6 +902,13 @@ export class BackgroundController {
       if (!available) return { ok: false, errorCode: "NO_RECEIVER", error: "Reload the localhost page and retry." };
     }
     req.phase = "requested";
+    this.deps.onTransition?.({
+      kind: "bg_fill_started",
+      reqId: req.reqId,
+      originTag: sanitizeOriginTag(params.origin),
+      topOriginTag: sanitizeOriginTag(params.topLevelOrigin),
+      action: params.action,
+    });
 
     const nativePromise = this.deps.sendNativeMessage<FillData>(NATIVE_HOST_NAME, {
       cmd: "fill",
@@ -892,6 +933,10 @@ export class BackgroundController {
             late.data.secret = "";
             late.data.username = "";
           }
+          this.deps.onTransition?.({
+            kind: "bg_fill_late_response_discarded",
+            reqId: req.reqId,
+          });
         },
         () => undefined
       );
@@ -899,6 +944,13 @@ export class BackgroundController {
     }
 
     if (raceResult.kind === "error") {
+      this.deps.onTransition?.({
+        kind: "bg_fill_response_received",
+        reqId: req.reqId,
+        status: "ERROR",
+        accepted: false,
+        errorCode: "NATIVE_DISCONNECTED",
+      });
       return {
         ok: false,
         errorCode: "NATIVE_DISCONNECTED",
@@ -911,6 +963,13 @@ export class BackgroundController {
 
     const nativeRes = raceResult.res;
     if (!nativeRes || typeof nativeRes !== "object") {
+      this.deps.onTransition?.({
+        kind: "bg_fill_response_received",
+        reqId: req.reqId,
+        status: "ERROR",
+        accepted: false,
+        errorCode: "NATIVE_INVALID_RESPONSE",
+      });
       return {
         ok: false,
         errorCode: "NATIVE_INVALID_RESPONSE",
@@ -924,11 +983,22 @@ export class BackgroundController {
 
     try {
       if (!this.isRequestStillActive(req)) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_late_response_discarded",
+          reqId: req.reqId,
+        });
         return this.cancelledResponse(req);
       }
 
       const responseNow = this.now();
       if (responseNow < req.startedAtMs || responseNow >= req.deadlineMs) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_response_received",
+          reqId: req.reqId,
+          status: "EXPIRED",
+          accepted: false,
+          errorCode: "EXPIRED",
+        });
         return {
           ok: false,
           errorCode: "EXPIRED",
@@ -942,14 +1012,29 @@ export class BackgroundController {
       req.deadlineTimer = null;
 
       if (!nativeRes.ok || !fillData) {
+        const code = fillData?.status ?? "NATIVE_ERROR";
+        this.deps.onTransition?.({
+          kind: "bg_fill_response_received",
+          reqId: req.reqId,
+          status: code,
+          accepted: false,
+          errorCode: code,
+        });
         return {
           ok: false,
-          errorCode: fillData?.status ?? "NATIVE_ERROR",
+          errorCode: code,
           error: nativeRes.error ?? "Fill request failed.",
         };
       }
 
       if (fillData.status !== "APPROVED") {
+        this.deps.onTransition?.({
+          kind: "bg_fill_response_received",
+          reqId: req.reqId,
+          status: fillData.status,
+          accepted: false,
+          errorCode: fillData.status,
+        });
         return {
           ok: false,
           errorCode: fillData.status,
@@ -958,6 +1043,13 @@ export class BackgroundController {
       }
 
       if (fillData.origin !== params.origin) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_target_aborted",
+          reqId: req.reqId,
+          reason: "origin",
+          errorCode: "ORIGIN_MISMATCH",
+          originTag: sanitizeOriginTag(fillData.origin),
+        });
         return {
           ok: false,
           errorCode: "ORIGIN_MISMATCH",
@@ -969,6 +1061,12 @@ export class BackgroundController {
         typeof fillData.max_use_ttl_ms !== "number" ||
         !getWasmBindings().validate_fill_ttl_ms(fillData.max_use_ttl_ms)
       ) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_target_aborted",
+          reqId: req.reqId,
+          reason: "ttl",
+          errorCode: "INVALID_TTL",
+        });
         return {
           ok: false,
           errorCode: "INVALID_TTL",
@@ -977,6 +1075,13 @@ export class BackgroundController {
       }
 
       if (!secret) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_response_received",
+          reqId: req.reqId,
+          status: "EMPTY_SECRET",
+          accepted: false,
+          errorCode: "EMPTY_SECRET",
+        });
         return {
           ok: false,
           errorCode: "EMPTY_SECRET",
@@ -991,6 +1096,12 @@ export class BackgroundController {
           !Number.isSafeInteger(fillData.received_at_ms) ||
           fillData.received_at_ms <= 0
         ) {
+          this.deps.onTransition?.({
+            kind: "bg_fill_target_aborted",
+            reqId: req.reqId,
+            reason: "ttl",
+            errorCode: "INVALID_TTL",
+          });
           return {
             ok: false,
             errorCode: "INVALID_TTL",
@@ -999,6 +1110,12 @@ export class BackgroundController {
         }
         if (fillData.received_at_ms <= responseNow) {
           if (responseNow - fillData.received_at_ms > fillData.max_use_ttl_ms) {
+            this.deps.onTransition?.({
+              kind: "bg_fill_target_aborted",
+              reqId: req.reqId,
+              reason: "ttl",
+              errorCode: "EXPIRED",
+            });
             return {
               ok: false,
               errorCode: "EXPIRED",
@@ -1009,6 +1126,12 @@ export class BackgroundController {
         } else {
           const leadMs = fillData.received_at_ms - responseNow;
           if (leadMs > MAX_IPC_CLOCK_SKEW_MS) {
+            this.deps.onTransition?.({
+              kind: "bg_fill_target_aborted",
+              reqId: req.reqId,
+              reason: "ttl",
+              errorCode: "EXPIRED",
+            });
             return {
               ok: false,
               errorCode: "EXPIRED",
@@ -1021,10 +1144,23 @@ export class BackgroundController {
         issuedAtMs = responseNow;
       }
 
+      this.deps.onTransition?.({
+        kind: "bg_fill_response_received",
+        reqId: req.reqId,
+        status: "APPROVED",
+        accepted: true,
+      });
+
       // Re-check current tab, focus, and frame right before delivering secret to target.
       const currentTab = await this.deps.getTab(params.targetTabId);
       if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
       if (!currentTab || typeof currentTab.url !== "string") {
+        this.deps.onTransition?.({
+          kind: "bg_fill_target_aborted",
+          reqId: req.reqId,
+          reason: "tab",
+          errorCode: "TAB_CLOSED",
+        });
         return {
           ok: false,
           errorCode: "TAB_CLOSED",
@@ -1032,6 +1168,12 @@ export class BackgroundController {
         };
       }
       if (currentTab.active === false) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_target_aborted",
+          reqId: req.reqId,
+          reason: "tab",
+          errorCode: "TAB_INACTIVE",
+        });
         return {
           ok: false,
           errorCode: "TAB_INACTIVE",
@@ -1043,6 +1185,12 @@ export class BackgroundController {
         currentTab.windowId !== undefined &&
         currentTab.windowId !== req.targetWindowId
       ) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_target_aborted",
+          reqId: req.reqId,
+          reason: "window",
+          errorCode: "TARGET_CHANGED",
+        });
         return {
           ok: false,
           errorCode: "TARGET_CHANGED",
@@ -1056,6 +1204,13 @@ export class BackgroundController {
         allowDevLocalhost: allowLocalhost,
       });
       if (!currentOriginCheck.ok || currentOriginCheck.origin !== params.origin) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_target_aborted",
+          reqId: req.reqId,
+          reason: "origin",
+          errorCode: "ORIGIN_MISMATCH",
+          originTag: sanitizeOriginTag(currentTab.url),
+        });
         return {
           ok: false,
           errorCode: "ORIGIN_MISMATCH",
@@ -1068,6 +1223,12 @@ export class BackgroundController {
         const currentWin = await this.deps.getWindow(targetWinId);
         if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
         if (!currentWin || currentWin.focused === false) {
+          this.deps.onTransition?.({
+            kind: "bg_fill_target_aborted",
+            reqId: req.reqId,
+            reason: "window",
+            errorCode: "WINDOW_UNFOCUSED",
+          });
           return {
             ok: false,
             errorCode: "WINDOW_UNFOCUSED",
@@ -1080,6 +1241,12 @@ export class BackgroundController {
         const currentFrame = await this.deps.getFrame(params.targetTabId, params.targetFrameId);
         if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
         if (currentFrame === null) {
+          this.deps.onTransition?.({
+            kind: "bg_fill_target_aborted",
+            reqId: req.reqId,
+            reason: "frame",
+            errorCode: "FRAME_CHANGED",
+          });
           return {
             ok: false,
             errorCode: "FRAME_CHANGED",
@@ -1092,6 +1259,12 @@ export class BackgroundController {
             currentFrame.documentId &&
             currentFrame.documentId !== req.targetDocumentId
           ) {
+            this.deps.onTransition?.({
+              kind: "bg_fill_target_aborted",
+              reqId: req.reqId,
+              reason: "frame",
+              errorCode: "FRAME_CHANGED",
+            });
             return {
               ok: false,
               errorCode: "FRAME_CHANGED",
@@ -1105,6 +1278,13 @@ export class BackgroundController {
               allowDevLocalhost: allowLocalhost,
             });
             if (!currentFrameCheck.ok || currentFrameCheck.origin !== params.origin) {
+              this.deps.onTransition?.({
+                kind: "bg_fill_target_aborted",
+                reqId: req.reqId,
+                reason: "origin",
+                errorCode: "ORIGIN_MISMATCH",
+                originTag: sanitizeOriginTag(currentFrame.url),
+              });
               return {
                 ok: false,
                 errorCode: "ORIGIN_MISMATCH",
@@ -1122,6 +1302,12 @@ export class BackgroundController {
         preDeliverNow < issuedAtMs ||
         preDeliverNow - issuedAtMs > fillData.max_use_ttl_ms
       ) {
+        this.deps.onTransition?.({
+          kind: "bg_fill_target_aborted",
+          reqId: req.reqId,
+          reason: "ttl",
+          errorCode: "EXPIRED",
+        });
         return {
           ok: false,
           errorCode: "EXPIRED",
@@ -1150,12 +1336,22 @@ export class BackgroundController {
           }
         );
         if (!ack || !ack.ok) {
+          this.deps.onTransition?.({
+            kind: "bg_fill_inject_failed",
+            reqId: req.reqId,
+            errorCode: "INJECT_FAILED",
+          });
           return {
             ok: false,
             errorCode: "INJECT_FAILED",
             error: ack?.error ?? "No fillable password form found on page.",
           };
         }
+        this.deps.onTransition?.({
+          kind: "bg_fill_delivered",
+          reqId: req.reqId,
+          filledFields: ack.filledFields,
+        });
         return {
           ok: true,
           data: {
@@ -1164,9 +1360,15 @@ export class BackgroundController {
           },
         };
       } catch (err) {
+        const code = req.targetDocumentId ? "FRAME_CHANGED" : "INJECT_FAILED";
+        this.deps.onTransition?.({
+          kind: "bg_fill_inject_failed",
+          reqId: req.reqId,
+          errorCode: code,
+        });
         return {
           ok: false,
-          errorCode: req.targetDocumentId ? "FRAME_CHANGED" : "INJECT_FAILED",
+          errorCode: code,
           error:
             err instanceof Error
               ? err.message

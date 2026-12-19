@@ -119,12 +119,26 @@ object BleChunkCodec {
     }
 }
 
-class BleFrameReassembler(maxChunkSize: Int = ProtocolFraming.MAX_FRAME_BYTES + BleChunkCodec.HEADER_BYTES) {
+class BleFrameReassembler(
+    maxChunkSize: Int = ProtocolFraming.MAX_FRAME_BYTES + BleChunkCodec.HEADER_BYTES
+) {
+    @Volatile
+    private var transitionObserver: com.localpass.app.conformance.RuntimeTransitionListener? = null
+
+    internal constructor(
+        maxChunkSize: Int = ProtocolFraming.MAX_FRAME_BYTES + BleChunkCodec.HEADER_BYTES,
+        transitionObserver: com.localpass.app.conformance.RuntimeTransitionListener
+    ) : this(maxChunkSize) {
+        this.transitionObserver = transitionObserver
+    }
     private val codec = FfiBleChunkCodec(maxChunkSize.coerceAtLeast(BleChunkCodec.MIN_MTU).toUInt())
 
     @Synchronized
     fun reset() {
         codec.reset()
+        com.localpass.app.conformance.RuntimeTransitionBus.emitTo(transitionObserver) {
+            com.localpass.app.conformance.RuntimeTransition.BleReassemblerReset
+        }
     }
 
     @Synchronized
@@ -132,9 +146,32 @@ class BleFrameReassembler(maxChunkSize: Int = ProtocolFraming.MAX_FRAME_BYTES + 
         require(packet.size > BleChunkCodec.HEADER_BYTES) {
             "BLE chunk too short: ${packet.size} bytes"
         }
+        val flags = packet[0].toInt() and 0xFF
+        val isStart = (flags and 0x01) != 0
+        val isEnd = (flags and 0x02) != 0
+        val seq = ((packet[1].toInt() and 0xFF) shl 8) or (packet[2].toInt() and 0xFF)
         return try {
-            codec.pushChunk(packet)
+            val completed = codec.pushChunk(packet)
+            com.localpass.app.conformance.RuntimeTransitionBus.emitTo(transitionObserver) {
+                com.localpass.app.conformance.RuntimeTransition.BleChunkProcessed(
+                    isStart = isStart,
+                    isEnd = isEnd,
+                    seq = seq,
+                    validHeader = true,
+                    outcome = if (completed != null) "completed" else "accepted"
+                )
+            }
+            completed
         } catch (error: MobileFfiException) {
+            com.localpass.app.conformance.RuntimeTransitionBus.emitTo(transitionObserver) {
+                com.localpass.app.conformance.RuntimeTransition.BleChunkProcessed(
+                    isStart = isStart,
+                    isEnd = isEnd,
+                    seq = seq,
+                    validHeader = true,
+                    outcome = "reset"
+                )
+            }
             throw IOException(error.message ?: "BLE chunk reassembly failed", error)
         }
     }

@@ -2,6 +2,10 @@ import { createNativeDomAccess, getFormInputs, getInputForm, isTrulyVisible, typ
 import { domHttpsOrigin, permitsGesture, resolveGenerationSubmission, resolveSaveSubmission } from "./content-save-policy.js";
 import { scheduleDeadline, type TimerHandle } from "./shared/timers.js";
 import {
+  sanitizeOriginTag,
+  type ExtensionTransitionObserver,
+} from "./shared/runtime-observer.js";
+import {
   utf8Length,
   type GenFillAck,
   type GenPlaceMessage,
@@ -14,6 +18,10 @@ type FormFields = { form: HTMLFormElement; passwords: HTMLInputElement[]; accoun
 type Armed = { dom: DomAccessAdapter; request: SaveArm; fields: FormFields; expired: boolean; used: boolean; generatedMode: boolean; timer: TimerHandle };
 let armed: Armed | null = null;
 let listenerDom: DomAccessAdapter | null = null;
+let saveContentObserver: ExtensionTransitionObserver | null = null;
+export function setSaveContentObserver(observer: ExtensionTransitionObserver | null): void {
+  saveContentObserver = observer;
+}
 const consumedGenOperations = new Set<string>();
 let gesture: { form: HTMLFormElement; submitter: HTMLElement | null; at: number } | null = null;
 let indicator: HTMLDivElement | null = null;
@@ -180,7 +188,11 @@ function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | n
       currentCanonicalHttpsOrigin() !== snapshot.request.origin || !snapshot.dom.connected(snapshot.fields.form) ||
       !sameFields(snapshot.fields, fieldsFor(snapshot.fields.form, snapshot.dom))) return;
   const destination = submissionDestination(event, snapshot.fields.form, submitter, snapshot.generatedMode);
-  if (!destination) { abort(snapshot); return; }
+  if (!destination) {
+    saveContentObserver?.({ kind: "content_save_captured", accepted: false, generatedMode: snapshot.generatedMode });
+    abort(snapshot);
+    return;
+  }
   snapshot.used = true;
   snapshot.timer.cancel();
   showIndicator(snapshot.fields.passwords[0]!, "LocalPass: sending for phone review");
@@ -190,18 +202,32 @@ function capture(event: SubmitEvent, snapshot: Armed, submitter: HTMLElement | n
   if (!account || accountLength === null || accountLength > 512 || Date.now() >= deadlineMs ||
       (snapshot.request.mode === "replace" && account !== snapshot.request.account) ||
       (snapshot.request.mode === "create" && !snapshot.fields.account) ||
-      (snapshot.generatedMode && account !== snapshot.request.account)) { abort(snapshot); return; }
+      (snapshot.generatedMode && account !== snapshot.request.account)) {
+    saveContentObserver?.({ kind: "content_save_captured", accepted: false, generatedMode: snapshot.generatedMode });
+    abort(snapshot);
+    return;
+  }
   let password = valueOf(snapshot.fields.passwords[0]!, snapshot.dom);
   let confirmation = snapshot.fields.passwords[1] ? valueOf(snapshot.fields.passwords[1], snapshot.dom) : password;
   const size = utf8Length(password);
-  if (size === null || size < 1 || size > 1024 || password !== confirmation || Date.now() >= deadlineMs) { password = ""; confirmation = ""; abort(snapshot); return; }
+  if (size === null || size < 1 || size > 1024 || password !== confirmation || Date.now() >= deadlineMs) {
+    password = "";
+    confirmation = "";
+    saveContentObserver?.({ kind: "content_save_captured", accepted: false, generatedMode: snapshot.generatedMode });
+    abort(snapshot);
+    return;
+  }
   const message: SaveCandidate = { type: "LOCALPASS_SAVE_CANDIDATE", operationId: snapshot.request.operationId,
     username: account, password, destination, deadlineMs };
   let sent: Promise<unknown>;
   try { sent = chrome.runtime.sendMessage(message); } catch {
-    message.password = ""; password = ""; confirmation = ""; abort(snapshot); return;
+    message.password = ""; password = ""; confirmation = "";
+    saveContentObserver?.({ kind: "content_save_captured", accepted: false, generatedMode: snapshot.generatedMode });
+    abort(snapshot);
+    return;
   }
   message.password = ""; password = ""; confirmation = "";
+  saveContentObserver?.({ kind: "content_save_captured", accepted: true, generatedMode: snapshot.generatedMode });
   void sent.then((value: unknown) => {
     const reply = value as { ok?: boolean; data?: { status?: string } } | undefined;
     if (!reply?.ok) showIndicator(snapshot.fields.passwords[0]!, "LocalPass save status unknown");
@@ -228,11 +254,13 @@ const onSaveSubmit = (event: SubmitEvent): void => {
   gesture = null;
   if (!(event instanceof SubmitEvent) || !snapshot || snapshot.used || !recent || !submitterGetter) return;
   const submitter = (submitterGetter.call(event) ?? null) as HTMLElement | null;
-  if (!permitsGesture({ trustedSubmit: event.isTrusted, active: navigator.userActivation.isActive,
+  const allowed = permitsGesture({ trustedSubmit: event.isTrusted, active: navigator.userActivation.isActive,
       sameForm: event.target === snapshot.fields.form && recent.form === snapshot.fields.form,
       matchingSubmitter: (!recent.submitter || recent.submitter === submitter) &&
         (!submitter || formFromSubmitter(submitter, snapshot.dom) === snapshot.fields.form),
-      gestureAt: recent.at, now: Date.now() })) return;
+      gestureAt: recent.at, now: Date.now() });
+  saveContentObserver?.({ kind: "content_save_gesture_evaluated", allowed });
+  if (!allowed) return;
   if (snapshot.expired || Date.now() >= snapshot.request.expiresAt) {
     if (event.cancelable) { event.preventDefault(); showUnavailable(); }
     return;
@@ -240,9 +268,13 @@ const onSaveSubmit = (event: SubmitEvent): void => {
   capture(event, snapshot, submitter);
 };
 
-export function initSaveContentListeners(dom: DomAccessAdapter | null = createNativeDomAccess(document)): () => void {
+export function initSaveContentListeners(
+  dom: DomAccessAdapter | null = createNativeDomAccess(document),
+  onTransition?: ExtensionTransitionObserver
+): () => void {
   if (!dom) return () => undefined;
   listenerDom = dom;
+  if (onTransition) saveContentObserver = onTransition;
   document.addEventListener("click", onSaveClick, true);
   document.addEventListener("keydown", onSaveKeydown, true);
   document.addEventListener("submit", onSaveSubmit, false);
@@ -254,6 +286,7 @@ export function initSaveContentListeners(dom: DomAccessAdapter | null = createNa
     armed = null;
     gesture = null;
     if (listenerDom === dom) listenerDom = null;
+    if (onTransition && saveContentObserver === onTransition) saveContentObserver = null;
     indicator?.remove();
     indicator = null;
   };
@@ -335,29 +368,50 @@ function isVisibleAsciiPassword(pw: string, expectedLength: number): boolean {
   return true;
 }
 
-function handleGenPreflight(request: GenPreflightMessage, dom: DomAccessAdapter): GenFillAck {
+function handleGenPreflight(
+  request: GenPreflightMessage,
+  dom: DomAccessAdapter,
+  observer: ExtensionTransitionObserver | null
+): GenFillAck {
   if (typeof request.operationId !== "string" || !request.operationId || consumedGenOperations.has(request.operationId)) {
-    return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
+    const ack: GenFillAck = { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
+    observer?.({ kind: "content_gen_preflight", ok: false, errorCode: ack.errorCode });
+    return ack;
   }
   const check = validateGenContextAndForm(request, dom);
-  return check.ok ? { ok: true } : check.ack;
+  const ack = check.ok ? { ok: true } : check.ack;
+  observer?.({ kind: "content_gen_preflight", ok: ack.ok, ...(ack.errorCode ? { errorCode: ack.errorCode } : {}) });
+  return ack;
 }
 
-function handleGenPlace(request: GenPlaceMessage, dom: DomAccessAdapter): GenFillAck {
+function handleGenPlace(
+  request: GenPlaceMessage,
+  dom: DomAccessAdapter,
+  observer: ExtensionTransitionObserver | null
+): GenFillAck {
   let pw = typeof request.password === "string" ? request.password : "";
   request.password = "";
+  const emitPlace = (ack: GenFillAck): GenFillAck => {
+    observer?.({
+      kind: "content_gen_placed",
+      ok: ack.ok,
+      partiallyFilled: ack.partiallyFilled === true,
+      ...(ack.errorCode ? { errorCode: ack.errorCode } : {}),
+    });
+    return ack;
+  };
   try {
     if (typeof request.operationId !== "string" || !request.operationId || consumedGenOperations.has(request.operationId)) {
-      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." };
+      return emitPlace({ ok: false, errorCode: "INVALID_CONTEXT", error: "Generation command already consumed or invalid." });
     }
     consumedGenOperations.add(request.operationId);
 
     const check = validateGenContextAndForm(request, dom);
     if (!check.ok) {
-      return check.ack;
+      return emitPlace(check.ack);
     }
     if (!isVisibleAsciiPassword(pw, request.policyLength)) {
-      return { ok: false, errorCode: "GENERATION_FAILED", error: "Invalid generated password payload." };
+      return emitPlace({ ok: false, errorCode: "GENERATION_FAILED", error: "Invalid generated password payload." });
     }
 
     const fields = check.fields;
@@ -365,7 +419,7 @@ function handleGenPlace(request: GenPlaceMessage, dom: DomAccessAdapter): GenFil
     try {
       dom.setValue(target1, pw);
     } catch {
-      return { ok: false, errorCode: "GENERATION_FAILED", error: "Failed to write password field." };
+      return emitPlace({ ok: false, errorCode: "GENERATION_FAILED", error: "Failed to write password field." });
     }
 
     if (fields.passwords.length === 2) {
@@ -392,12 +446,12 @@ function handleGenPlace(request: GenPlaceMessage, dom: DomAccessAdapter): GenFil
         armed?.timer.cancel();
         armed = null;
         showIndicator(target1, "LocalPass partially filled. Clear password fields before retrying.");
-        return {
+        return emitPlace({
           ok: false,
           partiallyFilled: true,
           errorCode: "PARTIALLY_FILLED",
           error: "Confirmation field validation failed after first write. Clear password fields before retrying.",
-        };
+        });
       }
       try {
         dom.setValue(target2, pw);
@@ -405,12 +459,12 @@ function handleGenPlace(request: GenPlaceMessage, dom: DomAccessAdapter): GenFil
         armed?.timer.cancel();
         armed = null;
         showIndicator(target1, "LocalPass partially filled. Clear password fields before retrying.");
-        return {
+        return emitPlace({
           ok: false,
           partiallyFilled: true,
           errorCode: "PARTIALLY_FILLED",
           error: "Failed to write confirmation password field. Clear password fields before retrying.",
-        };
+        });
       }
     }
 
@@ -444,13 +498,18 @@ function handleGenPlace(request: GenPlaceMessage, dom: DomAccessAdapter): GenFil
     };
     armed = snapshot;
     showIndicator(snapshot.fields.passwords[0]!, "LocalPass filled generated password. Submit to save.");
-    return { ok: true };
+    return emitPlace({ ok: true });
   } finally {
     pw = "";
   }
 }
 
-export function handleSaveContentMessage(message: unknown, dom: DomAccessAdapter | null = createNativeDomAccess(document)): { ok: boolean } | GenFillAck | null {
+export function handleSaveContentMessage(
+  message: unknown,
+  dom: DomAccessAdapter | null = createNativeDomAccess(document),
+  onTransition?: ExtensionTransitionObserver
+): { ok: boolean } | GenFillAck | null {
+  const observer = onTransition ?? saveContentObserver;
   if (!message || typeof message !== "object") return null;
   const type = (message as { type?: unknown }).type;
   if (!dom) {
@@ -468,23 +527,31 @@ export function handleSaveContentMessage(message: unknown, dom: DomAccessAdapter
       armed.timer.cancel();
       showIndicator(armed.fields.passwords[0]!, "LocalPass save unavailable");
     }
+    observer?.({ kind: "content_save_disarmed", isGeneration: type === "LOCALPASS_GEN_DISARM" });
     return { ok: true };
   }
   if (type === "LOCALPASS_GEN_PREFLIGHT") {
-    return handleGenPreflight(message as GenPreflightMessage, dom);
+    return handleGenPreflight(message as GenPreflightMessage, dom, observer);
   }
   if (type === "LOCALPASS_GEN_PLACE") {
-    return handleGenPlace(message as GenPlaceMessage, dom);
+    return handleGenPlace(message as GenPlaceMessage, dom, observer);
   }
   if (type !== "LOCALPASS_SAVE_ARM") return null;
   const request = message as SaveArm;
+  const originTag = sanitizeOriginTag(request.origin);
   if (window.top !== window || currentCanonicalHttpsOrigin() !== request.origin || !request.origin.startsWith("https://") ||
       typeof request.operationId !== "string" || !["create", "replace"].includes(request.mode) ||
-      typeof request.expiresAt !== "number" || request.expiresAt <= Date.now()) return { ok: false };
+      typeof request.expiresAt !== "number" || request.expiresAt <= Date.now()) {
+    observer?.({ kind: "content_save_armed", accepted: false, mode: String(request.mode), originTag });
+    return { ok: false };
+  }
   const forms = Array.from(Document.prototype.querySelectorAll.call(document, "form")) as HTMLFormElement[];
   const candidates = forms.map((form) => fieldsFor(form, dom)).filter((fields): fields is FormFields => fields !== null &&
     (request.mode === "replace" || fields.account !== null));
-  if (candidates.length !== 1) return { ok: false };
+  if (candidates.length !== 1) {
+    observer?.({ kind: "content_save_armed", accepted: false, mode: request.mode, originTag });
+    return { ok: false };
+  }
   armed?.timer.cancel();
   const snapshot: Armed = { dom, request, fields: candidates[0]!, expired: false, used: false, generatedMode: false,
     timer: scheduleDeadline(() => {
@@ -492,5 +559,6 @@ export function handleSaveContentMessage(message: unknown, dom: DomAccessAdapter
     }, request.expiresAt) };
   armed = snapshot;
   showIndicator(snapshot.fields.passwords[0]!, "LocalPass save ready");
+  observer?.({ kind: "content_save_armed", accepted: true, mode: request.mode, originTag });
   return { ok: true };
 }

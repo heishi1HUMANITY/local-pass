@@ -97,6 +97,9 @@ internal class NativeFillTeardown {
     fun teardown() {
         if (tornDown) return
         tornDown = true
+        com.localpass.app.conformance.RuntimeTransitionBus.emit {
+            com.localpass.app.conformance.RuntimeTransition.NativeFillTornDown(alreadyTornDown = false)
+        }
         val expiry = cancelExpiry; cancelExpiry = null
         expiry?.invoke()
         val activePrompt = prompt; prompt = null

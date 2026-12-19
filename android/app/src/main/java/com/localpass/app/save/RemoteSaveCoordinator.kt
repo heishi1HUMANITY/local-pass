@@ -1,5 +1,9 @@
 package com.localpass.app.save
 
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.RuntimeTransitionListener
+import com.localpass.app.conformance.sanitizePeerTag
 import com.localpass.app.protocol.SaveCommand
 import com.localpass.app.vault.PairingStore
 import com.localpass.app.vault.VaultRepository
@@ -24,7 +28,8 @@ internal class RemoteSaveCoordinator(
     private val onReviewClosed: (String) -> Unit,
     private val onPendingChanged: () -> Unit,
     private val random: SecureRandom = SecureRandom(),
-    private val otherActiveCount: () -> Int = { 0 }
+    private val otherActiveCount: () -> Int = { 0 },
+    private val transitionObserver: RuntimeTransitionListener? = null
 ) : Closeable {
     internal enum class Status { PENDING, DONE, NOT_SAVED, UNKNOWN }
     internal data class QuoteReply(val operationId: ByteArray, val ttlMs: Long)
@@ -47,6 +52,7 @@ internal class RemoteSaveCoordinator(
     private var closed = false
 
     private fun owner(key: ByteArray): String = Base64.getEncoder().encodeToString(key)
+    private fun peerTag(key: ByteArray): String = sanitizePeerTag(pairings.findByPublicKey(key)?.pcId)
     private fun id(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
     private fun authorized(key: ByteArray): Boolean {
         if (closed || key.size != 32 || pairings.findByPublicKey(key) == null) return false
@@ -100,40 +106,66 @@ internal class RemoteSaveCoordinator(
 
     fun quote(peer: ByteArray, session: Any, requestId: ByteArray, timestamp: Long): QuoteReply? = vault.withWriterAuthority {
         expire()
-        if (!authorized(peer)) return@withWriterAuthority null
+        val tag = peerTag(peer)
+        if (!authorized(peer)) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveQuoted(tag, accepted = false) }
+            return@withWriterAuthority null
+        }
         val owner = owner(peer)
         val external = otherActiveCount()
         if (!budget(quoteAttempts, owner, 3) || quotes.values.any { it.owner == owner } ||
             pending.values.any { it.quote.owner == owner } || quotes.size + external >= 4 ||
             pending.size + receipts.size + external >= 4 ||
-            !replay.checkAndRecord(owner, requestId, timestamp)) return@withWriterAuthority null
+            !replay.checkAndRecord(owner, requestId, timestamp)) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveQuoted(tag, accepted = false) }
+            return@withWriterAuthority null
+        }
         val operation = ByteArray(16).also(random::nextBytes)
         val token = id(operation)
-        if (token in quotes || token in pending || token in receipts) return@withWriterAuthority null
+        if (token in quotes || token in pending || token in receipts) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveQuoted(tag, accepted = false) }
+            return@withWriterAuthority null
+        }
         quotes[token] = Quote(owner, session, vault.currentGeneration(), plus(elapsed(), 120_000))
+        RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveQuoted(tag, accepted = true) }
         QuoteReply(operation, 120_000)
     }
 
     fun admit(peer: ByteArray, session: Any, request: SaveCommand.Password): Status = vault.withWriterAuthority {
         expire()
-        if (!authorized(peer)) return@withWriterAuthority Status.NOT_SAVED
+        val modeTag = if (request.mode == "create") "create" else "replace"
+        if (!authorized(peer)) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveAdmitted(modeTag, accepted = false) }
+            return@withWriterAuthority Status.NOT_SAVED
+        }
         val owner = owner(peer)
         val operation = id(request.operationId)
-        val quote = quotes[operation] ?: return@withWriterAuthority Status.NOT_SAVED
-        if (quote.owner != owner || quote.session !== session) return@withWriterAuthority Status.NOT_SAVED
+        val quote = quotes[operation] ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveAdmitted(modeTag, accepted = false) }
+            return@withWriterAuthority Status.NOT_SAVED
+        }
+        if (quote.owner != owner || quote.session !== session) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveAdmitted(modeTag, accepted = false) }
+            return@withWriterAuthority Status.NOT_SAVED
+        }
         if (quote.generation != vault.currentGeneration()) {
             quotes.remove(operation)
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveAdmitted(modeTag, accepted = false) }
             return@withWriterAuthority Status.NOT_SAVED
         }
         if (
             pending.size + receipts.size + otherActiveCount() >= 4 ||
-            !replay.checkAndRecord(owner, request.requestId, request.timestampMs)) return@withWriterAuthority Status.NOT_SAVED
+            !replay.checkAndRecord(owner, request.requestId, request.timestampMs)) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveAdmitted(modeTag, accepted = false) }
+            return@withWriterAuthority Status.NOT_SAVED
+        }
         quotes.remove(operation)
         val deadline = minOf(quote.deadline, plus(elapsed(), 60_000))
         val mode = if (request.mode == "create") VaultRepository.AutomaticWriteMode.CREATE else VaultRepository.AutomaticWriteMode.REPLACE
         pending[operation] = Pending(quote, request.origin, request.username, mode, request.password.copyOf(), deadline)
         scheduleExpiry(deadline)
         onPendingChanged()
+        RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveAdmitted(modeTag, accepted = true) }
         Status.PENDING
     }
 
@@ -152,21 +184,33 @@ internal class RemoteSaveCoordinator(
                       cipher: (VaultRepository.DeviceWrap) -> Cipher): VaultRepository.AutomaticWriteChallenge? = vault.withWriterAuthority {
         expire()
         val operation = id(operationId)
-        val entry = pending[operation] ?: return@withWriterAuthority null
-        if (!authorized(peer) || entry.quote.owner != owner(peer) || entry.challenge != null) return@withWriterAuthority null
-        val password = entry.password ?: return@withWriterAuthority null
+        val entry = pending[operation] ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveReviewPrepared(accepted = false) }
+            return@withWriterAuthority null
+        }
+        if (!authorized(peer) || entry.quote.owner != owner(peer) || entry.challenge != null) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveReviewPrepared(accepted = false) }
+            return@withWriterAuthority null
+        }
+        val password = entry.password ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveReviewPrepared(accepted = false) }
+            return@withWriterAuthority null
+        }
         entry.deadline = minOf(entry.deadline, plus(elapsed(), 30_000))
         scheduleExpiry(entry.deadline)
         entry.password = null
         try {
-            vault.prepareAutomaticWrite(entry.quote.owner, operation, entry.origin, entry.username, entry.mode,
+            val challenge = vault.prepareAutomaticWrite(entry.quote.owner, operation, entry.origin, entry.username, entry.mode,
                 password, entry.quote.generation, entry.prompt, cipher).also { entry.challenge = it }
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveReviewPrepared(accepted = true) }
+            challenge
         } catch (_: Exception) {
             password.fill(0)
             pending.remove(operation)
             entry.clear()
             receipts[operation] = Receipt(entry.quote.owner, Status.NOT_SAVED, plus(elapsed(), 120_000))
             onPendingChanged()
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveReviewPrepared(accepted = false) }
             null
         }
     }
@@ -175,9 +219,19 @@ internal class RemoteSaveCoordinator(
                      authenticatedCipher: Cipher, serviceConfirmed: Boolean, valueConfirmed: Boolean): Status = vault.withWriterAuthority {
         expire()
         val operation = id(operationId)
-        val entry = pending[operation] ?: return@withWriterAuthority Status.NOT_SAVED
+        val entry = pending[operation] ?: run {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.RemoteSaveReviewFinished(serviceConfirmed, valueConfirmed, Status.NOT_SAVED.name)
+            }
+            return@withWriterAuthority Status.NOT_SAVED
+        }
         if (!serviceConfirmed || !valueConfirmed || !authorized(peer) || entry.quote.owner != owner(peer) ||
-            entry.challenge !== challenge) return@withWriterAuthority Status.NOT_SAVED
+            entry.challenge !== challenge) {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.RemoteSaveReviewFinished(serviceConfirmed, valueConfirmed, Status.NOT_SAVED.name)
+            }
+            return@withWriterAuthority Status.NOT_SAVED
+        }
         val result = vault.finishAutomaticWrite(challenge, entry.prompt, authenticatedCipher, { source, token ->
             pending[token] === entry && source == entry.quote.owner && entry.deadline > elapsed() && authorized(peer)
         })
@@ -192,25 +246,42 @@ internal class RemoteSaveCoordinator(
         if (status == Status.UNKNOWN) quotes.clear()
         receipts[operation] = Receipt(entry.quote.owner, status, plus(elapsed(), 120_000))
         onPendingChanged()
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.RemoteSaveReviewFinished(serviceConfirmed, valueConfirmed, status.name)
+        }
         if (status == Status.DONE || status == Status.UNKNOWN) onResolution(status)
         status
     }
 
     fun status(peer: ByteArray, requestId: ByteArray, timestamp: Long, operationId: ByteArray): Status = vault.withWriterAuthority {
         expire()
-        if (!authorized(peer)) return@withWriterAuthority Status.UNKNOWN
+        if (!authorized(peer)) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveStatusQueried(Status.UNKNOWN.name) }
+            return@withWriterAuthority Status.UNKNOWN
+        }
         val owner = owner(peer)
-        if (!budget(controlAttempts, owner, 20) || !replay.checkAndRecord(owner, requestId, timestamp)) return@withWriterAuthority Status.UNKNOWN
+        if (!budget(controlAttempts, owner, 20) || !replay.checkAndRecord(owner, requestId, timestamp)) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveStatusQueried(Status.UNKNOWN.name) }
+            return@withWriterAuthority Status.UNKNOWN
+        }
         val operation = id(operationId)
-        if (pending[operation]?.quote?.owner == owner) Status.PENDING
+        val result = if (pending[operation]?.quote?.owner == owner) Status.PENDING
         else receipts[operation]?.takeIf { it.owner == owner }?.status ?: Status.UNKNOWN
+        RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveStatusQueried(result.name) }
+        result
     }
 
     fun cancel(peer: ByteArray, requestId: ByteArray, timestamp: Long, operationId: ByteArray): Status = vault.withWriterAuthority {
         expire()
-        if (!authorized(peer)) return@withWriterAuthority Status.UNKNOWN
+        if (!authorized(peer)) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveCancelled(isOwner = false, Status.UNKNOWN.name) }
+            return@withWriterAuthority Status.UNKNOWN
+        }
         val owner = owner(peer)
-        if (!budget(controlAttempts, owner, 20) || !replay.checkAndRecord(owner, requestId, timestamp)) return@withWriterAuthority Status.UNKNOWN
+        if (!budget(controlAttempts, owner, 20) || !replay.checkAndRecord(owner, requestId, timestamp)) {
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveCancelled(isOwner = false, Status.UNKNOWN.name) }
+            return@withWriterAuthority Status.UNKNOWN
+        }
         val operation = id(operationId)
         val entry = pending[operation]
         if (entry?.quote?.owner == owner) {
@@ -219,10 +290,16 @@ internal class RemoteSaveCoordinator(
             entry.clear()
             receipts[operation] = Receipt(owner, Status.NOT_SAVED, plus(elapsed(), 120_000))
             onPendingChanged()
+            RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveCancelled(isOwner = true, Status.NOT_SAVED.name) }
             Status.NOT_SAVED
         } else {
-            if (quotes[operation]?.owner == owner) quotes.remove(operation)
-            receipts[operation]?.takeIf { it.owner == owner }?.status ?: Status.UNKNOWN
+            val ownedQuote = quotes[operation]?.owner == owner
+            if (ownedQuote) quotes.remove(operation)
+            val result = receipts[operation]?.takeIf { it.owner == owner }?.status ?: Status.UNKNOWN
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.RemoteSaveCancelled(isOwner = ownedQuote || result != Status.UNKNOWN, result.name)
+            }
+            result
         }
     }
 
@@ -236,6 +313,7 @@ internal class RemoteSaveCoordinator(
         entry.clear()
         receipts[operation] = Receipt(entry.quote.owner, Status.NOT_SAVED, plus(elapsed(), 120_000))
         onPendingChanged()
+        RuntimeTransitionBus.emitTo(transitionObserver) { RuntimeTransition.RemoteSaveCancelled(isOwner = true, Status.NOT_SAVED.name) }
     }
 
     /** Must run inside the same writer authority as policy revocation/unpair. */

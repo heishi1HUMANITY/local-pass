@@ -1,18 +1,34 @@
 package com.localpass.app.conformance
 
 import android.security.keystore.KeyPermanentlyInvalidatedException
+import com.localpass.app.FillSessionCoordinator
 import com.localpass.app.VaultUnlockSession
 import com.localpass.app.crypto.BackupCrypto
 import com.localpass.app.crypto.BackupVaultEntry
 import com.localpass.app.crypto.BackupVaultSnapshot
+import com.localpass.app.crypto.PairingKeyWrapper
 import com.localpass.app.crypto.VaultCrypto
 import com.localpass.app.crypto.isUnavailableVaultKey
+import com.localpass.app.save.RemoteSaveCoordinator
+import com.localpass.app.security.SensitiveSurfaceCoordinator
 import com.localpass.app.transport.BleChunkCodec
 import com.localpass.app.transport.BleFrameReassembler
+import com.localpass.app.transport.BleGattTransport
+import com.localpass.app.transport.ListenerSnapshot
+import com.localpass.app.transport.ProtocolFraming
+import com.localpass.app.transport.ReliableFrameTransport
+import com.localpass.app.transport.SessionTransport
+import com.localpass.app.transport.TransportManager
 import com.localpass.app.ui.BackupDraft
 import com.localpass.app.ui.BackupPicker
 import com.localpass.app.ui.PendingBackupPicker
+import com.localpass.app.vault.PairingStore
 import com.localpass.app.vault.VaultRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -26,149 +42,227 @@ import org.junit.rules.TemporaryFolder
 import java.io.IOException
 import java.security.InvalidKeyException
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
 
 class Feat040506ConformanceTest {
 
     @get:Rule
     val temp = TemporaryFolder()
 
+    private class TestPairingKey : PairingKeyWrapper {
+        private val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        override fun protect(plaintext: ByteArray): ByteArray {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            return cipher.iv + cipher.doFinal(plaintext)
+        }
+
+        override fun unprotect(blob: ByteArray): ByteArray {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob.copyOfRange(0, 12)))
+            return cipher.doFinal(blob.copyOfRange(12, blob.size))
+        }
+    }
+
+    private class ClosingFrameTransport(
+        private val onBeforeClose: () -> Unit = {}
+    ) : ReliableFrameTransport {
+        var closed = false
+        override suspend fun readFrame(): ByteArray {
+            onBeforeClose()
+            throw IOException("EOF")
+        }
+        override suspend fun writeFrame(payload: ByteArray) = Unit
+        override fun close() { closed = true }
+    }
+
+    private fun newTransportManager(
+        recorder: RuntimeTraceRecorder
+    ): Pair<TransportManager, CoroutineScope> {
+        val vault = VaultRepository(temp.newFolder("t-vault-${System.nanoTime()}"), { s, t -> s.renameTo(t); Unit }, {}, {}, recorder)
+        vault.initializeNewVault(VaultCrypto.generateDek(), ByteArray(60) { 1 })
+        val pairings = PairingStore(temp.newFolder("t-pair-${System.nanoTime()}"), TestPairingKey(), recorder)
+        val save = RemoteSaveCoordinator(vault, pairings, { 0L }, { 0L }, {}, {}, {}, transitionObserver = recorder)
+        val fills = FillSessionCoordinator(
+            pairings,
+            SensitiveSurfaceCoordinator(),
+            mainDispatcher = Dispatchers.Unconfined,
+            transitionObserver = recorder
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val manager = TransportManager(
+            pairingStore = pairings,
+            vaultRepository = vault,
+            saveCoordinator = save,
+            fillSessions = fills,
+            scope = scope,
+            listenerState = { ListenerSnapshot(visible = false, backgroundListening = false, experimentalBle = true, allowDevLocalhost = false) },
+            advertiserFactory = { null },
+            bleFactory = { throw UnsupportedOperationException("BLE hardware unused in JVM unit test") },
+            transitionObserver = recorder
+        )
+        return manager to scope
+    }
+
     @Test
     fun vaultUnlockWriteRelockAndKeyLossRecoveryEmitValidTraces() {
         val dir = temp.newFolder("feat04-vault")
-        val repo = VaultRepository(dir)
         val dek1 = VaultCrypto.generateDek()
-        repo.initializeNewVault(dek1, ByteArray(60) { 1 })
-        repo.lock()
+        val setupRepo = VaultRepository(dir)
+        setupRepo.initializeNewVault(dek1, ByteArray(60) { 1 })
+        setupRepo.lock()
 
-        // Unlock -> write -> commit -> relock
-        repo.unlockWithDek(dek1)
-        assertTrue(repo.isUnlocked())
-        repo.addOrUpdateEntry(
-            "https://bank.example",
-            "user-01",
-            "synthetic-val-01",
-            expectedGeneration = repo.currentGeneration()
-        )
-        repo.lock()
-        assertFalse(repo.isUnlocked())
+        // Trace 1: live unlock -> write -> commit -> relock
+        RuntimeTraceRecorder().use { recorder ->
+            val repo = VaultRepository(dir, { s, t -> s.renameTo(t); Unit }, {}, {}, recorder)
+            repo.unlockWithDek(dek1)
+            assertTrue(repo.isUnlocked())
+            repo.addOrUpdateEntry(
+                "https://bank.example",
+                "user-01",
+                "synthetic-val-01",
+                expectedGeneration = repo.currentGeneration()
+            )
+            repo.lock()
+            assertFalse(repo.isUnlocked())
 
-        ConformanceTraceBuilder(
-            traceId = "android-feat04-vault-unlock-write-relock",
-            model = "LocalPassVault",
-            feature = "FEAT-04"
-        )
-            .addEvent("Unlock", TraceDecision.ALLOW, 0, params = mapOf("keyTag" to "k1"))
-            .addEvent("BeginWrite", TraceDecision.ALLOW, 0, params = mapOf("valueTag" to "v1"))
-            .addEvent("CommitWrite", TraceDecision.COMPLETE, 0)
-            .addEvent("Relock", TraceDecision.COMPLETE, 0)
-            .writeToDisk()
+            val transitions = recorder.take()
+            assertTrue(transitions.any { it is RuntimeTransition.VaultUnlocked })
+            assertTrue(transitions.any { it is RuntimeTransition.VaultWriteStarted })
+            assertTrue(transitions.any { it is RuntimeTransition.VaultWriteCommitted })
+            assertTrue(transitions.any { it is RuntimeTransition.VaultLocked && it.wasUnlocked })
+            assertTrue(transitions.joinToString("\n").contains("synthetic-val-01").not())
 
-        // Keystore invalidation -> recovery -> unlock with new key
-        assertTrue(
-            InvalidKeyException("Unable to initialize cipher", KeyPermanentlyInvalidatedException())
-                .isUnavailableVaultKey()
-        )
-        val snapshot = BackupVaultSnapshot(
-            createdAt = 1,
-            entries = listOf(
-                BackupVaultEntry(
-                    entryId = "recovered-01",
-                    origin = "https://bank.example",
-                    allowSubdomains = false,
-                    username = "user-01",
-                    secret = "synthetic-val-02",
-                    createdAt = 1,
-                    updatedAt = 1
+            RuntimeTraceProjector.projectVault(
+                ConformanceTraceBuilder(
+                    traceId = "android-feat04-vault-unlock-write-relock",
+                    model = "LocalPassVault",
+                    feature = "FEAT-04"
+                ),
+                transitions = transitions
+            ).writeToDisk()
+        }
+
+        // Trace 2: live unlock -> Keystore invalidation -> recovery -> unlock with new key
+        RuntimeTraceRecorder().use { recorder ->
+            val repo = VaultRepository(dir, { s, t -> s.renameTo(t); Unit }, {}, {}, recorder)
+            repo.unlockWithDek(dek1)
+            assertTrue(
+                InvalidKeyException("Unable to initialize cipher", KeyPermanentlyInvalidatedException())
+                    .isUnavailableVaultKey()
+            )
+            val snapshot = BackupVaultSnapshot(
+                createdAt = 1,
+                entries = listOf(
+                    BackupVaultEntry(
+                        entryId = "recovered-01",
+                        origin = "https://bank.example",
+                        allowSubdomains = false,
+                        username = "user-01",
+                        secret = "synthetic-val-02",
+                        createdAt = 1,
+                        updatedAt = 1
+                    )
                 )
             )
-        )
-        val recoveryKey = BackupCrypto.generateRecoveryKey()
-        val lpbk = BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase = null)
-        val restored = BackupCrypto.restoreBackup(lpbk, recoveryKey, passphrase = null)
-        val dek2 = VaultCrypto.generateDek()
-        val keyId2 = UUID.randomUUID()
-        val restoredCount = repo.recoverFromSnapshot(
-            checkNotNull(repo.readDeviceWrap()),
-            restored,
-            dek2,
-            repo.currentGeneration()
-        ) {
-            VaultRepository.DeviceWrap(ByteArray(60) { 2 }, keyId2)
-        }
-        assertEquals(1, restoredCount)
-        assertFalse(repo.isUnlocked())
-        repo.unlockWithDek(dek2)
-        assertTrue(repo.isUnlocked())
+            val recoveryKey = BackupCrypto.generateRecoveryKey()
+            val lpbk = BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase = null)
+            val restored = BackupCrypto.restoreBackup(lpbk, recoveryKey, passphrase = null)
+            val dek2 = VaultCrypto.generateDek()
+            val keyId2 = UUID.randomUUID()
+            val restoredCount = repo.recoverFromSnapshot(
+                checkNotNull(repo.readDeviceWrap()),
+                restored,
+                dek2,
+                repo.currentGeneration()
+            ) {
+                VaultRepository.DeviceWrap(ByteArray(60) { 2 }, keyId2)
+            }
+            assertEquals(1, restoredCount)
+            assertFalse(repo.isUnlocked())
+            repo.unlockWithDek(dek2)
+            assertTrue(repo.isUnlocked())
 
-        ConformanceTraceBuilder(
-            traceId = "android-feat04-vault-key-loss-recovery",
-            model = "LocalPassVault",
-            feature = "FEAT-04"
-        )
-            .addEvent("Unlock", TraceDecision.ALLOW, 0, params = mapOf("keyTag" to "k1"))
-            .addEvent("KeystoreInvalidate", TraceDecision.ABORT, 0, params = mapOf("reason" to "invalidated"))
-            .addEvent("BeginRecovery", TraceDecision.ALLOW, 0, params = mapOf("keyTag" to "k2", "valueTag" to "v1"))
-            .addEvent("CommitRecovery", TraceDecision.COMPLETE, 0)
-            .addEvent("Unlock", TraceDecision.ALLOW, 0, params = mapOf("keyTag" to "k2"))
-            .writeToDisk()
+            val transitions = recorder.take()
+            assertTrue(transitions.any { it is RuntimeTransition.VaultKeyUnavailable && it.invalidated })
+            assertTrue(transitions.any { it is RuntimeTransition.VaultRecoveryStarted })
+            assertTrue(transitions.any { it is RuntimeTransition.VaultRecoveryCommitted })
+
+            RuntimeTraceProjector.projectVault(
+                ConformanceTraceBuilder(
+                    traceId = "android-feat04-vault-key-loss-recovery",
+                    model = "LocalPassVault",
+                    feature = "FEAT-04"
+                ),
+                transitions = transitions
+            ).writeToDisk()
+        }
     }
 
     @Test
     fun backupSessionExpiryPickerRejectionAndAtomicRestoreEmitValidTraces() {
         val dir = temp.newFolder("feat05-backup")
-        val repo = VaultRepository(dir)
         val dek = VaultCrypto.generateDek()
-        repo.initializeNewVault(dek, ByteArray(60) { 1 })
+        val setupRepo = VaultRepository(dir)
+        setupRepo.initializeNewVault(dek, ByteArray(60) { 1 })
+        setupRepo.lock()
 
-        val session1 = VaultUnlockSession()
-        val draft = BackupDraft(session1).apply {
-            importPassphrase = "synthetic-passphrase"
-        }
-        val picker = PendingBackupPicker(BackupPicker.Import, session1)
-        assertTrue(picker.canComplete(draft, session1))
+        RuntimeTraceRecorder().use { recorder ->
+            val repo = VaultRepository(dir, { s, t -> s.renameTo(t); Unit }, {}, {}, recorder)
+            // Session 1: unlock -> launch picker -> lock -> reject stale picker
+            repo.unlockWithDek(dek)
+            val session1 = VaultUnlockSession()
+            val draft1 = BackupDraft(session1).apply { importPassphrase = "synthetic-passphrase" }
+            val picker1 = PendingBackupPicker(BackupPicker.Import, session1)
+            draft1.clearIfSessionEnded(null)
+            assertEquals("", draft1.importPassphrase)
+            assertFalse(picker1.canComplete(draft1, null))
 
-        // Session locks/changes while SAF picker is open -> stale picker must be rejected and draft cleared
-        val session2 = VaultUnlockSession()
-        assertFalse(picker.canComplete(draft, null))
-        assertFalse(picker.canComplete(draft, session2))
-        draft.clearIfSessionEnded(null)
-        assertEquals("", draft.importPassphrase)
+            // Session 2: unlock -> launch picker -> allow -> atomic restore
+            repo.unlockWithDek(dek)
+            val session2 = VaultUnlockSession()
+            val draft2 = BackupDraft(session2)
+            val picker2 = PendingBackupPicker(BackupPicker.Import, session2)
+            assertTrue(picker2.canComplete(draft2, session2))
 
-        // Fresh session with valid LPBK performs atomic restore
-        val snapshot = BackupVaultSnapshot(
-            createdAt = 1,
-            entries = listOf(
-                BackupVaultEntry(
-                    entryId = "entry-01",
-                    origin = "https://bank.example",
-                    allowSubdomains = false,
-                    username = "user-01",
-                    secret = "synthetic-cred-01",
-                    createdAt = 1,
-                    updatedAt = 1
+            val snapshot = BackupVaultSnapshot(
+                createdAt = 1,
+                entries = listOf(
+                    BackupVaultEntry(
+                        entryId = "entry-01",
+                        origin = "https://bank.example",
+                        allowSubdomains = false,
+                        username = "user-01",
+                        secret = "synthetic-cred-01",
+                        createdAt = 1,
+                        updatedAt = 1
+                    )
                 )
             )
-        )
-        val recoveryKey = BackupCrypto.generateRecoveryKey()
-        val lpbk = BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase = null)
-        val restored = BackupCrypto.restoreBackup(lpbk, recoveryKey, passphrase = null)
-        repo.importSnapshot(restored, merge = false, expectedGeneration = repo.currentGeneration())
-        assertEquals(1, repo.listEntries().size)
+            val recoveryKey = BackupCrypto.generateRecoveryKey()
+            val lpbk = BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase = null)
+            val restored = BackupCrypto.restoreBackup(lpbk, recoveryKey, passphrase = null)
+            repo.importSnapshot(restored, merge = false, expectedGeneration = repo.currentGeneration())
+            assertEquals(1, repo.listEntries().size)
 
-        ConformanceTraceBuilder(
-            traceId = "android-feat05-backup-session-expiry",
-            model = "LocalPassBackup",
-            feature = "FEAT-05"
-        )
-            .addEvent("UnlockSession", TraceDecision.ALLOW, 0)
-            .addEvent("LaunchPicker", TraceDecision.ALLOW, 1)
-            .addEvent("LockSession", TraceDecision.COMPLETE, 2)
-            .addEvent("CompletePicker", TraceDecision.REJECT, 3, params = mapOf("lpbkAuth" to "valid", "valueTag" to "b1"))
-            .addEvent("UnlockSession", TraceDecision.ALLOW, 4)
-            .addEvent("LaunchPicker", TraceDecision.ALLOW, 5)
-            .addEvent("CompletePicker", TraceDecision.ALLOW, 6, params = mapOf("lpbkAuth" to "valid", "valueTag" to "b1"))
-            .addEvent("CommitRestore", TraceDecision.COMPLETE, 7)
-            .writeToDisk()
+            val transitions = recorder.take()
+            assertTrue(transitions.any { it is RuntimeTransition.BackupSessionLocked })
+            assertTrue(transitions.any { it is RuntimeTransition.BackupPickerEvaluated && !it.allowed })
+            assertTrue(transitions.any { it is RuntimeTransition.BackupPickerEvaluated && it.allowed })
+            assertTrue(transitions.any { it is RuntimeTransition.BackupRestoreCommitted })
+            assertTrue(transitions.joinToString("\n").contains("synthetic-passphrase").not())
+
+            RuntimeTraceProjector.projectBackup(
+                ConformanceTraceBuilder(
+                    traceId = "android-feat05-backup-session-expiry",
+                    model = "LocalPassBackup",
+                    feature = "FEAT-05"
+                ),
+                transitions = transitions
+            ).writeToDisk()
+        }
 
         // Scenario replay for expired unlock-session picker rejection (valid + deliberate mismatch)
         val scenario = ScenarioDefinition(
@@ -201,70 +295,102 @@ class Feat040506ConformanceTest {
     }
 
     @Test
-    fun bleChunkReassemblyAndResetEmitValidTraces() {
-        val payload = ByteArray(48) { (it + 1).toByte() }
-        val chunks = BleChunkCodec.chunkFramePayload(payload, mtu = 23)
-        assertTrue(chunks.size >= 2)
+    fun bleChunkReassemblyAndResetEmitValidTraces(): Unit = runBlocking {
+        // Trace 1: BLE session demux -> chunk -> complete -> out-of-order reset -> disconnect
+        RuntimeTraceRecorder().use { recorder ->
+            val (manager, scope) = newTransportManager(recorder)
+            try {
+                val payload = ByteArray(30) { (it + 1).toByte() }
+                val chunks = BleChunkCodec.chunkFramePayload(payload, mtu = 23)
+                assertEquals("Expected 2 BLE chunks within MaxSeq=2", 2, chunks.size)
 
-        val reassembler = BleFrameReassembler()
-        var completed: ByteArray? = null
-        for (chunk in chunks) {
-            completed = reassembler.feedChunk(chunk)
+                val frame = ClosingFrameTransport {
+                    val reassembler = BleFrameReassembler(transitionObserver = recorder)
+                    var completed: ByteArray? = null
+                    for (chunk in chunks) {
+                        completed = reassembler.feedChunk(chunk)
+                    }
+                    assertNotNull(completed)
+                    assertArrayEquals(payload, completed)
+
+                    assertThrows(IOException::class.java) {
+                        reassembler.feedChunk(chunks.last())
+                    }
+                }
+                manager.handleIncomingSession(SessionTransport.BLE, ProtocolFraming.DEMUX_FILL, frame)
+                assertTrue(frame.closed)
+
+                val transitions = recorder.take()
+                assertTrue(transitions.any { it is RuntimeTransition.TransportDemuxEvaluated && it.transport == "ble" && it.accepted })
+                assertTrue(transitions.any { it is RuntimeTransition.BleChunkProcessed && it.outcome == "completed" })
+                assertTrue(transitions.any { it is RuntimeTransition.BleChunkProcessed && it.outcome == "reset" })
+                assertTrue(transitions.any { it is RuntimeTransition.TransportDisconnected && it.transport == "ble" })
+
+                RuntimeTraceProjector.projectTransport(
+                    ConformanceTraceBuilder(
+                        traceId = "android-feat06-ble-reassembly-reset",
+                        model = "LocalPassTransport",
+                        feature = "FEAT-06"
+                    ),
+                    transitions = transitions
+                ).writeToDisk()
+            } finally {
+                scope.cancel()
+            }
         }
-        assertNotNull(completed)
-        assertArrayEquals(payload, completed)
 
-        // Out-of-order continuation chunk without START must throw & reset
-        assertThrows(IOException::class.java) {
-            reassembler.feedChunk(chunks.last())
+        // Trace 2: save-over-BLE rejected by live TransportManager
+        RuntimeTraceRecorder().use { recorder ->
+            val (manager, scope) = newTransportManager(recorder)
+            try {
+                val frame = ClosingFrameTransport()
+                manager.handleIncomingSession(SessionTransport.BLE, ProtocolFraming.DEMUX_SAVE, frame)
+                assertTrue(frame.closed)
+
+                val transitions = recorder.take()
+                assertTrue(transitions.any { it is RuntimeTransition.TransportDemuxEvaluated && it.transport == "ble" && it.kind == "save" && !it.accepted })
+
+                RuntimeTraceProjector.projectTransport(
+                    ConformanceTraceBuilder(
+                        traceId = "android-feat06-save-over-ble-rejected",
+                        model = "LocalPassTransport",
+                        feature = "FEAT-06"
+                    ),
+                    transitions = transitions
+                ).writeToDisk()
+            } finally {
+                scope.cancel()
+            }
         }
-        assertNull(reassembler.feedChunk(chunks.first()))
-        val reassembledAfterReset = reassembler.feedChunk(chunks.drop(1).first())
-        // Feed remaining chunks if > 2
-        var finalFrame = reassembledAfterReset
-        for (c in chunks.drop(2)) {
-            finalFrame = reassembler.feedChunk(c)
+    }
+
+    @Test
+    fun saveOverBleAllowedMutationRejectedByRealTlc() = runBlocking {
+        val mutatedTrace = RuntimeTraceRecorder { ev ->
+            if (ev is RuntimeTransition.TransportDemuxEvaluated && ev.transport == "ble" && ev.kind == "save") {
+                ev.copy(accepted = true)
+            } else {
+                ev
+            }
+        }.use { recorder ->
+            val (manager, scope) = newTransportManager(recorder)
+            try {
+                manager.handleIncomingSession(SessionTransport.BLE, ProtocolFraming.DEMUX_SAVE, ClosingFrameTransport())
+                RuntimeTraceProjector.projectTransport(
+                    ConformanceTraceBuilder.ephemeral(
+                        traceId = "android-neg-ble-save",
+                        model = "LocalPassTransport",
+                        feature = "FEAT-06"
+                    ),
+                    recorder.take()
+                ).buildJson()
+            } finally {
+                scope.cancel()
+            }
         }
-        assertArrayEquals(payload, finalFrame)
-
-        ConformanceTraceBuilder(
-            traceId = "android-feat06-ble-reassembly-reset",
-            model = "LocalPassTransport",
-            feature = "FEAT-06"
-        )
-            .addEvent("MdnsDiscover", TraceDecision.ALLOW, 0, params = mapOf("endpoint" to "ble"))
-            .addEvent("SelectEndpoint", TraceDecision.ACCEPT, 0, params = mapOf("endpoint" to "ble"))
-            .addEvent("SendDemux", TraceDecision.ACCEPT, 0, params = mapOf("kind" to "session"))
-            .addEvent(
-                "BlePushChunk",
-                TraceDecision.ACCEPT,
-                1,
-                params = mapOf("isStart" to true, "isEnd" to false, "seq" to 0, "validHeader" to true)
-            )
-            .addEvent(
-                "BlePushChunk",
-                TraceDecision.COMPLETE,
-                2,
-                params = mapOf("isStart" to false, "isEnd" to true, "seq" to 1, "validHeader" to true)
-            )
-            .addEvent(
-                "BlePushChunk",
-                TraceDecision.RESET,
-                3,
-                params = mapOf("isStart" to false, "isEnd" to true, "seq" to 1, "validHeader" to true)
-            )
-            .addEvent("Disconnect", TraceDecision.COMPLETE, 4)
-            .writeToDisk()
-
-        ConformanceTraceBuilder(
-            traceId = "android-feat06-save-over-ble-rejected",
-            model = "LocalPassTransport",
-            feature = "FEAT-06"
-        )
-            .addEvent("MdnsDiscover", TraceDecision.ALLOW, 0, params = mapOf("endpoint" to "ble"))
-            .addEvent("SelectEndpoint", TraceDecision.ACCEPT, 0, params = mapOf("endpoint" to "ble"))
-            .addEvent("SendDemux", TraceDecision.REJECT, 0, params = mapOf("kind" to "save"))
-            .writeToDisk()
+        val outcome = ConformanceTraceChecker.check(mutatedTrace)
+        assertFalse("Mutated save-over-BLE allow must be rejected by TLC: ${outcome.summary}", outcome.ok)
+        assertEquals("tlc", outcome.phase)
     }
 
     private fun backupExecutor(allowStalePicker: Boolean): ScenarioExecutor = ScenarioExecutor { sc ->
