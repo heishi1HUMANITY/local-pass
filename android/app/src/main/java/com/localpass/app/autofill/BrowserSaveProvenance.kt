@@ -1,5 +1,8 @@
 package com.localpass.app.autofill
 
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.sanitizeOriginTag
 import com.localpass.app.protocol.OriginMatcher
 import com.localpass.app.protocol.OriginValidationResult
 
@@ -19,6 +22,17 @@ internal object BrowserSaveProvenance {
         verifiedOrigin(identity, ancestry, releasePins)
 
     internal fun verifiedOrigin(identity: BrowserIdentity, ancestry: List<CommittedFrame>, pins: List<BrowserPin>): String? {
+        val origin = evaluateOrigin(identity, ancestry, pins)
+        RuntimeTransitionBus.emit {
+            RuntimeTransition.BrowserProvenanceChecked(
+                verified = origin != null,
+                originTag = sanitizeOriginTag(origin)
+            )
+        }
+        return origin
+    }
+
+    private fun evaluateOrigin(identity: BrowserIdentity, ancestry: List<CommittedFrame>, pins: List<BrowserPin>): String? {
         val pin = pins.singleOrNull { it.packageName == identity.packageName } ?: return null
         if (identity.signerSha256.isEmpty() || identity.signerSha256 != pin.signerSha256 ||
             identity.version !in pin.versions || ancestry.isEmpty()) return null

@@ -79,4 +79,19 @@ test("extension scenario runner produces exact first-divergence report on delibe
   assert.equal(earlyReport.ok, false);
   assert.equal(earlyReport.divergingStep, 3);
   assert.match(earlyReport.summary, /stopped early at step 3/);
+
+  // 4. Deliberate live runtime transition mutation (save_candidate_result rejected -> accepted)
+  const mutatedTransitionRunner = createExtensionScenarioRunner({
+    transitionMutator: (ev) =>
+      ev.kind === "save_candidate_result" && !ev.accepted
+        ? { kind: "save_candidate_result", accepted: true, status: "PENDING" }
+        : ev,
+  });
+  await mutatedTransitionRunner.prepareScenario(ttlScenario);
+  const mutatedReport = runScenario(ttlScenario, mutatedTransitionRunner);
+  assert.equal(mutatedReport.ok, false);
+  assert.equal(mutatedReport.divergingStep, 8);
+  assert.equal(mutatedReport.expectedDecision, "reject");
+  assert.equal(mutatedReport.actualDecision, "complete");
+  assert.match(mutatedReport.summary, /diverged at step 8 \(Deliver\)/);
 });

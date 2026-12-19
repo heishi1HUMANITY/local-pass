@@ -1,6 +1,9 @@
 package com.localpass.app.protocol
 
 import com.ibm.icu.text.IDNA
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.sanitizeOriginTag
 import uniffi.localpass_core_ffi.FfiCanonicalOrigin
 import uniffi.localpass_core_ffi.MobileFfiException
 import uniffi.localpass_core_ffi.canonicalizeOrigin as ffiCanonicalizeOrigin
@@ -92,16 +95,34 @@ object OriginMatcher {
         topLevelOriginRaw: String,
         allowDevLocalhost: Boolean = false
     ): OriginValidationResult = try {
-        OriginValidationResult.Valid(
-            CanonicalOrigin.fromFfi(
-                ffiValidateRequestOrigins(originRaw, topLevelOriginRaw, allowDevLocalhost)
+        val origin = CanonicalOrigin.fromFfi(
+            ffiValidateRequestOrigins(originRaw, topLevelOriginRaw, allowDevLocalhost)
+        )
+        RuntimeTransitionBus.emit {
+            RuntimeTransition.OriginValidated(
+                allowed = true,
+                crossOrigin = false,
+                idnWarning = origin.idnWarning,
+                originTag = sanitizeOriginTag(origin.canonicalString),
+                topOriginTag = sanitizeOriginTag(topLevelOriginRaw)
             )
-        )
+        }
+        OriginValidationResult.Valid(origin)
     } catch (error: MobileFfiException) {
-        OriginValidationResult.Rejected(
-            error.message ?: "Origin rejected",
-            FillStatus.ORIGIN_MISMATCH
-        )
+        val reason = error.message ?: "Origin rejected"
+        val crossOrigin = originRaw != topLevelOriginRaw ||
+            reason.contains("cross-origin", ignoreCase = true) ||
+            reason.contains("top-level", ignoreCase = true)
+        RuntimeTransitionBus.emit {
+            RuntimeTransition.OriginValidated(
+                allowed = false,
+                crossOrigin = crossOrigin,
+                idnWarning = originRaw.contains("xn--", ignoreCase = true),
+                originTag = sanitizeOriginTag(originRaw),
+                topOriginTag = sanitizeOriginTag(topLevelOriginRaw)
+            )
+        }
+        OriginValidationResult.Rejected(reason, FillStatus.ORIGIN_MISMATCH)
     }
 
     fun matchesEntry(
@@ -109,12 +130,23 @@ object OriginMatcher {
         entryRawOrigin: String,
         allowSubdomains: Boolean,
         allowDevLocalhost: Boolean = false
-    ): Boolean = ffiMatchesEntryOrigin(
-        requestOrigin.toFfi(),
-        entryRawOrigin,
-        allowSubdomains,
-        allowDevLocalhost
-    )
+    ): Boolean {
+        val matched = ffiMatchesEntryOrigin(
+            requestOrigin.toFfi(),
+            entryRawOrigin,
+            allowSubdomains,
+            allowDevLocalhost
+        )
+        RuntimeTransitionBus.emit {
+            RuntimeTransition.OriginEntryMatched(
+                matched = matched,
+                allowSubdomains = allowSubdomains,
+                requestOriginTag = sanitizeOriginTag(requestOrigin.canonicalString),
+                entryOriginTag = sanitizeOriginTag(entryRawOrigin)
+            )
+        }
+        return matched
+    }
 
     fun isRegistrableDomain(asciiHost: String): Boolean = ffiIsRegistrableDomain(asciiHost)
 }

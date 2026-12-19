@@ -1,5 +1,8 @@
 package com.localpass.app.protocol
 
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.RuntimeTransitionListener
 import uniffi.localpass_core_ffi.FfiReplayGuard
 import uniffi.localpass_core_ffi.MobileFfiException
 
@@ -17,6 +20,17 @@ class ReplayGuard(
     private val maxClockSkewMs: Long = DEFAULT_MAX_SKEW_MS,
     private val cacheTtlMs: Long = DEFAULT_CACHE_TTL_MS
 ) {
+    @Volatile
+    private var transitionObserver: RuntimeTransitionListener? = null
+
+    internal constructor(
+        maxClockSkewMs: Long = DEFAULT_MAX_SKEW_MS,
+        cacheTtlMs: Long = DEFAULT_CACHE_TTL_MS,
+        transitionObserver: RuntimeTransitionListener
+    ) : this(maxClockSkewMs, cacheTtlMs) {
+        this.transitionObserver = transitionObserver
+    }
+
     init {
         require(maxClockSkewMs > 0L) { "maxClockSkewMs must be positive" }
         require(cacheTtlMs >= 60_000L) { "cacheTtlMs must be at least 60,000 ms" }
@@ -28,18 +42,40 @@ class ReplayGuard(
         maxCapacity = 4096u
     )
 
+    private fun reqTagOf(requestId: ByteArray): Int =
+        requestId.firstOrNull()?.toInt()?.and(0xFF) ?: 0
+
+    private fun isSkewReason(reason: String): Boolean =
+        reason.contains("skew", ignoreCase = true) ||
+            reason.contains("timestamp", ignoreCase = true) ||
+            reason.contains("expired", ignoreCase = true)
+
     fun checkAndRecord(requestId: ByteArray, timestampMs: Long): ReplayCheckResult {
+        val tag = reqTagOf(requestId)
         if (requestId.size != REQUEST_ID_BYTES) {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.ReplayChecked(tag, accepted = false, clockSkewRejected = false)
+            }
             return ReplayCheckResult.Rejected("Invalid request_id length: ${requestId.size}")
         }
         if (timestampMs < 0L) {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.ReplayChecked(tag, accepted = false, clockSkewRejected = true)
+            }
             return ReplayCheckResult.Rejected("Negative timestamp rejected")
         }
         return try {
             ffi.checkAndRecordNow(requestId, timestampMs.toULong())
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.ReplayChecked(tag, accepted = true, clockSkewRejected = false)
+            }
             ReplayCheckResult.Accepted
         } catch (error: MobileFfiException) {
-            ReplayCheckResult.Rejected(error.message ?: "Replay check rejected")
+            val reason = error.message ?: "Replay check rejected"
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.ReplayChecked(tag, accepted = false, clockSkewRejected = isSkewReason(reason))
+            }
+            ReplayCheckResult.Rejected(reason)
         }
     }
 
@@ -49,10 +85,17 @@ class ReplayGuard(
         nowMs: Long,
         monoNowMs: Long = nowMs
     ): ReplayCheckResult {
+        val tag = reqTagOf(requestId)
         if (requestId.size != REQUEST_ID_BYTES) {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.ReplayChecked(tag, accepted = false, clockSkewRejected = false)
+            }
             return ReplayCheckResult.Rejected("Invalid request_id length: ${requestId.size}")
         }
         if (timestampMs < 0L || nowMs < 0L || monoNowMs < 0L) {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.ReplayChecked(tag, accepted = false, clockSkewRejected = true)
+            }
             return ReplayCheckResult.Rejected("Negative timestamp rejected")
         }
         return try {
@@ -62,9 +105,16 @@ class ReplayGuard(
                 wallNowMs = nowMs.toULong(),
                 monoNowMs = monoNowMs.toULong()
             )
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.ReplayChecked(tag, accepted = true, clockSkewRejected = false)
+            }
             ReplayCheckResult.Accepted
         } catch (error: MobileFfiException) {
-            ReplayCheckResult.Rejected(error.message ?: "Replay check rejected")
+            val reason = error.message ?: "Replay check rejected"
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.ReplayChecked(tag, accepted = false, clockSkewRejected = isSkewReason(reason))
+            }
+            ReplayCheckResult.Rejected(reason)
         }
     }
 

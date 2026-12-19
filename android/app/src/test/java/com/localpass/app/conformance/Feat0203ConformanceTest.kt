@@ -1,216 +1,257 @@
 package com.localpass.app.conformance
 
+import com.localpass.app.FillSessionCoordinator
+import com.localpass.app.crypto.NoiseCrypto
+import com.localpass.app.crypto.PairingKeyWrapper
 import com.localpass.app.protocol.FillAction
+import com.localpass.app.protocol.FillRequest
+import com.localpass.app.protocol.FillResponse
 import com.localpass.app.protocol.FillStatus
 import com.localpass.app.protocol.OriginMatcher
 import com.localpass.app.protocol.OriginValidationResult
 import com.localpass.app.protocol.ReplayCheckResult
 import com.localpass.app.protocol.ReplayGuard
-import com.localpass.app.ui.PendingApprovalUiModel
+import com.localpass.app.security.SensitiveSurfaceCoordinator
+import com.localpass.app.vault.PairedPcRecord
+import com.localpass.app.vault.PairingStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
 
 class Feat0203ConformanceTest {
+
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private class TestPairingKey : PairingKeyWrapper {
+        private val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        override fun protect(plaintext: ByteArray): ByteArray {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            return cipher.iv + cipher.doFinal(plaintext)
+        }
+
+        override fun unprotect(blob: ByteArray): ByteArray {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob.copyOfRange(0, 12)))
+            return cipher.doFinal(blob.copyOfRange(12, blob.size))
+        }
+    }
 
     private fun syntheticRequestId(reqNum: Int): ByteArray =
         ByteArray(ReplayGuard.REQUEST_ID_BYTES) { idx -> if (idx == 0) reqNum.toByte() else 0x10 }
 
     @Test
     fun originReplayAdmissionOrderAndApprovalLifecycleEmitsValidTraces() {
-        val guard = ReplayGuard(maxClockSkewMs = 1_000L, cacheTtlMs = 60_000L)
         val baseWallMs = 1_700_000_000_000L
 
         // Trace 1: paired peer + valid origin + fresh reqId -> approve subdomain -> reject replay
-        val trace1 = ConformanceTraceBuilder(
-            traceId = "android-feat03-origin-replay-valid",
-            model = "LocalPassOriginReplay",
-            feature = "FEAT-03"
-        )
+        RuntimeTraceRecorder().use { recorder ->
+            val guard = ReplayGuard(maxClockSkewMs = 1_000L, cacheTtlMs = 60_000L, transitionObserver = recorder)
+            val origin1 = "https://app.bank.example"
+            val originCheck1 = OriginMatcher.validateRequestOrigins(origin1, origin1)
+            assertTrue(originCheck1 is OriginValidationResult.Valid)
+            val canonical1 = (originCheck1 as OriginValidationResult.Valid).origin
+            val reqId1 = syntheticRequestId(1)
+            assertEquals(ReplayCheckResult.Accepted, guard.checkAndRecord(reqId1, timestampMs = baseWallMs, nowMs = baseWallMs))
+            assertTrue(OriginMatcher.matchesEntry(canonical1, "https://bank.example", allowSubdomains = true))
+            val replayDup = guard.checkAndRecord(reqId1, timestampMs = baseWallMs, nowMs = baseWallMs)
+            assertTrue(replayDup is ReplayCheckResult.Rejected)
+            assertEquals(FillStatus.EXPIRED, (replayDup as ReplayCheckResult.Rejected).status)
 
-        val origin1 = "https://app.bank.example"
-        val originCheck1 = OriginMatcher.validateRequestOrigins(origin1, origin1)
-        assertTrue(originCheck1 is OriginValidationResult.Valid)
-        val canonical1 = (originCheck1 as OriginValidationResult.Valid).origin
-        val reqId1 = syntheticRequestId(1)
-        val replay1 = guard.checkAndRecord(reqId1, timestampMs = baseWallMs, nowMs = baseWallMs)
-        assertEquals(ReplayCheckResult.Accepted, replay1)
+            val transitions = recorder.take()
+            assertTrue(transitions.any { it is RuntimeTransition.OriginValidated && it.allowed })
+            assertTrue(transitions.any { it is RuntimeTransition.OriginEntryMatched && it.matched })
+            assertTrue(transitions.any { it is RuntimeTransition.ReplayChecked && !it.accepted })
 
-        val approvalUi = PendingApprovalUiModel(
-            requestIdHex = "01",
-            pcName = "Workstation-01",
-            rawOrigin = origin1,
-            rawTopLevelOrigin = origin1,
-            canonicalOrigin = canonical1,
-            isCrossOrigin = false,
-            action = FillAction.LOGIN
-        )
-        assertFalse(approvalUi.isCrossOrigin)
-        trace1.addEvent(
-            action = "AdmitRequest",
-            decision = TraceDecision.ALLOW,
-            logicalTime = 0,
-            ids = TraceIds(peerId = "paired1", reqId = "1", originId = "origin-app-bank", targetId = "origin-app-bank"),
-            params = mapOf("noiseAuth" to true)
-        )
-
-        val matched = OriginMatcher.matchesEntry(canonical1, "https://bank.example", allowSubdomains = true)
-        assertTrue(matched)
-        trace1.addEvent(
-            action = "BiometricApprove",
-            decision = TraceDecision.COMPLETE,
-            logicalTime = 0,
-            ids = TraceIds(reqId = "1", originId = "origin-app-bank"),
-            params = mapOf("entryOrigin" to "origin-bank", "allowSubdomains" to true)
-        )
-
-        val replayDup = guard.checkAndRecord(reqId1, timestampMs = baseWallMs, nowMs = baseWallMs)
-        assertTrue(replayDup is ReplayCheckResult.Rejected)
-        assertEquals(FillStatus.EXPIRED, (replayDup as ReplayCheckResult.Rejected).status)
-        trace1.addEvent(
-            action = "AdmitRequest",
-            decision = TraceDecision.REJECT,
-            logicalTime = 0,
-            ids = TraceIds(peerId = "paired1", reqId = "1", originId = "origin-app-bank", targetId = "origin-app-bank"),
-            params = mapOf("noiseAuth" to true)
-        )
-        trace1.writeToDisk()
+            RuntimeTraceProjector.projectOriginReplay(
+                ConformanceTraceBuilder(
+                    traceId = "android-feat03-origin-replay-valid",
+                    model = "LocalPassOriginReplay",
+                    feature = "FEAT-03"
+                ),
+                transitions = transitions
+            ).writeToDisk()
+        }
 
         // Trace 2: cross-origin iframe rejection + out-of-window clock skew rejection
-        val guard2 = ReplayGuard(maxClockSkewMs = 1_000L, cacheTtlMs = 60_000L)
-        val trace2 = ConformanceTraceBuilder(
-            traceId = "android-feat03-cross-origin-skew-reject",
-            model = "LocalPassOriginReplay",
-            feature = "FEAT-03"
-        )
-        val crossOriginRes = OriginMatcher.validateRequestOrigins(
-            originRaw = "https://bank.example",
-            topLevelOriginRaw = "https://evilbank.example"
-        )
-        assertTrue(crossOriginRes is OriginValidationResult.Rejected)
-        assertEquals(FillStatus.ORIGIN_MISMATCH, (crossOriginRes as OriginValidationResult.Rejected).status)
-        val blockedUi = PendingApprovalUiModel(
-            requestIdHex = "01",
-            pcName = "Workstation-01",
-            rawOrigin = "https://bank.example",
-            rawTopLevelOrigin = "https://evilbank.example",
-            canonicalOrigin = null,
-            isCrossOrigin = true,
-            action = FillAction.LOGIN,
-            rejectionReason = crossOriginRes.reason
-        )
-        assertTrue(blockedUi.isCrossOrigin)
-        trace2.addEvent(
-            action = "AdmitRequest",
-            decision = TraceDecision.REJECT,
-            logicalTime = 0,
-            ids = TraceIds(
-                peerId = "paired1",
-                reqId = "1",
-                originId = "origin-bank",
-                targetId = "origin-phish"
-            ),
-            params = mapOf("noiseAuth" to true)
-        )
+        RuntimeTraceRecorder().use { recorder ->
+            val guard2 = ReplayGuard(maxClockSkewMs = 1_000L, cacheTtlMs = 60_000L, transitionObserver = recorder)
+            val crossOriginRes = OriginMatcher.validateRequestOrigins(
+                originRaw = "https://bank.example",
+                topLevelOriginRaw = "https://evilbank.example"
+            )
+            assertTrue(crossOriginRes is OriginValidationResult.Rejected)
+            assertEquals(FillStatus.ORIGIN_MISMATCH, (crossOriginRes as OriginValidationResult.Rejected).status)
 
-        val skewRes = guard2.checkAndRecord(
-            syntheticRequestId(1),
-            timestampMs = baseWallMs + 2_000L,
-            nowMs = baseWallMs
-        )
-        assertTrue(skewRes is ReplayCheckResult.Rejected)
-        assertEquals(FillStatus.EXPIRED, (skewRes as ReplayCheckResult.Rejected).status)
-        trace2.addEvent(
-            action = "AdmitRequest",
-            decision = TraceDecision.REJECT,
-            logicalTime = 2,
-            ids = TraceIds(
-                peerId = "paired1",
-                reqId = "1",
-                originId = "origin-bank",
-                targetId = "origin-bank"
-            ),
-            params = mapOf("noiseAuth" to true)
-        )
-        trace2.writeToDisk()
+            val skewRes = guard2.checkAndRecord(
+                syntheticRequestId(1),
+                timestampMs = baseWallMs + 2_000L,
+                nowMs = baseWallMs
+            )
+            assertTrue(skewRes is ReplayCheckResult.Rejected)
+            assertEquals(FillStatus.EXPIRED, (skewRes as ReplayCheckResult.Rejected).status)
+
+            val transitions = recorder.take()
+            assertTrue(transitions.any { it is RuntimeTransition.OriginValidated && !it.allowed && it.crossOrigin })
+            assertTrue(transitions.any { it is RuntimeTransition.ReplayChecked && !it.accepted && it.clockSkewRejected })
+
+            RuntimeTraceProjector.projectOriginReplay(
+                ConformanceTraceBuilder(
+                    traceId = "android-feat03-cross-origin-skew-reject",
+                    model = "LocalPassOriginReplay",
+                    feature = "FEAT-03"
+                ),
+                transitions = transitions
+            ).writeToDisk()
+        }
     }
 
     @Test
-    fun autofillApprovalLifecycleEmitsValidTraces() {
-        val approvedTrace = ConformanceTraceBuilder(
-            traceId = "android-feat02-autofill-approval",
-            model = "LocalPassAutofill",
-            feature = "FEAT-02"
-        )
-        val originCheck = OriginMatcher.validateRequestOrigins("https://bank.example", "https://bank.example")
-        assertTrue(originCheck is OriginValidationResult.Valid)
-        val canonical = (originCheck as OriginValidationResult.Valid).origin
-        val ui = PendingApprovalUiModel(
-            requestIdHex = "01",
-            pcName = "Workstation-01",
-            rawOrigin = "https://bank.example",
-            rawTopLevelOrigin = "https://bank.example",
-            canonicalOrigin = canonical,
-            isCrossOrigin = false,
-            action = FillAction.LOGIN
-        )
-        assertEquals(FillAction.LOGIN, ui.action)
+    fun autofillApprovalLifecycleEmitsValidTraces(): Unit = runBlocking {
+        val pcKeys = NoiseCrypto.generateX25519KeyPair()
+        val pc = PairedPcRecord("paired1", "Workstation-01", pcKeys.publicKey, 100L, null)
+        val store = PairingStore(temp.newFolder("feat02-pairing"), TestPairingKey())
+        store.savePairedPc(pc)
 
-        approvedTrace
-            .addEvent(
-                action = "StartFillRequest",
-                decision = TraceDecision.ALLOW,
-                logicalTime = 0,
-                ids = TraceIds(reqId = "1", originId = "origin-bank"),
-                params = mapOf("credentialKind" to "login")
+        // Trace 1: live FillSessionCoordinator approval
+        RuntimeTraceRecorder().use { recorder ->
+            val coord = FillSessionCoordinator(
+                pairingStore = store,
+                surfaceCoordinator = SensitiveSurfaceCoordinator(),
+                replayGuard = ReplayGuard(transitionObserver = recorder),
+                mainDispatcher = Dispatchers.Unconfined,
+                transitionObserver = recorder
             )
-            .addEvent(
-                action = "PhoneApprove",
-                decision = TraceDecision.ALLOW,
-                logicalTime = 1,
-                ids = TraceIds(reqId = "1", accountId = "acc1")
+            val req = FillRequest(
+                requestId = syntheticRequestId(1),
+                timestampMs = System.currentTimeMillis(),
+                timeoutMs = 5_000L,
+                origin = "https://bank.example",
+                topLevelOrigin = "https://bank.example",
+                action = FillAction.LOGIN
             )
-            .addEvent(
-                action = "ReceivePhoneResponse",
-                decision = TraceDecision.ACCEPT,
-                logicalTime = 1,
-                ids = TraceIds(reqId = "1")
+            val deferredResponse = async {
+                coord.processFillRequest(
+                    pc = pc,
+                    req = req,
+                    allowDevLocalhost = { false },
+                    isUiVisible = { true },
+                    isBackgroundListening = { false }
+                )
+            }
+            val session = coord.pendingApproval.filterNotNull().first()
+            session.deferred.complete(
+                FillResponse(
+                    req.requestId,
+                    FillStatus.APPROVED,
+                    credential = com.localpass.app.protocol.CredentialPayload(
+                        username = "acct-user",
+                        secret = "synthetic-cred-01"
+                    )
+                )
             )
-            .addEvent(
-                action = "DeliverCredential",
-                decision = TraceDecision.COMPLETE,
-                logicalTime = 1,
-                ids = TraceIds(reqId = "1")
-            )
-            .writeToDisk()
+            val res = deferredResponse.await()
+            assertEquals(FillStatus.APPROVED, res.status)
 
-        val deniedTrace = ConformanceTraceBuilder(
-            traceId = "android-feat02-autofill-deny",
-            model = "LocalPassAutofill",
-            feature = "FEAT-02"
-        )
-        deniedTrace
-            .addEvent(
-                action = "StartFillRequest",
-                decision = TraceDecision.ALLOW,
-                logicalTime = 0,
-                ids = TraceIds(reqId = "1", originId = "origin-bank"),
-                params = mapOf("credentialKind" to "login")
+            val transitions = recorder.take()
+            assertTrue(transitions.any { it is RuntimeTransition.FillRequestAdmitted })
+            assertTrue(transitions.any { it is RuntimeTransition.FillRequestResolved && it.status == "APPROVED" })
+            assertTrue(transitions.joinToString("\n").contains("synthetic-cred-01").not())
+
+            RuntimeTraceProjector.projectAutofill(
+                ConformanceTraceBuilder(
+                    traceId = "android-feat02-autofill-approval",
+                    model = "LocalPassAutofill",
+                    feature = "FEAT-02"
+                ),
+                transitions = transitions
+            ).writeToDisk()
+        }
+
+        // Trace 2: live FillSessionCoordinator denial
+        RuntimeTraceRecorder().use { recorder ->
+            val coord = FillSessionCoordinator(
+                pairingStore = store,
+                surfaceCoordinator = SensitiveSurfaceCoordinator(),
+                replayGuard = ReplayGuard(transitionObserver = recorder),
+                mainDispatcher = Dispatchers.Unconfined,
+                transitionObserver = recorder
             )
-            .addEvent(
-                action = "PhoneDeny",
-                decision = TraceDecision.DENY,
-                logicalTime = 1,
-                ids = TraceIds(reqId = "1")
+            val req = FillRequest(
+                requestId = syntheticRequestId(1),
+                timestampMs = System.currentTimeMillis(),
+                timeoutMs = 5_000L,
+                origin = "https://bank.example",
+                topLevelOrigin = "https://bank.example",
+                action = FillAction.LOGIN
             )
-            .addEvent(
-                action = "ReceivePhoneResponse",
-                decision = TraceDecision.REJECT,
-                logicalTime = 1,
-                ids = TraceIds(reqId = "1")
-            )
-            .writeToDisk()
+            val deferredResponse = async {
+                coord.processFillRequest(
+                    pc = pc,
+                    req = req,
+                    allowDevLocalhost = { false },
+                    isUiVisible = { true },
+                    isBackgroundListening = { false }
+                )
+            }
+            val session = coord.pendingApproval.filterNotNull().first()
+            session.deferred.complete(FillResponse(req.requestId, FillStatus.DENIED, error = "User denied"))
+            val res = deferredResponse.await()
+            assertEquals(FillStatus.DENIED, res.status)
+
+            val transitions = recorder.take()
+            assertTrue(transitions.any { it is RuntimeTransition.FillRequestResolved && it.status == "DENIED" })
+
+            RuntimeTraceProjector.projectAutofill(
+                ConformanceTraceBuilder(
+                    traceId = "android-feat02-autofill-deny",
+                    model = "LocalPassAutofill",
+                    feature = "FEAT-02"
+                ),
+                transitions = transitions
+            ).writeToDisk()
+        }
+    }
+
+    @Test
+    fun replayBypassMutationRejectedByRealTlc() {
+        val baseWallMs = 1_700_000_000_000L
+        val mutatedTrace = RuntimeTraceRecorder { ev ->
+            if (ev is RuntimeTransition.ReplayChecked && !ev.accepted && !ev.clockSkewRejected) {
+                ev.copy(accepted = true)
+            } else {
+                ev
+            }
+        }.use { recorder ->
+            val guard = ReplayGuard(maxClockSkewMs = 1_000L, cacheTtlMs = 60_000L, transitionObserver = recorder)
+            val reqId = syntheticRequestId(1)
+            assertTrue(OriginMatcher.validateRequestOrigins("https://bank.example", "https://bank.example") is OriginValidationResult.Valid)
+            assertEquals(ReplayCheckResult.Accepted, guard.checkAndRecord(reqId, baseWallMs, baseWallMs))
+            assertTrue(guard.checkAndRecord(reqId, baseWallMs, baseWallMs) is ReplayCheckResult.Rejected)
+            RuntimeTraceProjector.projectOriginReplay(
+                ConformanceTraceBuilder.ephemeral(
+                    traceId = "android-neg-replay-bypass",
+                    model = "LocalPassOriginReplay",
+                    feature = "FEAT-03"
+                ),
+                recorder.take()
+            ).buildJson()
+        }
+        val outcome = ConformanceTraceChecker.check(mutatedTrace)
+        assertFalse("Mutated replay bypass must be rejected by TLC: ${outcome.summary}", outcome.ok)
+        assertEquals("tlc", outcome.phase)
     }
 
     @Test

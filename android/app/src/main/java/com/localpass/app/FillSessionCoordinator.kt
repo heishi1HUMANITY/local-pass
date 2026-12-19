@@ -1,5 +1,9 @@
 package com.localpass.app
 
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.RuntimeTransitionListener
+import com.localpass.app.conformance.sanitizeOriginTag
 import com.localpass.app.protocol.FillRequest
 import com.localpass.app.protocol.FillResponse
 import com.localpass.app.protocol.FillStatus
@@ -37,6 +41,7 @@ internal class FillSessionCoordinator(
     private val approvalRegistry: FillApprovalRegistry = FillApprovalRegistry(),
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val notifications: ApprovalNotificationSink = NoopApprovalNotificationSink,
+    private val transitionObserver: RuntimeTransitionListener? = null,
 ) {
     private val approvalMutex = Mutex()
     val pendingApproval = approvalRegistry.pendingApproval
@@ -52,9 +57,18 @@ internal class FillSessionCoordinator(
         isUiVisible: () -> Boolean,
         isBackgroundListening: () -> Boolean,
     ): FillResponse {
+        val reqTag = req.requestId.firstOrNull()?.toInt()?.and(0xFF) ?: 0
         // 1. Replay & clock skew check (±30s, unique 16-byte request_id)
         when (val replay = replayGuard.checkAndRecord(req.requestId, req.timestampMs)) {
             is ReplayCheckResult.Rejected -> {
+                RuntimeTransitionBus.emitTo(transitionObserver) {
+                    RuntimeTransition.FillRequestRejected(
+                        reqTag,
+                        sanitizeOriginTag(req.origin),
+                        sanitizeOriginTag(req.topLevelOrigin),
+                        "replay_or_skew"
+                    )
+                }
                 return FillResponse(
                     requestId = req.requestId,
                     status = FillStatus.EXPIRED,
@@ -73,6 +87,14 @@ internal class FillSessionCoordinator(
         val canonicalOrigin = when (originResult) {
             is OriginValidationResult.Valid -> originResult.origin
             is OriginValidationResult.Rejected -> {
+                RuntimeTransitionBus.emitTo(transitionObserver) {
+                    RuntimeTransition.FillRequestRejected(
+                        reqTag,
+                        sanitizeOriginTag(req.origin),
+                        sanitizeOriginTag(req.topLevelOrigin),
+                        "origin_mismatch"
+                    )
+                }
                 return FillResponse(
                     requestId = req.requestId,
                     status = originResult.status,
@@ -82,12 +104,28 @@ internal class FillSessionCoordinator(
         }
 
         if (!approvalMutex.tryLock()) {
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.FillRequestRejected(
+                    reqTag,
+                    sanitizeOriginTag(canonicalOrigin.canonicalString),
+                    sanitizeOriginTag(req.topLevelOrigin),
+                    "busy"
+                )
+            }
             return FillResponse(req.requestId, FillStatus.DENIED,
                 error = "Another approval request is already pending")
         }
         val surfaceLease = surfaceCoordinator.tryAcquire(SensitiveSurfaceCoordinator.Kind.PC_FILL)
         if (surfaceLease == null) {
             approvalMutex.unlock()
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.FillRequestRejected(
+                    reqTag,
+                    sanitizeOriginTag(canonicalOrigin.canonicalString),
+                    sanitizeOriginTag(req.topLevelOrigin),
+                    "surface_busy"
+                )
+            }
             return FillResponse(req.requestId, FillStatus.DENIED,
                 error = "Another protected screen is active")
         }
@@ -112,9 +150,31 @@ internal class FillSessionCoordinator(
                     null
                 }
             }
-            if (denied != null) return FillResponse(req.requestId, FillStatus.DENIED, error = denied)
-            return withTimeoutOrNull(req.timeoutMs.coerceIn(1_000L, 60_000L)) { session.deferred.await() }
+            if (denied != null) {
+                RuntimeTransitionBus.emitTo(transitionObserver) {
+                    RuntimeTransition.FillRequestRejected(
+                        reqTag,
+                        sanitizeOriginTag(canonicalOrigin.canonicalString),
+                        sanitizeOriginTag(req.topLevelOrigin),
+                        "listener_or_unpaired"
+                    )
+                }
+                return FillResponse(req.requestId, FillStatus.DENIED, error = denied)
+            }
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.FillRequestAdmitted(
+                    reqTag,
+                    sanitizeOriginTag(canonicalOrigin.canonicalString),
+                    sanitizeOriginTag(req.topLevelOrigin),
+                    req.action.name.lowercase()
+                )
+            }
+            val response = withTimeoutOrNull(req.timeoutMs.coerceIn(1_000L, 60_000L)) { session.deferred.await() }
                 ?: FillResponse(req.requestId, FillStatus.EXPIRED, error = "Approval timed out")
+            RuntimeTransitionBus.emitTo(transitionObserver) {
+                RuntimeTransition.FillRequestResolved(reqTag, response.status.name)
+            }
+            return response
         } finally {
             session.deferred.cancel()
             withContext(NonCancellable + mainDispatcher) {

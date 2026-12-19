@@ -1,21 +1,35 @@
 package com.localpass.app.conformance
 
+import com.localpass.app.FillSessionCoordinator
 import com.localpass.app.autofill.BrowserIdentity
 import com.localpass.app.autofill.BrowserPin
-import com.localpass.app.autofill.BrowserSaveAuthorization
 import com.localpass.app.autofill.BrowserSaveCandidate
 import com.localpass.app.autofill.BrowserSaveMode
 import com.localpass.app.autofill.BrowserSaveProvenance
 import com.localpass.app.autofill.CommittedFrame
 import com.localpass.app.crypto.NoiseCrypto
 import com.localpass.app.crypto.PairingKeyWrapper
+import com.localpass.app.protocol.OriginMatcher
+import com.localpass.app.protocol.OriginValidationResult
 import com.localpass.app.protocol.SaveCommand
 import com.localpass.app.save.BrowserSaveCoordinator
+import com.localpass.app.save.GeneratedDraftController
+import com.localpass.app.save.GeneratedDraftMetadata
 import com.localpass.app.save.RemoteSaveCoordinator
 import com.localpass.app.save.escapePasswordForPreview
+import com.localpass.app.security.SensitiveSurfaceCoordinator
+import com.localpass.app.transport.ListenerSnapshot
+import com.localpass.app.transport.ReliableFrameTransport
+import com.localpass.app.transport.SessionTransport
+import com.localpass.app.transport.TransportManager
 import com.localpass.app.vault.PairedPcRecord
 import com.localpass.app.vault.PairingStore
 import com.localpass.app.vault.VaultRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -25,6 +39,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -60,182 +75,304 @@ class Feat08ConformanceTest {
 
     private fun nonce(i: Int) = ByteArray(16) { i.toByte() }
 
+    private class ClosingTransport : ReliableFrameTransport {
+        override suspend fun readFrame(): ByteArray = throw IOException("EOF")
+        override suspend fun writeFrame(payload: ByteArray) = Unit
+        override fun close() = Unit
+    }
+
     @Test
-    fun remoteAndBrowserSaveEmitValidTraces() {
+    fun remoteAndBrowserSaveEmitValidTraces() = runBlocking {
         var now = 100_000L
+        val peerAllowed = NoiseCrypto.generateX25519KeyPair().publicKey
+        val peerOther = NoiseCrypto.generateX25519KeyPair().publicKey
+
         val vault = VaultRepository(temp.newFolder("feat08-vault"))
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, vaultKey) }
         vault.initializeNewVault(dek, cipher.iv + cipher.doFinal(dek))
         vault.addOrUpdateEntry("https://bank.example", "alice", "old-cred-01", expectedGeneration = vault.currentGeneration())
 
-        val peerAllowed = NoiseCrypto.generateX25519KeyPair().publicKey
-        val peerOther = NoiseCrypto.generateX25519KeyPair().publicKey
         val store = PairingStore(temp.newFolder("feat08-pairing"), wrapper)
         store.savePairedPc(PairedPcRecord("allowedCandidate", "Workstation", peerAllowed, 0, null))
         store.savePairedPc(PairedPcRecord("otherPeer", "Other", peerOther, 0, null))
-        store.updateSavePolicy(
-            vault,
-            pcEnabled = true,
-            browserEnabled = true,
-            peerKeys = setOf(Base64.getEncoder().encodeToString(peerAllowed))
-        ) { _, _ -> }
 
+        // Trace 1: save admission (allowedCandidate LAN allowed, otherPeer rejected, BLE save rejected)
+        val opIdForCommit: ByteArray
+        val session = Any()
         val remote = RemoteSaveCoordinator(vault, store, { now }, { now }, {}, {}, {})
         val browser = BrowserSaveCoordinator(vault, store, { now }, { remote.activeSlotCount() }, { null }, {}, {}, isBuildSupported = { true })
-
-        remote.use { coord ->
-            // Admission trace: allowedCandidate LAN allowed, otherPeer rejected, BLE rejected
-            val session = Any()
-            val qAllowed = coord.quote(peerAllowed, session, nonce(1), now)
-            assertNotNull(qAllowed)
-            assertNull(coord.quote(peerOther, Any(), nonce(2), now))
-
-            ConformanceTraceBuilder(
-                traceId = "android-feat08-save-admission",
-                model = "LocalPassPasswordSaveAdmission",
-                feature = "FEAT-08"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val transportManager = TransportManager(
+                pairingStore = store,
+                vaultRepository = vault,
+                saveCoordinator = remote,
+                fillSessions = FillSessionCoordinator(
+                    pairingStore = store,
+                    surfaceCoordinator = SensitiveSurfaceCoordinator(),
+                    mainDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
+                ),
+                scope = scope,
+                listenerState = { ListenerSnapshot(false, false, true, false) },
+                advertiserFactory = { null },
+                bleFactory = { throw UnsupportedOperationException("BLE hardware unused") }
             )
-                .addEvent(
-                    "GrantLocally",
-                    TraceDecision.ALLOW,
-                    0,
-                    params = mapOf("gate" to true, "allowedPeers" to listOf("allowedCandidate"))
-                )
-                .addEvent(
-                    "RemoteOffer",
-                    TraceDecision.ALLOW,
-                    1,
-                    ids = TraceIds(peerId = "allowedCandidate"),
-                    params = mapOf("transport" to "lan")
-                )
-                .addEvent(
-                    "RemoteOffer",
-                    TraceDecision.REJECT,
-                    2,
-                    ids = TraceIds(peerId = "otherPeer"),
-                    params = mapOf("transport" to "lan")
-                )
-                .addEvent(
-                    "RemoteOffer",
-                    TraceDecision.REJECT,
-                    3,
-                    ids = TraceIds(peerId = "allowedCandidate"),
-                    params = mapOf("transport" to "ble")
-                )
-                .writeToDisk()
 
-            // Remote save review -> biometric -> commit -> receipt
-            val opId = qAllowed!!.operationId
-            val preview = escapePasswordForPreview("new-cred-01".toCharArray())
-            preview.fill('\u0000')
-            SaveCommand.Password(nonce(3), now, opId, "https://bank.example", "alice", "replace", "new-cred-01".toByteArray()).use { cmd ->
-                assertEquals(RemoteSaveCoordinator.Status.PENDING, coord.admit(peerAllowed, session, cmd))
+            RuntimeTraceRecorder().use { recorder ->
+                store.updateSavePolicy(
+                    vault,
+                    pcEnabled = true,
+                    browserEnabled = true,
+                    peerKeys = setOf(Base64.getEncoder().encodeToString(peerAllowed))
+                ) { _, _ -> }
+
+                val qAllowed = remote.quote(peerAllowed, session, nonce(1), now)
+                assertNotNull(qAllowed)
+                opIdForCommit = qAllowed!!.operationId
+                assertNull(remote.quote(peerOther, Any(), nonce(2), now))
+                transportManager.handleIncomingSession(SessionTransport.BLE, com.localpass.app.transport.ProtocolFraming.DEMUX_SAVE, ClosingTransport())
+
+                val transitions = recorder.take()
+                assertTrue(transitions.any { it is RuntimeTransition.SavePolicyUpdated && it.pcEnabled })
+                assertTrue(transitions.any { it is RuntimeTransition.RemoteSaveQuoted && it.peerTag == "allowedCandidate" && it.accepted })
+                assertTrue(transitions.any { it is RuntimeTransition.RemoteSaveQuoted && it.peerTag == "otherPeer" && !it.accepted })
+                assertTrue(transitions.any { it is RuntimeTransition.TransportDemuxEvaluated && it.transport == "ble" && it.kind == "save" && !it.accepted })
+
+                RuntimeTraceProjector.projectSaveAdmission(
+                    ConformanceTraceBuilder(
+                        traceId = "android-feat08-save-admission",
+                        model = "LocalPassPasswordSaveAdmission",
+                        feature = "FEAT-08"
+                    ),
+                    transitions = transitions,
+                    browserLocal = false
+                ).writeToDisk()
             }
-            val challenge = requireNotNull(coord.prepareReview(peerAllowed, opId, ::unwrap))
-            assertEquals(
-                RemoteSaveCoordinator.Status.DONE,
-                coord.finishReview(peerAllowed, opId, challenge, challenge.cipher, serviceConfirmed = true, valueConfirmed = true)
-            )
-            assertEquals(RemoteSaveCoordinator.Status.DONE, coord.status(peerAllowed, nonce(4), now, opId))
 
-            ConformanceTraceBuilder(
-                traceId = "android-feat08-remote-save-commit",
-                model = "LocalPassPasswordSave",
-                feature = "FEAT-08",
-                initialState = mapOf("primaryVaultState" to "old")
-            )
-                .addEvent("Quote", TraceDecision.ALLOW, 1, ids = TraceIds(reqId = "1"), params = mapOf("channel" to "pc"))
-                .addEvent(
-                    "Capture",
-                    TraceDecision.ALLOW,
-                    2,
-                    ids = TraceIds(reqId = "1", accountId = "primary"),
-                    params = mapOf("mode" to "replace", "source" to "verified", "valueTag" to "new1")
-                )
-                .addEvent("ConfirmServiceSuccess", TraceDecision.ACCEPT, 3, ids = TraceIds(reqId = "1"))
-                .addEvent(
-                    "Biometric",
-                    TraceDecision.ALLOW,
-                    4,
-                    ids = TraceIds(reqId = "1"),
-                    params = mapOf("approvedReqId" to "1", "biometricApproved" to true)
-                )
-                .addEvent("Commit", TraceDecision.COMPLETE, 5, ids = TraceIds(reqId = "1"))
-                .addEvent("Receipt", TraceDecision.COMPLETE, 6, ids = TraceIds(reqId = "1"), params = mapOf("nextPhase" to "reported"))
-                .writeToDisk()
+            // Trace 2: remote save quote -> admit -> biometric -> commit -> receipt
+            RuntimeTraceRecorder().use { recorder ->
+                val remoteCommit = RemoteSaveCoordinator(vault, store, { now }, { now }, {}, {}, {}, transitionObserver = recorder)
+                remoteCommit.use { coord ->
+                    val q = requireNotNull(coord.quote(peerAllowed, session, nonce(10), now))
+                    val preview = escapePasswordForPreview("new-cred-01".toCharArray())
+                    preview.fill('\u0000')
+                    SaveCommand.Password(nonce(11), now, q.operationId, "https://bank.example", "alice", "replace", "new-cred-01".toByteArray()).use { cmd ->
+                        assertEquals(RemoteSaveCoordinator.Status.PENDING, coord.admit(peerAllowed, session, cmd))
+                    }
+                    val challenge = requireNotNull(coord.prepareReview(peerAllowed, q.operationId, ::unwrap))
+                    assertEquals(
+                        RemoteSaveCoordinator.Status.DONE,
+                        coord.finishReview(peerAllowed, q.operationId, challenge, challenge.cipher, serviceConfirmed = true, valueConfirmed = true)
+                    )
+                    assertEquals(RemoteSaveCoordinator.Status.DONE, coord.status(peerAllowed, nonce(12), now, q.operationId))
+                }
+                val transitions = recorder.take()
+                assertTrue(transitions.any { it is RuntimeTransition.RemoteSaveQuoted && it.accepted })
+                assertTrue(transitions.any { it is RuntimeTransition.RemoteSaveAdmitted && it.accepted })
+                assertTrue(transitions.any { it is RuntimeTransition.RemoteSaveReviewPrepared && it.accepted })
+                assertTrue(transitions.any { it is RuntimeTransition.RemoteSaveReviewFinished && it.status == "DONE" })
+                assertTrue(transitions.any { it is RuntimeTransition.RemoteSaveStatusQueried && it.status == "DONE" })
+                assertTrue(transitions.joinToString("\n").contains("new-cred-01").not())
 
-            // Owner cancellation trace
-            val qCancel = requireNotNull(coord.quote(peerAllowed, session, nonce(5), now))
-            SaveCommand.Password(nonce(6), now, qCancel.operationId, "https://bank.example", "alice", "replace", "new-cred-02".toByteArray()).use { cmd ->
-                assertEquals(RemoteSaveCoordinator.Status.PENDING, coord.admit(peerAllowed, session, cmd))
+                RuntimeTraceProjector.projectPasswordSave(
+                    ConformanceTraceBuilder(
+                        traceId = "android-feat08-remote-save-commit",
+                        model = "LocalPassPasswordSave",
+                        feature = "FEAT-08",
+                        initialState = mapOf("primaryVaultState" to "old")
+                    ),
+                    transitions = transitions
+                ).writeToDisk()
             }
-            assertEquals(
-                RemoteSaveCoordinator.Status.NOT_SAVED,
-                coord.cancel(peerAllowed, nonce(7), now, qCancel.operationId)
-            )
-            ConformanceTraceBuilder(
-                traceId = "android-feat08-remote-save-cancel",
-                model = "LocalPassPasswordSave",
-                feature = "FEAT-08",
-                initialState = mapOf("primaryVaultState" to "old")
-            )
-                .addEvent("Quote", TraceDecision.ALLOW, 1, ids = TraceIds(reqId = "1"), params = mapOf("channel" to "pc"))
-                .addEvent(
-                    "Capture",
-                    TraceDecision.ALLOW,
-                    2,
-                    ids = TraceIds(reqId = "1", accountId = "primary"),
-                    params = mapOf("mode" to "replace", "source" to "verified", "valueTag" to "new1")
+
+            // Trace 3: remote save owner cancellation
+            RuntimeTraceRecorder().use { recorder ->
+                val remoteCancel = RemoteSaveCoordinator(vault, store, { now }, { now }, {}, {}, {}, transitionObserver = recorder)
+                remoteCancel.use { coord ->
+                    val qCancel = requireNotNull(coord.quote(peerAllowed, session, nonce(20), now))
+                    SaveCommand.Password(nonce(21), now, qCancel.operationId, "https://bank.example", "alice", "replace", "new-cred-02".toByteArray()).use { cmd ->
+                        assertEquals(RemoteSaveCoordinator.Status.PENDING, coord.admit(peerAllowed, session, cmd))
+                    }
+                    assertEquals(
+                        RemoteSaveCoordinator.Status.NOT_SAVED,
+                        coord.cancel(peerAllowed, nonce(22), now, qCancel.operationId)
+                    )
+                }
+                val transitions = recorder.take()
+                assertTrue(transitions.any { it is RuntimeTransition.RemoteSaveCancelled && it.isOwner && it.status == "NOT_SAVED" })
+                assertTrue(transitions.joinToString("\n").contains("new-cred-02").not())
+
+                RuntimeTraceProjector.projectPasswordSave(
+                    ConformanceTraceBuilder(
+                        traceId = "android-feat08-remote-save-cancel",
+                        model = "LocalPassPasswordSave",
+                        feature = "FEAT-08",
+                        initialState = mapOf("primaryVaultState" to "old")
+                    ),
+                    transitions = transitions
+                ).writeToDisk()
+            }
+
+            // Trace 4: Android-local browser save provenance + admission + commit
+            RuntimeTraceRecorder().use { recorder ->
+                store.updateSavePolicy(
+                    vault,
+                    pcEnabled = true,
+                    browserEnabled = true,
+                    peerKeys = setOf(Base64.getEncoder().encodeToString(peerAllowed))
+                ) { _, _ -> }
+                val identity = BrowserIdentity("org.example.browser", setOf("signer-a"), 7L)
+                val pin = BrowserPin("org.example.browser", setOf("signer-a"), 5L..9L)
+                val frame = CommittedFrame("https", "bank.example", 443, true)
+                assertEquals("https://bank.example", BrowserSaveProvenance.verifiedOrigin(identity, listOf(frame), listOf(pin)))
+                assertNull(BrowserSaveProvenance.verifiedOrigin(identity, listOf(frame.copy(verified = false)), listOf(pin)))
+
+                val auth = requireNotNull(browser.authorizationIfEnabled())
+                val candidate = BrowserSaveCandidate(
+                    identity = identity,
+                    adapterId = "verified-adapter",
+                    origin = "https://bank.example",
+                    mode = BrowserSaveMode.CREATE,
+                    authorization = auth,
+                    deadlineElapsedMs = now + 60_000L,
+                    username = "bob".toByteArray(Charsets.UTF_8),
+                    password = "browser-cred-01".toByteArray(Charsets.UTF_8)
                 )
-                .addEvent("Cancel", TraceDecision.CANCEL, 3, ids = TraceIds(reqId = "1"), params = mapOf("isOwner" to true))
-                .writeToDisk()
+                candidate.use {
+                    val token = requireNotNull(browser.admitCandidate(it))
+                    val review = requireNotNull(browser.prepareReview(token, ::unwrap))
+                    assertEquals(
+                        VaultRepository.AutomaticWriteResult.DONE,
+                        browser.finishReview(token, review, review.cipher, serviceConfirmed = true, valueConfirmed = true)
+                    )
+                }
+
+                val transitions = recorder.take()
+                assertTrue(transitions.any { it is RuntimeTransition.BrowserProvenanceChecked && it.verified })
+                assertTrue(transitions.any { it is RuntimeTransition.BrowserSaveAdmitted && it.accepted })
+                assertTrue(transitions.any { it is RuntimeTransition.BrowserSaveReviewFinished && it.status == "DONE" })
+                assertTrue(transitions.joinToString("\n").contains("browser-cred-01").not())
+
+                RuntimeTraceProjector.projectSaveAdmission(
+                    ConformanceTraceBuilder(
+                        traceId = "android-feat08-browser-local-save",
+                        model = "LocalPassPasswordSaveAdmission",
+                        feature = "FEAT-08"
+                    ),
+                    transitions = transitions,
+                    browserLocal = true
+                ).writeToDisk()
+            }
+
+            // Ensure opIdForCommit was used and remote closed cleanly
+            assertEquals(16, opIdForCommit.size)
+        } finally {
+            scope.cancel()
+            remote.close()
+            browser.close()
+        }
+    }
+
+    @Test
+    fun generatedDraftControllerEmitsValidFeat09WriteTrace() {
+        var now = 500_000L
+        val vault = VaultRepository(temp.newFolder("feat09-vault"))
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, vaultKey) }
+        vault.initializeNewVault(dek, cipher.iv + cipher.doFinal(dek))
+        val entry = vault.addOrUpdateEntry("https://bank.example", "alice", "old-cred-01", expectedGeneration = vault.currentGeneration())
+        val origin = (OriginMatcher.canonicalize("https://bank.example") as OriginValidationResult.Valid).origin
+
+        val traceJson = RuntimeTraceRecorder().use { recorder ->
+            val controller = GeneratedDraftController(
+                vault = vault,
+                surfaceCoordinator = SensitiveSurfaceCoordinator(),
+                elapsed = { now },
+                transitionObserver = recorder
+            )
+            controller.use { ctrl ->
+                val opened = ctrl.openDraft(
+                    GeneratedDraftMetadata(
+                        origin = origin,
+                        username = "alice",
+                        mode = VaultRepository.GeneratedWriteMode.REPLACE,
+                        expectedEntryId = entry.entryId,
+                        allowSubdomains = false,
+                        totpAction = VaultRepository.GeneratedTotpAction.Keep,
+                        expectedGeneration = vault.currentGeneration()
+                    )
+                )
+                assertTrue(opened)
+                assertTrue(ctrl.useInDraft())
+                val prepared = requireNotNull(ctrl.prepareSave(::unwrap))
+                val res = ctrl.finishSave(prepared.challenge, prepared.promptIdentity, prepared.challenge.cipher)
+                assertEquals(VaultRepository.GeneratedWriteResult.DONE, res)
+            }
+            val transitions = recorder.take()
+            assertTrue(transitions.any { it is RuntimeTransition.GeneratedDraftOpened && it.accepted })
+            assertTrue(transitions.any { it is RuntimeTransition.GeneratedDraftBiometricPrepared && it.accepted })
+            assertTrue(transitions.any { it is RuntimeTransition.GeneratedDraftCommitted && it.result == "DONE" })
+            RuntimeTraceProjector.projectPasswordGenerationWrite(
+                ConformanceTraceBuilder.ephemeral(
+                    traceId = "android-feat09-gen-write-replace",
+                    model = "LocalPassPasswordGenerationWrite",
+                    feature = "FEAT-09",
+                    initialState = mapOf("mode" to "replace", "layout" to "prior", "pin" to true)
+                ),
+                transitions = transitions
+            ).buildJson()
         }
 
-        // Android-local browser save provenance + admission + commit
-        val identity = BrowserIdentity("org.example.browser", setOf("signer-a"), 7L)
-        val pin = BrowserPin("org.example.browser", setOf("signer-a"), 5L..9L)
-        val frame = CommittedFrame("https", "bank.example", 443, true)
-        assertEquals("https://bank.example", BrowserSaveProvenance.verifiedOrigin(identity, listOf(frame), listOf(pin)))
-        assertNull(BrowserSaveProvenance.verifiedOrigin(identity, listOf(frame.copy(verified = false)), listOf(pin)))
+        val outcome = ConformanceTraceChecker.check(traceJson)
+        assertTrue("Live FEAT-09 GeneratedDraftController trace failed TLC: ${outcome.summary}", outcome.ok)
+    }
 
-        val auth = requireNotNull(browser.authorizationIfEnabled())
-        val candidate = BrowserSaveCandidate(
-            identity = identity,
-            adapterId = "verified-adapter",
-            origin = "https://bank.example",
-            mode = BrowserSaveMode.CREATE,
-            authorization = auth,
-            deadlineElapsedMs = now + 60_000L,
-            username = "bob".toByteArray(Charsets.UTF_8),
-            password = "browser-cred-01".toByteArray(Charsets.UTF_8)
-        )
-        candidate.use {
-            val token = requireNotNull(browser.admitCandidate(it))
-            val review = requireNotNull(browser.prepareReview(token, ::unwrap))
-            assertEquals(
-                VaultRepository.AutomaticWriteResult.DONE,
-                browser.finishReview(token, review, review.cipher, serviceConfirmed = true, valueConfirmed = true)
-            )
+    @Test
+    fun skippedBiometricMutationRejectedByRealTlc() {
+        var now = 300_000L
+        val vault = VaultRepository(temp.newFolder("neg-save-vault"))
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, vaultKey) }
+        vault.initializeNewVault(dek, cipher.iv + cipher.doFinal(dek))
+        vault.addOrUpdateEntry("https://bank.example", "alice", "old-cred-01", expectedGeneration = vault.currentGeneration())
+
+        val peer = NoiseCrypto.generateX25519KeyPair().publicKey
+        val store = PairingStore(temp.newFolder("neg-save-pairing"), wrapper)
+        store.savePairedPc(PairedPcRecord("allowedCandidate", "Laptop", peer, 0, null))
+        store.updateSavePolicy(vault, true, false, setOf(Base64.getEncoder().encodeToString(peer))) { _, _ -> }
+
+        val mutatedTrace = RuntimeTraceRecorder { ev ->
+            if (ev is RuntimeTransition.RemoteSaveReviewPrepared && ev.accepted) {
+                ev.copy(accepted = false)
+            } else {
+                ev
+            }
+        }.use { recorder ->
+            val coord = RemoteSaveCoordinator(vault, store, { now }, { now }, {}, {}, {}, transitionObserver = recorder)
+            coord.use {
+                val session = Any()
+                val q = requireNotNull(it.quote(peer, session, nonce(1), now))
+                SaveCommand.Password(nonce(2), now, q.operationId, "https://bank.example", "alice", "replace", "new-cred-01".toByteArray()).use { cmd ->
+                    assertEquals(RemoteSaveCoordinator.Status.PENDING, it.admit(peer, session, cmd))
+                }
+                val ch = requireNotNull(it.prepareReview(peer, q.operationId, ::unwrap))
+                assertEquals(
+                    RemoteSaveCoordinator.Status.DONE,
+                    it.finishReview(peer, q.operationId, ch, ch.cipher, serviceConfirmed = true, valueConfirmed = true)
+                )
+            }
+            RuntimeTraceProjector.projectPasswordSave(
+                ConformanceTraceBuilder.ephemeral(
+                    traceId = "android-neg-save-no-biometric",
+                    model = "LocalPassPasswordSave",
+                    feature = "FEAT-08",
+                    initialState = mapOf("primaryVaultState" to "old")
+                ),
+                recorder.take()
+            ).buildJson()
         }
 
-        ConformanceTraceBuilder(
-            traceId = "android-feat08-browser-local-save",
-            model = "LocalPassPasswordSaveAdmission",
-            feature = "FEAT-08"
-        )
-            .addEvent(
-                "GrantLocally",
-                TraceDecision.ALLOW,
-                0,
-                params = mapOf("gate" to true, "allowedPeers" to listOf("allowedCandidate"))
-            )
-            .addEvent(
-                "LocalAutofillOffer",
-                TraceDecision.ALLOW,
-                1,
-                params = mapOf("source" to "verifiedBrowser")
-            )
-            .writeToDisk()
+        val outcome = ConformanceTraceChecker.check(mutatedTrace)
+        assertFalse("Commit after failed biometric must be rejected by TLC: ${outcome.summary}", outcome.ok)
+        assertEquals("tlc", outcome.phase)
     }
 
     @Test
@@ -312,8 +449,6 @@ class Feat08ConformanceTest {
                         }
                     }
                     "UseCachedKey" -> {
-                        // RemoteSaveCoordinator requires a fresh CryptoObject biometric challenge via prepareReview;
-                        // cached-key bypass is never permitted in review phase.
                         ScenarioStepResult(idx, ev.action, "reject", mapOf("phase" to phase, "head" to head))
                     }
                     "Commit" -> {

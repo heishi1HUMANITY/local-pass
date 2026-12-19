@@ -131,6 +131,20 @@ class ConformanceTraceBuilder(
     }
 
     fun writeToDisk(): File = ConformanceTraceWriter.write(traceId, buildJson())
+
+    companion object {
+        /**
+         * Creates an ephemeral trace builder validated in a temp directory via
+         * [ConformanceTraceChecker] and never written to `build/conformance-traces/`.
+         */
+        fun ephemeral(
+            traceId: String,
+            model: String,
+            feature: String,
+            initialState: Map<String, Any?> = emptyMap(),
+            metadata: Map<String, Any?> = emptyMap()
+        ): ConformanceTraceBuilder = ConformanceTraceBuilder(traceId, model, feature, initialState, metadata)
+    }
 }
 
 object ConformanceTraceWriter {
@@ -227,4 +241,101 @@ private fun valueToJson(value: Any?): Any = when (value) {
         value.forEach { put(valueToJson(it)) }
     }
     else -> value
+}
+
+/**
+ * Synchronized capture scope installing a [RuntimeTransitionListener] on [RuntimeTransitionBus].
+ * Also directly passable into coordinator constructors accepting `transitionObserver`.
+ * Supports an optional test-only [mutator] to prove negative traces are rejected by TLC.
+ */
+internal class RuntimeTraceRecorder(
+    private val mutator: ((RuntimeTransition) -> RuntimeTransition)? = null
+) : RuntimeTransitionListener, AutoCloseable {
+    private val lock = Any()
+    private val captured = mutableListOf<RuntimeTransition>()
+
+    init {
+        RuntimeTransitionBus.setListener(this)
+    }
+
+    override fun onTransition(transition: RuntimeTransition) {
+        val recorded = if (mutator != null) mutator.invoke(transition) else transition
+        synchronized(lock) {
+            captured += recorded
+        }
+    }
+
+    fun snapshot(): List<RuntimeTransition> = synchronized(lock) {
+        captured.toList()
+    }
+
+    fun take(): List<RuntimeTransition> = synchronized(lock) {
+        val copy = captured.toList()
+        captured.clear()
+        copy
+    }
+
+    override fun close() {
+        RuntimeTransitionBus.setListener(null)
+    }
+}
+
+internal data class TraceCheckOutcome(
+    val ok: Boolean,
+    val phase: String,
+    val summary: String,
+    val rawJson: JSONObject
+)
+
+/**
+ * Invokes `formal/conformance/trace-checker.mjs` on a temporary trace file (never polluting
+ * `android/app/build/conformance-traces/`) so JUnit tests can verify both positive and
+ * deliberately mutated negative traces against real TLC v1.7.4.
+ */
+internal object ConformanceTraceChecker {
+    private fun resolveRepoRoot(): File {
+        val candidates = listOf(
+            File("."),
+            File(".."),
+            File("../.."),
+            File("../../..")
+        )
+        return candidates.firstOrNull { File(it, "formal/conformance/trace-checker.mjs").isFile }
+            ?.canonicalFile
+            ?: error("Unable to locate formal/conformance/trace-checker.mjs from ${File(".").absolutePath}")
+    }
+
+    fun check(traceJson: JSONObject): TraceCheckOutcome {
+        val repoRoot = resolveRepoRoot()
+        val checkerScript = File(repoRoot, "formal/conformance/trace-checker.mjs")
+        val tmpDir = java.nio.file.Files.createTempDirectory("localpass-android-trace-check-").toFile()
+        val traceId = traceJson.optString("traceId", "android-trace-check")
+        val traceFile = File(tmpDir, "$traceId.json")
+        return try {
+            traceFile.writeText(traceJson.toString(2) + "\n", Charsets.UTF_8)
+            val pb = ProcessBuilder("node", checkerScript.absolutePath, traceFile.absolutePath, "--json")
+                .directory(repoRoot)
+                .redirectErrorStream(false)
+            val process = pb.start()
+            val stdout = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val stderr = process.errorStream.bufferedReader(Charsets.UTF_8).readText()
+            val finished = process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                error("trace-checker.mjs timed out for trace '$traceId'")
+            }
+            require(stdout.isNotBlank()) {
+                "trace-checker.mjs produced empty stdout for '$traceId' (exit=${process.exitValue()}): $stderr"
+            }
+            val parsed = JSONObject(stdout)
+            TraceCheckOutcome(
+                ok = parsed.optBoolean("ok", false),
+                phase = parsed.optString("phase", "unknown"),
+                summary = parsed.optString("summary", ""),
+                rawJson = parsed
+            )
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

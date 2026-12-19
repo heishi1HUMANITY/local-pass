@@ -50,6 +50,7 @@ internal class TransportManager(
     private val lanServerFactory: (SessionHandler) -> LanTcpServer = { handler -> LanTcpServer(scope, handler) },
     private val advertiserFactory: () -> NsdAdvertiser?,
     private val bleFactory: (SessionHandler) -> BleGattTransport,
+    private val transitionObserver: com.localpass.app.conformance.RuntimeTransitionListener? = null,
 ) {
     private var lan: LanTcpServer? = null
     private var advertiser: NsdAdvertiser? = null
@@ -99,18 +100,37 @@ internal class TransportManager(
     }
 
     internal suspend fun handleIncomingSession(source: SessionTransport, demux: Byte, transport: ReliableFrameTransport) {
+        val transportTag = source.name.lowercase()
+        val kindTag = when (demux) {
+            ProtocolFraming.DEMUX_PAIRING -> "pairing"
+            ProtocolFraming.DEMUX_FILL -> "session"
+            ProtocolFraming.DEMUX_SAVE -> "save"
+            else -> "unknown"
+        }
         try {
             if (source == SessionTransport.LAN && demux == ProtocolFraming.DEMUX_SAVE) {
+                com.localpass.app.conformance.RuntimeTransitionBus.emitTo(transitionObserver) {
+                    com.localpass.app.conformance.RuntimeTransition.TransportDemuxEvaluated(transportTag, kindTag, accepted = true)
+                }
                 handleSaveSession(transport)
                 return
             }
             if (source == SessionTransport.BLE && demux == ProtocolFraming.DEMUX_SAVE) {
+                com.localpass.app.conformance.RuntimeTransitionBus.emitTo(transitionObserver) {
+                    com.localpass.app.conformance.RuntimeTransition.TransportDemuxEvaluated(transportTag, kindTag, accepted = false)
+                }
                 transport.close()
                 return
             }
             if (demux != ProtocolFraming.DEMUX_FILL) {
+                com.localpass.app.conformance.RuntimeTransitionBus.emitTo(transitionObserver) {
+                    com.localpass.app.conformance.RuntimeTransition.TransportDemuxEvaluated(transportTag, kindTag, accepted = false)
+                }
                 transport.close()
                 return
+            }
+            com.localpass.app.conformance.RuntimeTransitionBus.emitTo(transitionObserver) {
+                com.localpass.app.conformance.RuntimeTransition.TransportDemuxEvaluated(transportTag, kindTag, accepted = true)
             }
 
             // Noise_KK_25519_ChaChaPoly_BLAKE2s: PC = Initiator, Phone = Responder
@@ -181,6 +201,9 @@ internal class TransportManager(
             // Connection closed or failed authentication
         } finally {
             transport.close()
+            com.localpass.app.conformance.RuntimeTransitionBus.emitTo(transitionObserver) {
+                com.localpass.app.conformance.RuntimeTransition.TransportDisconnected(transportTag)
+            }
         }
     }
 

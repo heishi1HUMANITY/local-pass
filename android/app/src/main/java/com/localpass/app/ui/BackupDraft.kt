@@ -4,6 +4,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.localpass.app.VaultUnlockSession
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
 import kotlinx.coroutines.launch
 
 internal class BackupDraft(private val session: VaultUnlockSession?) {
@@ -17,7 +19,10 @@ internal class BackupDraft(private val session: VaultUnlockSession?) {
         session != null && session === currentSession
 
     fun clearIfSessionEnded(currentSession: VaultUnlockSession?) {
-        if (!belongsTo(currentSession)) clear()
+        if (!belongsTo(currentSession)) {
+            RuntimeTransitionBus.emit { RuntimeTransition.BackupSessionLocked }
+            clear()
+        }
     }
 
     fun clear() {
@@ -36,8 +41,15 @@ internal class PendingBackupPicker(
     private val session: VaultUnlockSession,
     val expectedGeneration: Long = 0L
 ) {
-    fun canComplete(draft: BackupDraft, currentSession: VaultUnlockSession?): Boolean =
-        session === currentSession && draft.belongsTo(currentSession)
+    init {
+        RuntimeTransitionBus.emit { RuntimeTransition.BackupPickerLaunched(kind.name.lowercase()) }
+    }
+
+    fun canComplete(draft: BackupDraft, currentSession: VaultUnlockSession?): Boolean {
+        val allowed = session === currentSession && draft.belongsTo(currentSession)
+        RuntimeTransitionBus.emit { RuntimeTransition.BackupPickerEvaluated(kind.name.lowercase(), allowed) }
+        return allowed
+    }
 }
 
 internal const val RECOVERY_KEY_CLIP_LABEL = "LocalPass Recovery Key"

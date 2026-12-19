@@ -1,5 +1,9 @@
 package com.localpass.app.vault
 
+import com.localpass.app.conformance.RuntimeTransition
+import com.localpass.app.conformance.RuntimeTransitionBus
+import com.localpass.app.conformance.RuntimeTransitionListener
+import com.localpass.app.conformance.sanitizePackageTag
 import com.localpass.app.crypto.BackupVaultSnapshot
 import com.localpass.app.crypto.VaultCrypto
 import com.localpass.app.crypto.zeroize
@@ -49,7 +53,8 @@ class VaultRepository internal constructor(
     vaultDir: File,
     moveVault: (File, File) -> Unit,
     beforeIndexDecrypt: () -> Unit,
-    onEntryDecrypt: (String) -> Unit = {}
+    onEntryDecrypt: (String) -> Unit = {},
+    private val transitionObserver: RuntimeTransitionListener? = null
 ) {
     constructor(vaultDir: File) : this(vaultDir, { source, target ->
         Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
@@ -232,16 +237,23 @@ class VaultRepository internal constructor(
         unlockedDek = dek.copyOf()
         activeUnlockEpoch = ++nextUnlockEpoch
         unlockedEntries = entries
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.VaultUnlocked(generation)
+        }
         return entries.map(StoredEntry::metadata)
     }
 
     @Synchronized
     fun lock() {
+        val wasUnlocked = unlockedDek != null
         challengeManager.clearAll()
         unlockedDek?.zeroize()
         unlockedDek = null
         activeUnlockEpoch = null
         unlockedEntries = emptyList()
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.VaultLocked(wasUnlocked)
+        }
     }
 
     @Synchronized
@@ -279,7 +291,13 @@ class VaultRepository internal constructor(
         val entry = encryptEntry(dek, metadata, VaultEntrySecret(username, secret, totpSecret), history)
         val updated = if (existing == null) unlockedEntries + entry else
             unlockedEntries.map { if (it.metadata.entryId == entryId) entry else it }
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.VaultWriteStarted(generation)
+        }
         persistEntries(dek, updated)
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.VaultWriteCommitted(generation, updated.size)
+        }
         return metadata
     }
 
@@ -326,13 +344,27 @@ class VaultRepository internal constructor(
     }
 
     @Synchronized
-    fun findNativeAppEntries(dek: ByteArray, binding: NativeAppBinding): List<VaultEntryMetadata> =
-        storage.loadEntriesForNativeFill(dek).filter { it.metadata.nativeAppBinding == binding }.map(StoredEntry::metadata)
+    fun findNativeAppEntries(dek: ByteArray, binding: NativeAppBinding): List<VaultEntryMetadata> {
+        val result = storage.loadEntriesForNativeFill(dek)
+            .filter { it.metadata.nativeAppBinding == binding }
+            .map(StoredEntry::metadata)
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.NativeAppLookup(sanitizePackageTag(binding.packageName), result.size)
+        }
+        return result
+    }
 
     @Synchronized
-    fun releaseNativeAppCredential(dek: ByteArray, binding: NativeAppBinding, entryId: String): NativeFillCredential? =
-        storage.loadEntriesForNativeFill(dek).firstOrNull { it.metadata.entryId == entryId && it.metadata.nativeAppBinding == binding }
-            ?.let { storage.decryptEntry(dek, it) }?.let { NativeFillCredential(it.username, it.secret) }
+    fun releaseNativeAppCredential(dek: ByteArray, binding: NativeAppBinding, entryId: String): NativeFillCredential? {
+        val result = storage.loadEntriesForNativeFill(dek)
+            .firstOrNull { it.metadata.entryId == entryId && it.metadata.nativeAppBinding == binding }
+            ?.let { storage.decryptEntry(dek, it) }
+            ?.let { NativeFillCredential(it.username, it.secret) }
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.NativeAppCredentialReleased(sanitizePackageTag(binding.packageName), result != null)
+        }
+        return result
+    }
 
     @Synchronized
     fun deleteEntry(entryId: String, expectedGeneration: Long): Boolean {
@@ -407,6 +439,9 @@ class VaultRepository internal constructor(
             entries.values.toList()
         } else imported.values.toList()
         persistEntries(dek, updated)
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.BackupRestoreCommitted(imported.size, merge)
+        }
         return imported.size
     }
 
@@ -431,6 +466,9 @@ class VaultRepository internal constructor(
         val imported = VaultBackupCodec.encrypt(storage, dek, snapshot)
         val replacement = wrapDek(dek)
         require(replacement.keyId != null && replacement.keyId != current.keyId) { "Recovery requires a fresh key" }
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.VaultRecoveryStarted(generation)
+        }
         try {
             storage.writeVault(dek, replacement, imported.values.toList())
         } catch (error: UncertainVaultWriteException) {
@@ -440,6 +478,9 @@ class VaultRepository internal constructor(
         }
         generation++
         lock()
+        RuntimeTransitionBus.emitTo(transitionObserver) {
+            RuntimeTransition.VaultRecoveryCommitted(generation, imported.size)
+        }
         return imported.size
     }
 

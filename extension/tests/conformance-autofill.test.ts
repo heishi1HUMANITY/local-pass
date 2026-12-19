@@ -2,17 +2,25 @@ import { mockDom } from "./dom-adapter.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BackgroundController, type TabInfo } from "../src/background-core.js";
+import { SaveBroker } from "../src/background-save.js";
 import { injectCredentialsIntoDom as nativeInjectCredentialsIntoDom } from "../src/content-core.js";
-
-const injectCredentialsIntoDom: typeof nativeInjectCredentialsIntoDom = (params) => nativeInjectCredentialsIntoDom({ ...params, dom: mockDom(params.doc, params.ctx) });
-import { extractCanonicalOrigin, validateFrameOrigin } from "../src/shared/origin.js";
+import { extractCanonicalOrigin } from "../src/shared/origin.js";
+import { createDefaultPasswordPolicy } from "../src/shared/password-generator.js";
 import type { InjectCredentialsMessage, NativeCommand, NativeResponse } from "../src/shared/protocol.js";
 import {
   type CanonicalTrace,
-  type TraceEvent,
-  SCHEMA_VERSION,
   runTraceChecker,
 } from "./conformance-helpers.js";
+import {
+  ExtensionTraceCollector,
+  assertTransitionsClean,
+  projectAutofillTrace,
+  projectOriginReplayTrace,
+  projectSaveIngressTrace,
+} from "./conformance-observer.js";
+
+const injectCredentialsIntoDom: typeof nativeInjectCredentialsIntoDom = (params) =>
+  nativeInjectCredentialsIntoDom({ ...params, dom: mockDom(params.doc, params.ctx) });
 
 class MockDomInput {
   readonly tagName = "INPUT";
@@ -85,10 +93,14 @@ function createAutofillHarness(opts: {
   allowDevLocalhost?: boolean;
   onInject?: (msg: InjectCredentialsMessage) => { ok: boolean; filledFields: number; error?: string };
   now?: () => number;
+  collector?: ExtensionTraceCollector;
+  deferNativeFill?: (resolve: (res: NativeResponse<unknown>) => void) => void;
+  fillTimeoutMs?: number;
 }) {
   const initialUrl = opts.initialUrl ?? "https://bank.example/login";
   let allowDevLocalhost = opts.allowDevLocalhost ?? false;
   const delivered: InjectCredentialsMessage[] = [];
+  const collector = opts.collector ?? new ExtensionTraceCollector();
 
   const controller = new BackgroundController({
     sendNativeMessage: async <T>(_host: string, msg: NativeCommand): Promise<NativeResponse<T>> => {
@@ -98,6 +110,11 @@ function createAutofillHarness(opts: {
       if (msg.cmd === "set_preferences") {
         allowDevLocalhost = msg.allow_dev_localhost;
         return { ok: true, cmd: "set_preferences", data: { allow_dev_localhost: allowDevLocalhost } as T, error: null };
+      }
+      if (opts.deferNativeFill) {
+        return new Promise<NativeResponse<T>>((resolve) => {
+          opts.deferNativeFill!(resolve as (res: NativeResponse<unknown>) => void);
+        });
       }
       const status = opts.nativeDecision ?? "APPROVED";
       if (status !== "APPROVED") {
@@ -132,14 +149,23 @@ function createAutofillHarness(opts: {
       return { ok: true, filledFields: 2 };
     },
     now: opts.now ?? (() => 1000),
+    fillTimeoutMs: opts.fillTimeoutMs,
+    onTransition: collector.observer,
   });
 
-  return { controller, delivered };
+  return { controller, delivered, collector };
 }
 
 function assertTraceValidates(trace: CanonicalTrace): void {
+  assert.ok(trace.events.length > 0, `${trace.traceId} produced empty trace events`);
   const result = runTraceChecker(trace);
   assert.equal(result.ok, true, `${trace.traceId} failed TLC check: ${result.summary}\n${result.tlcDiagnostic ?? ""}`);
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 test("FEAT-02 pilot: approval and DOM injection emits valid LocalPassAutofill trace", async () => {
@@ -147,10 +173,11 @@ test("FEAT-02 pilot: approval and DOM injection emits valid LocalPassAutofill tr
   const doc = new MockDomDocument();
   const userInput = doc.addInput("text", { autocomplete: "username" });
   const passInput = doc.addInput("password");
-  const events: TraceEvent[] = [];
+  const collector = new ExtensionTraceCollector();
 
   const { controller, delivered } = createAutofillHarness({
     now: () => clock,
+    collector,
     onInject: (msg) => {
       clock += 500;
       return injectCredentialsIntoDom({
@@ -159,17 +186,9 @@ test("FEAT-02 pilot: approval and DOM injection emits valid LocalPassAutofill tr
         message: msg,
         now: () => clock,
         ctx: { EventCtor: doc.defaultView.Event as unknown as typeof Event },
+        onTransition: collector.observer,
       });
     },
-  });
-
-  events.push({
-    step: 0,
-    action: "StartFillRequest",
-    decision: "allow",
-    logicalTime: 0,
-    ids: { reqId: "1", originId: "origin-bank" },
-    params: { credentialKind: "login" },
   });
 
   const res = await controller.handleMessage(
@@ -181,186 +200,184 @@ test("FEAT-02 pilot: approval and DOM injection emits valid LocalPassAutofill tr
   assert.equal(userInput.value, "acct-user");
   assert.equal(passInput.value, "synthetic-fill-value");
 
-  events.push(
-    { step: 1, action: "PhoneApprove", decision: "accept", logicalTime: 0, ids: { accountId: "acc1" } },
-    { step: 2, action: "ReceivePhoneResponse", decision: "allow", logicalTime: 0 },
-    { step: 3, action: "DeliverCredential", decision: "complete", logicalTime: 1 }
-  );
+  const transitions = collector.take();
+  assert.ok(transitions.some((e) => e.kind === "bg_fill_started"));
+  assert.ok(transitions.some((e) => e.kind === "bg_fill_response_received" && e.accepted));
+  assert.ok(transitions.some((e) => e.kind === "content_inject_delivered"));
+  assert.ok(transitions.some((e) => e.kind === "bg_fill_delivered"));
+  await assertTransitionsClean(transitions, ["synthetic-fill-value", "acct-user"]);
 
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-autofill-approval-01",
-    model: "LocalPassAutofill",
-    feature: "autofill",
-    events,
-  });
+  assertTraceValidates(projectAutofillTrace("ext-autofill-approval-01", transitions));
 });
 
 test("FEAT-02 pilot: timeout, cancellation, target changes, and TTL expiry emit valid LocalPassAutofill traces", async () => {
   // 1. Timeout + late response discarded
-  const timeoutHarness = createAutofillHarness({ nativeDecision: "EXPIRED" });
-  const timeoutRes = await timeoutHarness.controller.handleMessage(
+  let timeoutClock = 1000;
+  const timeoutDeferred: { resolve: ((res: NativeResponse<unknown>) => void) | null } = { resolve: null };
+  const timeoutCollector = new ExtensionTraceCollector();
+  const timeoutHarness = createAutofillHarness({
+    now: () => timeoutClock,
+    fillTimeoutMs: 5000,
+    collector: timeoutCollector,
+    deferNativeFill: (resolve) => {
+      timeoutDeferred.resolve = resolve;
+    },
+  });
+  const timeoutPromise = timeoutHarness.controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
     { isPopupContext: true }
   );
+  await flushMicrotasks();
+  assert.ok(timeoutDeferred.resolve !== null);
+  timeoutClock += 6000;
+  assert.equal(timeoutHarness.controller.expireActiveFillIfDue(), true);
+  const timeoutRes = await timeoutPromise;
   assert.equal(timeoutRes.ok, false);
   assert.equal(timeoutHarness.delivered.length, 0);
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-autofill-timeout-01",
-    model: "LocalPassAutofill",
-    feature: "autofill",
-    events: [
-      { step: 0, action: "StartFillRequest", decision: "allow", logicalTime: 0, ids: { reqId: "1", originId: "origin-bank" }, params: { credentialKind: "login" } },
-      { step: 1, action: "Tick", decision: "noop", logicalTime: 1 },
-      { step: 2, action: "Tick", decision: "noop", logicalTime: 2 },
-      { step: 3, action: "ExpireRequest", decision: "timeout", logicalTime: 2 },
-      { step: 4, action: "PhoneApprove", decision: "accept", logicalTime: 2, ids: { accountId: "acc1" } },
-      { step: 5, action: "ReceivePhoneResponse", decision: "reject", logicalTime: 2 },
-    ],
-  });
+  const lateData: Record<string, unknown> = {
+    status: "APPROVED",
+    username: "acct-user",
+    secret: "synthetic-late-value",
+    max_use_ttl_ms: 4000,
+    origin: "https://bank.example",
+  };
+  timeoutDeferred.resolve({ ok: true, cmd: "fill", data: lateData, error: null });
+  await flushMicrotasks();
+  assert.equal(lateData.secret, "");
+
+  const timeoutTransitions = timeoutCollector.take();
+  assert.ok(timeoutTransitions.some((e) => e.kind === "bg_fill_cancelled" && e.errorCode === "EXPIRED"));
+  assert.ok(timeoutTransitions.some((e) => e.kind === "bg_fill_late_response_discarded"));
+  await assertTransitionsClean(timeoutTransitions, ["synthetic-late-value", "acct-user"]);
+  assertTraceValidates(projectAutofillTrace("ext-autofill-timeout-01", timeoutTransitions));
 
   // 2. Cancellation
-  const cancelHarness = createAutofillHarness({ nativeDecision: "CANCELLED" });
-  const cancelRes = await cancelHarness.controller.handleMessage(
+  const cancelDeferred: { resolve: ((res: NativeResponse<unknown>) => void) | null } = { resolve: null };
+  const cancelCollector = new ExtensionTraceCollector();
+  const cancelHarness = createAutofillHarness({
+    collector: cancelCollector,
+    deferNativeFill: (resolve) => {
+      cancelDeferred.resolve = resolve;
+    },
+  });
+  const cancelPromise = cancelHarness.controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
     { isPopupContext: true }
   );
+  await flushMicrotasks();
+  assert.ok(cancelDeferred.resolve !== null);
+  cancelHarness.controller.cancelActiveFill("Fill cancelled", "CANCELLED");
+  const cancelRes = await cancelPromise;
   assert.equal(cancelRes.ok, false);
   assert.equal(cancelHarness.delivered.length, 0);
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-autofill-cancel-01",
-    model: "LocalPassAutofill",
-    feature: "autofill",
-    events: [
-      { step: 0, action: "StartFillRequest", decision: "allow", logicalTime: 0, ids: { reqId: "1", originId: "origin-bank" }, params: { credentialKind: "login" } },
-      { step: 1, action: "CancelRequest", decision: "cancel", logicalTime: 0 },
-    ],
-  });
+  const cancelTransitions = cancelCollector.take();
+  assert.ok(cancelTransitions.some((e) => e.kind === "bg_fill_cancelled" && e.errorCode === "CANCELLED"));
+  await assertTransitionsClean(cancelTransitions);
+  assertTraceValidates(projectAutofillTrace("ext-autofill-cancel-01", cancelTransitions));
 
   // 3. Tab closed/switched before delivery
-  const tabSwitchHarness = createAutofillHarness({ getTabUrl: () => null });
+  const tabCollector = new ExtensionTraceCollector();
+  const tabSwitchHarness = createAutofillHarness({
+    collector: tabCollector,
+    getTabUrl: () => null,
+  });
   const tabSwitchRes = await tabSwitchHarness.controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
     { isPopupContext: true }
   );
   assert.equal(tabSwitchRes.ok, false);
   assert.equal(tabSwitchRes.errorCode, "TAB_CLOSED");
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-autofill-tab-change-01",
-    model: "LocalPassAutofill",
-    feature: "autofill",
-    events: [
-      { step: 0, action: "StartFillRequest", decision: "allow", logicalTime: 0, ids: { reqId: "1", originId: "origin-bank" }, params: { credentialKind: "login" } },
-      { step: 1, action: "PhoneApprove", decision: "accept", logicalTime: 0, ids: { accountId: "acc1" } },
-      { step: 2, action: "ReceivePhoneResponse", decision: "allow", logicalTime: 0 },
-      { step: 3, action: "ChangeTab", decision: "abort", logicalTime: 0, ids: { targetId: "tab2" } },
-      { step: 4, action: "DiscardCredential", decision: "abort", logicalTime: 0 },
-    ],
-  });
+  const tabTransitions = tabCollector.take();
+  assert.ok(tabTransitions.some((e) => e.kind === "bg_fill_target_aborted" && e.reason === "tab"));
+  await assertTransitionsClean(tabTransitions, ["synthetic-fill-value"]);
+  assertTraceValidates(projectAutofillTrace("ext-autofill-tab-change-01", tabTransitions));
 
   // 4. Origin changed before delivery
-  const originChangeHarness = createAutofillHarness({ getTabUrl: () => "https://other.example/login" });
+  const originCollector = new ExtensionTraceCollector();
+  const originChangeHarness = createAutofillHarness({
+    collector: originCollector,
+    getTabUrl: () => "https://other.example/login",
+  });
   const originChangeRes = await originChangeHarness.controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
     { isPopupContext: true }
   );
   assert.equal(originChangeRes.ok, false);
   assert.equal(originChangeRes.errorCode, "ORIGIN_MISMATCH");
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-autofill-origin-change-01",
-    model: "LocalPassAutofill",
-    feature: "autofill",
-    events: [
-      { step: 0, action: "StartFillRequest", decision: "allow", logicalTime: 0, ids: { reqId: "1", originId: "origin-bank" }, params: { credentialKind: "login" } },
-      { step: 1, action: "PhoneApprove", decision: "accept", logicalTime: 0, ids: { accountId: "acc1" } },
-      { step: 2, action: "ReceivePhoneResponse", decision: "allow", logicalTime: 0 },
-      { step: 3, action: "ChangeOrigin", decision: "abort", logicalTime: 0, ids: { originId: "origin-other" } },
-      { step: 4, action: "DiscardCredential", decision: "abort", logicalTime: 0 },
-    ],
-  });
+  const originTransitions = originCollector.take();
+  assert.ok(originTransitions.some((e) => e.kind === "bg_fill_target_aborted" && e.reason === "origin"));
+  await assertTransitionsClean(originTransitions, ["synthetic-fill-value"]);
+  assertTraceValidates(projectAutofillTrace("ext-autofill-origin-change-01", originTransitions));
 
-  // 5. Frame change before delivery (DOM origin mismatch)
+  // 5. Frame change before delivery (DOM origin mismatch inside BackgroundController -> content-core)
   const docFrame = new MockDomDocument();
   docFrame.addInput("password");
-  const frameAck = injectCredentialsIntoDom({
-    doc: docFrame as unknown as Document,
-    currentOrigin: "https://other.example",
-    message: {
-      type: "LOCALPASS_INJECT_CREDENTIALS",
-      action: "login",
-      username: "acct-user",
-      secret: "synthetic-fill-value",
-      maxUseTtlMs: 4000,
-      issuedAtMs: 1000,
-      expectedOrigin: "https://bank.example",
-    },
-    now: () => 1100,
+  const frameCollector = new ExtensionTraceCollector();
+  const frameHarness = createAutofillHarness({
+    collector: frameCollector,
+    onInject: (msg) =>
+      injectCredentialsIntoDom({
+        doc: docFrame as unknown as Document,
+        currentOrigin: "https://other.example",
+        message: msg,
+        now: () => 1100,
+        onTransition: frameCollector.observer,
+      }),
   });
-  assert.equal(frameAck.ok, false);
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-autofill-frame-change-01",
-    model: "LocalPassAutofill",
-    feature: "autofill",
-    events: [
-      { step: 0, action: "StartFillRequest", decision: "allow", logicalTime: 0, ids: { reqId: "1", originId: "origin-bank" }, params: { credentialKind: "login" } },
-      { step: 1, action: "PhoneApprove", decision: "accept", logicalTime: 0, ids: { accountId: "acc1" } },
-      { step: 2, action: "ReceivePhoneResponse", decision: "allow", logicalTime: 0 },
-      { step: 3, action: "ChangeFrame", decision: "abort", logicalTime: 0, ids: { frameId: "frame1" } },
-      { step: 4, action: "DiscardCredential", decision: "abort", logicalTime: 0 },
-    ],
-  });
+  const frameRes = await frameHarness.controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  assert.equal(frameRes.ok, false);
+  const frameTransitions = frameCollector.take();
+  assert.ok(frameTransitions.some((e) => e.kind === "content_inject_rejected" && e.reason === "frame"));
+  assert.ok(frameTransitions.some((e) => e.kind === "bg_fill_inject_failed"));
+  await assertTransitionsClean(frameTransitions, ["synthetic-fill-value"]);
+  assertTraceValidates(projectAutofillTrace("ext-autofill-frame-change-01", frameTransitions));
 
-  // 6. Field change before delivery (preferred password field became disabled/removed)
+  // 6. Field change before delivery (preferred password field became disabled)
   const docField = new MockDomDocument();
   const fieldInput = docField.addInput("password");
   fieldInput.disabled = true;
-  const fieldAck = injectCredentialsIntoDom({
-    doc: docField as unknown as Document,
-    currentOrigin: "https://bank.example",
-    message: {
-      type: "LOCALPASS_INJECT_CREDENTIALS",
-      action: "login",
-      username: "acct-user",
-      secret: "synthetic-fill-value",
-      maxUseTtlMs: 4000,
-      issuedAtMs: 1000,
-      expectedOrigin: "https://bank.example",
-    },
-    preferredPasswordInput: fieldInput as unknown as HTMLInputElement,
-    now: () => 1100,
+  const fieldCollector = new ExtensionTraceCollector();
+  const fieldHarness = createAutofillHarness({
+    collector: fieldCollector,
+    onInject: (msg) =>
+      injectCredentialsIntoDom({
+        doc: docField as unknown as Document,
+        currentOrigin: "https://bank.example",
+        message: msg,
+        preferredPasswordInput: fieldInput as unknown as HTMLInputElement,
+        now: () => 1100,
+        onTransition: fieldCollector.observer,
+      }),
   });
-  assert.equal(fieldAck.ok, false);
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-autofill-field-change-01",
-    model: "LocalPassAutofill",
-    feature: "autofill",
-    events: [
-      { step: 0, action: "StartFillRequest", decision: "allow", logicalTime: 0, ids: { reqId: "1", originId: "origin-bank" }, params: { credentialKind: "login" } },
-      { step: 1, action: "PhoneApprove", decision: "accept", logicalTime: 0, ids: { accountId: "acc1" } },
-      { step: 2, action: "ReceivePhoneResponse", decision: "allow", logicalTime: 0 },
-      { step: 3, action: "ChangeField", decision: "abort", logicalTime: 0, params: { field: "field2" } },
-      { step: 4, action: "DiscardCredential", decision: "abort", logicalTime: 0 },
-    ],
-  });
+  const fieldRes = await fieldHarness.controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  assert.equal(fieldRes.ok, false);
+  const fieldTransitions = fieldCollector.take();
+  assert.ok(fieldTransitions.some((e) => e.kind === "content_inject_rejected" && e.reason === "field"));
+  assert.ok(fieldTransitions.some((e) => e.kind === "bg_fill_inject_failed"));
+  await assertTransitionsClean(fieldTransitions, ["synthetic-fill-value"]);
+  assertTraceValidates(projectAutofillTrace("ext-autofill-field-change-01", fieldTransitions));
 
   // 7. Credential TTL expiry before delivery
   let ttlClock = 1000;
+  const ttlCollector = new ExtensionTraceCollector();
   const ttlHarness = createAutofillHarness({
     now: () => ttlClock,
     nativeTtlMs: 4000,
+    collector: ttlCollector,
     onInject: (msg) => {
-      ttlClock += 5000; // exceeds 4000ms TTL
+      ttlClock += 5000;
       return injectCredentialsIntoDom({
         doc: new MockDomDocument() as unknown as Document,
         currentOrigin: "https://bank.example",
         message: msg,
         now: () => ttlClock,
+        onTransition: ttlCollector.observer,
       });
     },
   });
@@ -369,114 +386,581 @@ test("FEAT-02 pilot: timeout, cancellation, target changes, and TTL expiry emit 
     { isPopupContext: true }
   );
   assert.equal(ttlRes.ok, false);
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-autofill-ttl-expiry-01",
-    model: "LocalPassAutofill",
-    feature: "autofill",
-    events: [
-      { step: 0, action: "StartFillRequest", decision: "allow", logicalTime: 0, ids: { reqId: "1", originId: "origin-bank" }, params: { credentialKind: "login" } },
-      { step: 1, action: "PhoneApprove", decision: "accept", logicalTime: 0, ids: { accountId: "acc1" } },
-      { step: 2, action: "ReceivePhoneResponse", decision: "allow", logicalTime: 0 },
-      { step: 3, action: "Tick", decision: "noop", logicalTime: 1 },
-      { step: 4, action: "Tick", decision: "noop", logicalTime: 2 },
-      { step: 5, action: "DiscardCredential", decision: "timeout", logicalTime: 2 },
-    ],
-  });
+  const ttlTransitions = ttlCollector.take();
+  assert.ok(ttlTransitions.some((e) => e.kind === "content_inject_rejected" && e.reason === "ttl"));
+  await assertTransitionsClean(ttlTransitions, ["synthetic-fill-value"]);
+  assertTraceValidates(projectAutofillTrace("ext-autofill-ttl-expiry-01", ttlTransitions));
 });
 
-test("FEAT-03 pilot: origin policy, Punycode IDN, and cross-origin iframe emit valid LocalPassOriginReplay traces", () => {
-  // 1. Punycode IDN warning + exact match
+test("FEAT-03 pilot: origin policy, Punycode IDN, and cross-origin iframe emit valid LocalPassOriginReplay traces", async () => {
+  // 1. Punycode IDN warning + exact match via BackgroundController
   const idnCheck = extractCanonicalOrigin("https://xn--bcher-kva.example/login");
   assert.equal(idnCheck.ok, true);
   if (idnCheck.ok) assert.equal(idnCheck.idnWarning, true);
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-origin-punycode-01",
-    model: "LocalPassOriginReplay",
-    feature: "origin-replay",
-    events: [
-      {
-        step: 0,
-        action: "AdmitRequest",
-        decision: "allow",
-        logicalTime: 0,
-        ids: {
-          peerId: "paired1",
-          reqId: "1",
-          originId: "origin-idn",
-          targetId: "origin-idn",
-        },
-        params: { noiseAuth: true },
-      },
-      {
-        step: 1,
-        action: "BiometricApprove",
-        decision: "complete",
-        logicalTime: 0,
-        params: { entryOrigin: "https://xn--bcher-kva.example", allowSubdomains: false },
-      },
-    ],
+  const idnCollector = new ExtensionTraceCollector();
+  const idnHarness = createAutofillHarness({
+    initialUrl: "https://xn--bcher-kva.example/login",
+    collector: idnCollector,
   });
+  const idnRes = await idnHarness.controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  assert.equal(idnRes.ok, true);
+  const idnTransitions = idnCollector.take();
+  assert.ok(idnTransitions.some((e) => e.kind === "bg_fill_started" && e.originTag === "origin-idn"));
+  await assertTransitionsClean(idnTransitions, ["synthetic-fill-value"]);
+  assertTraceValidates(projectOriginReplayTrace("ext-origin-punycode-01", idnTransitions));
 
-  // 2. Cross-origin iframe rejected
-  const iframeCheck = validateFrameOrigin({
-    frameUrlOrOrigin: "https://bank.example/embed",
-    topLevelUrlOrOrigin: "https://evilbank.example/page",
+  // 2. Cross-origin iframe rejected via BackgroundController
+  const iframeCollector = new ExtensionTraceCollector();
+  const iframeHarness = createAutofillHarness({
+    initialUrl: "https://evilbank.example/page",
+    collector: iframeCollector,
   });
-  assert.equal(iframeCheck.ok, false);
-  if (!iframeCheck.ok) assert.equal(iframeCheck.errorCode, "ORIGIN_MISMATCH");
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-origin-cross-iframe-01",
-    model: "LocalPassOriginReplay",
-    feature: "origin-replay",
-    events: [
-      {
-        step: 0,
-        action: "AdmitRequest",
-        decision: "reject",
-        logicalTime: 0,
-        ids: {
-          peerId: "paired1",
-          reqId: "1",
-          originId: "origin-bank",
-          targetId: "origin-evil",
-        },
-        params: { noiseAuth: true },
-      },
-    ],
-  });
+  const iframeRes = await iframeHarness.controller.handleMessage(
+    { type: "LOCALPASS_REQUEST_FILL", action: "login" },
+    {
+      isPopupContext: false,
+      tab: { id: 101, url: "https://evilbank.example/page" },
+      frameId: 1,
+      origin: "https://bank.example",
+      url: "https://bank.example/embed",
+    }
+  );
+  assert.equal(iframeRes.ok, false);
+  assert.equal(iframeRes.errorCode, "ORIGIN_MISMATCH");
+  const iframeTransitions = iframeCollector.take();
+  assert.ok(
+    iframeTransitions.some(
+      (e) =>
+        e.kind === "bg_fill_preflight_rejected" &&
+        e.crossOrigin &&
+        e.originTag === "origin-bank" &&
+        e.topOriginTag === "origin-phish"
+    )
+  );
+  await assertTransitionsClean(iframeTransitions);
+  assertTraceValidates(projectOriginReplayTrace("ext-origin-cross-iframe-01", iframeTransitions));
 
   // 3. Scheme policy: HTTP non-localhost rejected, localhost allowed when dev flag enabled
-  const httpBank = extractCanonicalOrigin("http://bank.example/login", { allowDevLocalhost: true });
-  assert.equal(httpBank.ok, false);
-  if (!httpBank.ok) assert.equal(httpBank.errorCode, "INSECURE_SCHEME");
-  const httpLocal = extractCanonicalOrigin("http://localhost/login", { allowDevLocalhost: true });
-  assert.equal(httpLocal.ok, true);
-  assertTraceValidates({
-    schemaVersion: SCHEMA_VERSION,
-    traceId: "ext-origin-scheme-01",
-    model: "LocalPassOriginReplay",
-    feature: "origin-replay",
-    events: [
-      {
-        step: 0,
-        action: "AdmitRequest",
-        decision: "reject",
-        logicalTime: 0,
-        ids: { peerId: "paired1", reqId: "1", originId: "origin-http", targetId: "origin-http" },
-        params: { noiseAuth: true },
-      },
-      { step: 1, action: "Tick", decision: "noop", logicalTime: 1 },
-      {
-        step: 2,
-        action: "AdmitRequest",
-        decision: "allow",
-        logicalTime: 1,
-        ids: { peerId: "paired1", reqId: "1", originId: "origin-localhost", targetId: "origin-localhost" },
-        params: { noiseAuth: true },
-      },
-    ],
+  const schemeCollector = new ExtensionTraceCollector();
+  const httpBankHarness = createAutofillHarness({
+    initialUrl: "http://bank.example/login",
+    allowDevLocalhost: true,
+    collector: schemeCollector,
   });
+  const httpBankRes = await httpBankHarness.controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  assert.equal(httpBankRes.ok, false);
+  assert.equal(httpBankRes.errorCode, "INSECURE_SCHEME");
+
+  const httpLocalHarness = createAutofillHarness({
+    initialUrl: "http://localhost/login",
+    allowDevLocalhost: true,
+    collector: schemeCollector,
+  });
+  const httpLocalRes = await httpLocalHarness.controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  assert.equal(httpLocalRes.ok, true);
+  const schemeTransitions = schemeCollector.take();
+  assert.ok(
+    schemeTransitions.some(
+      (e) => e.kind === "bg_fill_preflight_rejected" && e.errorCode === "INSECURE_SCHEME"
+    )
+  );
+  assert.ok(
+    schemeTransitions.some(
+      (e) => e.kind === "bg_fill_started" && e.originTag === "origin-localhost"
+    )
+  );
+  await assertTransitionsClean(schemeTransitions, ["synthetic-fill-value"]);
+  assertTraceValidates(
+    projectOriginReplayTrace("ext-origin-scheme-01", schemeTransitions, {
+      allowDevLocalhost: true,
+    })
+  );
+});
+
+class MockSaveSignal<T extends (...args: never[]) => void> {
+  listeners = new Set<T>();
+  addListener(listener: T): void {
+    this.listeners.add(listener);
+  }
+  removeListener(listener: T): void {
+    this.listeners.delete(listener);
+  }
+  emit(...args: Parameters<T>): void {
+    for (const listener of [...this.listeners]) listener(...args);
+  }
+}
+
+class MockSaveNativePort {
+  onMessage = new MockSaveSignal<(value: unknown) => void>();
+  onDisconnect = new MockSaveSignal<() => void>();
+  closed = false;
+
+  postMessage(command: Record<string, unknown>): void {
+    const data =
+      command.cmd === "save_quote"
+        ? { status: "READY", operation_id: "AAAAAAAAAAAAAAAAAAAAAA", ttl_ms: 10000 }
+        : command.cmd === "save_password"
+          ? { status: "PENDING", operation_id: "AAAAAAAAAAAAAAAAAAAAAA" }
+          : command.cmd === "save_cancel"
+            ? { status: "NOT_SAVED" }
+            : { status: "PENDING" };
+    queueMicrotask(() => this.onMessage.emit({ ok: true, cmd: command.cmd, data }));
+  }
+
+  disconnect(): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.onDisconnect.emit();
+    }
+  }
+}
+
+test("FEAT-08/09: SaveBroker and content-save emit clean live transitions and valid save-ingress trace", async () => {
+  const prevChrome = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  const originUrl = "https://bank.example/signup";
+  const tab = { id: 3, active: true, windowId: 8, url: originUrl };
+  const frame = { documentId: "doc-1", url: originUrl };
+
+  Object.defineProperty(globalThis, "chrome", {
+    value: {
+      runtime: {
+        id: "extension",
+        getURL: (p: string) => `chrome-extension://extension/${p}`,
+        sendMessage: async () => ({ ok: true }),
+        connectNative: () => new MockSaveNativePort(),
+      },
+      permissions: { contains: async () => true },
+      tabs: {
+        query: async () => [tab],
+        get: async () => tab,
+        sendMessage: async (_tabId: number, _msg: Record<string, unknown>) => ({ ok: true }),
+      },
+      webNavigation: { getFrame: async () => frame },
+      windows: { get: async () => ({ focused: true }) },
+    },
+    configurable: true,
+  });
+
+  const popup = {
+    id: "extension",
+    url: "chrome-extension://extension/popup.html",
+  } as chrome.runtime.MessageSender;
+  const content = {
+    id: "extension",
+    tab,
+    frameId: 0,
+    documentId: "doc-1",
+    origin: "https://bank.example",
+    url: originUrl,
+  } as chrome.runtime.MessageSender;
+
+  const collector = new ExtensionTraceCollector();
+  const broker = new SaveBroker({ onTransition: collector.observer });
+
+  try {
+    // FEAT-08 save prepare -> candidate -> status -> dismiss
+    const prepared = (await broker.handle(
+      { type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" },
+      popup
+    )) as { ok: boolean; data?: { operationId?: string } };
+    assert.equal(prepared.ok, true);
+    const operationId = prepared.data?.operationId ?? "AAAAAAAAAAAAAAAAAAAAAA";
+
+    const candidateRes = (await broker.handle(
+      {
+        type: "LOCALPASS_SAVE_CANDIDATE",
+        operationId,
+        username: "acct-user",
+        password: "synthetic-save-secret-value",
+        destination: "https://bank.example/finish",
+        deadlineMs: Date.now() + 5000,
+      },
+      content
+    )) as { ok: boolean };
+    assert.equal(candidateRes.ok, true);
+
+    const statusRes = (await broker.handle({ type: "LOCALPASS_SAVE_STATUS" }, popup)) as { ok: boolean };
+    assert.equal(statusRes.ok, true);
+    const dismissRes = (await broker.handle({ type: "LOCALPASS_SAVE_DISMISS" }, popup)) as { ok: boolean };
+    assert.equal(dismissRes.ok, true);
+
+    const saveTransitions = collector.take();
+    assert.ok(saveTransitions.some((e) => e.kind === "save_quote_result" && e.accepted && !e.isGeneration));
+    assert.ok(saveTransitions.some((e) => e.kind === "save_candidate_result" && e.accepted));
+    assert.ok(saveTransitions.some((e) => e.kind === "save_status_queried"));
+    assert.ok(saveTransitions.some((e) => e.kind === "save_dismissed"));
+    await assertTransitionsClean(saveTransitions, ["synthetic-save-secret-value", "acct-user"]);
+    assertTraceValidates(projectSaveIngressTrace("ext-save-ingress-live-01", saveTransitions));
+
+    // FEAT-09 SaveBroker generation prepare + preflight + place
+    const genRes = (await broker.handle(
+      {
+        type: "LOCALPASS_GEN_PREPARE_AND_FILL",
+        phoneId: "phone",
+        mode: "create",
+        account: "acct-user",
+        policy: createDefaultPasswordPolicy(),
+        targetModeConfirmed: true,
+        recoveryConfirmed: true,
+      },
+      popup
+    )) as { ok: boolean };
+    assert.equal(genRes.ok, true);
+
+    const genTransitions = collector.take();
+    assert.ok(genTransitions.some((e) => e.kind === "gen_preflight_result" && e.ok));
+    assert.ok(genTransitions.some((e) => e.kind === "gen_place_result" && e.ok));
+    assert.ok(genTransitions.some((e) => e.kind === "save_quote_result" && e.accepted && e.isGeneration));
+    await assertTransitionsClean(genTransitions, ["acct-user"]);
+
+    await broker.invalidate(true);
+    const invTransitions = collector.take();
+    assert.ok(invTransitions.some((e) => e.kind === "save_invalidated"));
+    await assertTransitionsClean(invTransitions);
+  } finally {
+    await broker.invalidate(false);
+    if (prevChrome) {
+      Object.defineProperty(globalThis, "chrome", prevChrome);
+    } else {
+      delete (globalThis as Record<string, unknown>).chrome;
+    }
+  }
+});
+
+test("FEAT-08/09: content-save live observer emits clean arm, preflight, place, and disarm transitions", async () => {
+  const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
+  const setGlobal = (name: string, value: unknown): void => {
+    if (!savedGlobals.has(name)) {
+      savedGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    }
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+  };
+
+  class MockNode {
+    _baseURI = "https://bank.example/signup";
+    _isConnected = true;
+    children: MockElement[] = [];
+    parentNode: MockNode | null = null;
+    get baseURI(): string { return this._baseURI; }
+    get isConnected(): boolean { return this._isConnected; }
+    append(...nodes: MockElement[]): void {
+      for (const n of nodes) {
+        n.parentNode = this;
+        n._isConnected = true;
+        this.children.push(n);
+      }
+    }
+    remove(): void {
+      if (this.parentNode) {
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== (this as unknown as MockElement));
+        this.parentNode = null;
+      }
+      this._isConnected = false;
+    }
+  }
+  class MockElement extends MockNode {
+    readonly tagName: string;
+    id = "";
+    textContent = "";
+    style = { cssText: "" };
+    private attrs = new Map<string, string>();
+    constructor(tagName: string, attrs?: Record<string, string>) {
+      super();
+      this.tagName = tagName.toLowerCase();
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) this.attrs.set(k.toLowerCase(), v);
+      }
+    }
+    getAttribute(name: string): string | null { return this.attrs.get(name.toLowerCase()) ?? null; }
+    getBoundingClientRect() { return { left: 10, bottom: 40, width: 140, height: 28 }; }
+    attachShadow() { return new MockElement("#shadow-root"); }
+    addEventListener(): void {}
+  }
+  class MockHTMLElement extends MockElement {}
+  class MockFormElement extends MockHTMLElement {
+    constructor(attrs?: Record<string, string>) { super("form", attrs); }
+  }
+  class MockValidityState {
+    valueMissing = true;
+  }
+  class MockInputElement extends MockHTMLElement {
+    _form: MockFormElement | null = null;
+    _value = "";
+    _type = "text";
+    _disabled = false;
+    _readOnly = false;
+    _required = true;
+    _maxLength = -1;
+    _validity = new MockValidityState();
+    constructor(opts: { form?: MockFormElement | null; type?: string; value?: string; autocomplete?: string }) {
+      super("input", opts.autocomplete ? { autocomplete: opts.autocomplete } : undefined);
+      this._form = opts.form ?? null;
+      this._type = opts.type ?? "text";
+      this._value = opts.value ?? "";
+      this._validity.valueMissing = this._value.length === 0;
+    }
+    get form() { return this._form; }
+    get value() { return this._value; }
+    get type() { return this._type; }
+    get disabled() { return this._disabled; }
+    get readOnly() { return this._readOnly; }
+    get required() { return this._required; }
+    get maxLength() { return this._maxLength; }
+    get validity() { return this._validity; }
+  }
+  class MockButtonElement extends MockHTMLElement {
+    _form: MockFormElement | null = null;
+    constructor(form: MockFormElement | null) { super("button", { type: "submit" }); this._form = form; }
+    get form() { return this._form; }
+  }
+  class MockSubmitEvent {}
+  class MockDocument {
+    _baseURI = "https://bank.example/signup";
+    documentElement = new MockHTMLElement("html");
+    forms: MockFormElement[] = [];
+    inputs: MockInputElement[] = [];
+    get URL() { return "https://bank.example/signup"; }
+    get baseURI() { return this._baseURI; }
+    get visibilityState() { return "visible"; }
+    hasFocus() { return true; }
+    querySelectorAll(selector: string) {
+      if (selector === "form") return this.forms;
+      if (selector === "input") return this.inputs;
+      return [];
+    }
+    querySelector() { return null; }
+    getElementById() { return null; }
+    createElement(tag: string) { return new MockHTMLElement(tag); }
+  }
+
+  const doc = new MockDocument();
+  const form = new MockFormElement({ action: "/finish", method: "post" });
+  const account = new MockInputElement({ form, type: "text", value: "acct-user", autocomplete: "username" });
+  const pw = new MockInputElement({ form, type: "password", value: "", autocomplete: "new-password" });
+  doc.forms.push(form);
+  doc.inputs.push(account, pw);
+
+  setGlobal("Node", MockNode);
+  setGlobal("Element", MockElement);
+  setGlobal("HTMLElement", MockHTMLElement);
+  setGlobal("HTMLFormElement", MockFormElement);
+  setGlobal("HTMLInputElement", MockInputElement);
+  setGlobal("HTMLButtonElement", MockButtonElement);
+  setGlobal("SubmitEvent", MockSubmitEvent);
+  setGlobal("ValidityState", MockValidityState);
+  setGlobal("Document", MockDocument);
+  setGlobal("document", doc);
+  const winObj: Record<string, unknown> = {
+    top: null,
+    location: { origin: "https://bank.example", href: "https://bank.example/signup" },
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+  };
+  winObj.top = winObj;
+  setGlobal("window", winObj);
+
+  try {
+    const { handleSaveContentMessage } = await import("../src/content-save.js");
+    const dom = mockDom(doc as unknown as Document);
+    dom.inputs = (f) => doc.inputs.filter((i) => (i as unknown as HTMLFormElement) === f || (i.form as unknown as HTMLFormElement) === f) as unknown as HTMLInputElement[];
+    dom.setValue = (el, val) => {
+      const inp = el as unknown as MockInputElement;
+      inp._value = val;
+      inp._validity.valueMissing = val.length === 0;
+    };
+    dom.dispatch = () => true;
+    const collector = new ExtensionTraceCollector();
+
+    const armRes = handleSaveContentMessage(
+      {
+        type: "LOCALPASS_SAVE_ARM",
+        operationId: "AAAAAAAAAAAAAAAAAAAAAA",
+        origin: "https://bank.example",
+        mode: "create",
+        account: "acct-user",
+        expiresAt: Date.now() + 10000,
+      },
+      dom,
+      collector.observer
+    ) as { ok: boolean };
+    assert.equal(armRes.ok, true);
+
+    const disarmRes = handleSaveContentMessage(
+      { type: "LOCALPASS_SAVE_DISARM", operationId: "AAAAAAAAAAAAAAAAAAAAAA" },
+      dom,
+      collector.observer
+    ) as { ok: boolean };
+    assert.equal(disarmRes.ok, true);
+
+    const genOpId = "BBBBBBBBBBBBBBBBBBBBBB";
+    const preflightRes = handleSaveContentMessage(
+      {
+        type: "LOCALPASS_GEN_PREFLIGHT",
+        operationId: genOpId,
+        origin: "https://bank.example",
+        mode: "create",
+        account: "acct-user",
+        policyLength: 20,
+        expiresAt: Date.now() + 10000,
+        fillDeadlineMs: Date.now() + 5000,
+      },
+      dom,
+      collector.observer
+    ) as { ok: boolean };
+    assert.equal(preflightRes.ok, true, JSON.stringify(preflightRes));
+
+    const syntheticGenPassword = "A1!b2@C3#d4$E5%f6^G7";
+    const placeRes = handleSaveContentMessage(
+      {
+        type: "LOCALPASS_GEN_PLACE",
+        operationId: genOpId,
+        origin: "https://bank.example",
+        mode: "create",
+        account: "acct-user",
+        policyLength: 20,
+        password: syntheticGenPassword,
+        expiresAt: Date.now() + 10000,
+        fillDeadlineMs: Date.now() + 5000,
+      },
+      dom,
+      collector.observer
+    ) as { ok: boolean };
+    assert.equal(placeRes.ok, true, JSON.stringify(placeRes));
+
+    handleSaveContentMessage(
+      { type: "LOCALPASS_GEN_DISARM", operationId: genOpId },
+      dom,
+      collector.observer
+    );
+
+    const events = collector.take();
+    assert.ok(events.some((e) => e.kind === "content_save_armed" && e.accepted));
+    assert.ok(events.some((e) => e.kind === "content_save_disarmed"));
+    assert.ok(events.some((e) => e.kind === "content_gen_preflight" && e.ok));
+    assert.ok(events.some((e) => e.kind === "content_gen_placed" && e.ok));
+    await assertTransitionsClean(events, [syntheticGenPassword, "acct-user"]);
+  } finally {
+    for (const [name, desc] of savedGlobals.entries()) {
+      if (desc) Object.defineProperty(globalThis, name, desc);
+      else delete (globalThis as Record<string, unknown>)[name];
+    }
+  }
+});
+
+test("negative conformance: mutated live coordinator violations are rejected by real TLC", async () => {
+  // 1. Frame origin abort mutated to bg_fill_delivered -> ChangeFrame -> DeliverCredential rejected by TLC
+  const docFrame = new MockDomDocument();
+  docFrame.addInput("password");
+  const abortCollector = new ExtensionTraceCollector({
+    mutator: (ev) =>
+      ev.kind === "bg_fill_inject_failed"
+        ? { kind: "bg_fill_delivered", reqId: ev.reqId, filledFields: 1 }
+        : ev,
+  });
+  const abortHarness = createAutofillHarness({
+    collector: abortCollector,
+    onInject: (msg) =>
+      injectCredentialsIntoDom({
+        doc: docFrame as unknown as Document,
+        currentOrigin: "https://other.example",
+        message: msg,
+        now: () => 1100,
+        onTransition: abortCollector.observer,
+      }),
+  });
+  await abortHarness.controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  const abortTrace = projectAutofillTrace("ext-neg-frame-delivered-01", abortCollector.take());
+  const abortResult = runTraceChecker(abortTrace);
+  assert.equal(abortResult.ok, false, "Expected TLC to reject DeliverCredential after frame change");
+  assert.equal(abortResult.phase, "tlc");
+
+  // 2. Late response discarded after ExpireRequest mutated to accepted -> TLC rejects
+  let lateClock = 1000;
+  const lateDeferred: { resolve: ((res: NativeResponse<unknown>) => void) | null } = { resolve: null };
+  const lateCollector = new ExtensionTraceCollector({
+    mutator: (ev) =>
+      ev.kind === "bg_fill_late_response_discarded"
+        ? { kind: "bg_fill_response_received", reqId: ev.reqId, status: "APPROVED", accepted: true }
+        : ev,
+  });
+  const lateHarness = createAutofillHarness({
+    now: () => lateClock,
+    fillTimeoutMs: 5000,
+    collector: lateCollector,
+    deferNativeFill: (resolve) => {
+      lateDeferred.resolve = resolve;
+    },
+  });
+  const latePromise = lateHarness.controller.handleMessage(
+    { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+    { isPopupContext: true }
+  );
+  await flushMicrotasks();
+  assert.ok(lateDeferred.resolve !== null);
+  lateClock += 6000;
+  assert.equal(lateHarness.controller.expireActiveFillIfDue(), true);
+  await latePromise;
+  lateDeferred.resolve({
+    ok: true,
+    cmd: "fill",
+    data: {
+      status: "APPROVED",
+      username: "acct-user",
+      secret: "synthetic-late-value",
+      max_use_ttl_ms: 4000,
+      origin: "https://bank.example",
+    },
+    error: null,
+  });
+  await flushMicrotasks();
+  const lateTrace = projectAutofillTrace("ext-neg-late-accepted-01", lateCollector.take());
+  const lateResult = runTraceChecker(lateTrace);
+  assert.equal(lateResult.ok, false, "Expected TLC to reject accepted late response after ExpireRequest");
+  assert.equal(lateResult.phase, "tlc");
+
+  // 3. Cross-origin iframe preflight rejected mutated to bg_fill_started -> TLC rejects
+  const crossOriginCollector = new ExtensionTraceCollector({
+    mutator: (ev) =>
+      ev.kind === "bg_fill_preflight_rejected" && ev.crossOrigin
+        ? {
+            kind: "bg_fill_started",
+            reqId: 1,
+            originTag: ev.originTag,
+            topOriginTag: ev.topOriginTag,
+            action: "login",
+          }
+        : ev,
+  });
+  const crossOriginHarness = createAutofillHarness({
+    initialUrl: "https://evilbank.example/page",
+    collector: crossOriginCollector,
+  });
+  await crossOriginHarness.controller.handleMessage(
+    { type: "LOCALPASS_REQUEST_FILL", action: "login" },
+    {
+      isPopupContext: false,
+      tab: { id: 101, url: "https://evilbank.example/page" },
+      frameId: 1,
+      origin: "https://bank.example",
+      url: "https://bank.example/embed",
+    }
+  );
+  const crossOriginTrace = projectOriginReplayTrace(
+    "ext-neg-cross-origin-admitted-01",
+    crossOriginCollector.take()
+  );
+  const crossOriginResult = runTraceChecker(crossOriginTrace);
+  assert.equal(crossOriginResult.ok, false, "Expected TLC to reject admitted cross-origin iframe request");
+  assert.equal(crossOriginResult.phase, "tlc");
 });
