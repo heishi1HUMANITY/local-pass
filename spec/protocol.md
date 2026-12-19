@@ -283,3 +283,43 @@ Always:
    - `pass_key` (32 bytes): `Argon2id(passphrase.as_bytes(), salt, m_cost=65536, t_cost=3, p_cost=1, out=32)` if `has_passphrase == true`, else `[0u8; 32]`.
    - `backup_kek` (32 bytes): `HKDF-SHA256(ikm = recovery_key || pass_key (64 bytes), salt = salt, info = b"localpass-backup-v1")`.
    - Encrypt with `backup_kek`, `nonce` (12 bytes), and `AAD`.
+
+### 7.3 Deterministic LPBK Merge Conflict Resolution
+Portable `LPBK` snapshots omit device-local `PasswordHistory` and `nativeAppBinding` metadata. Merging an older snapshot with `merge = true` MUST NEVER silently overwrite a newer local credential or strip local metadata.
+
+#### 7.3.1 Pre-Merge Snapshot Validation (Plan & Commit)
+Both merge planning (preview) and merge commit MUST validate the incoming snapshot identically before classifying or mutating any entry:
+- `snapshot.v == 1`.
+- `snapshot.created_at` and every entry's `created_at` and `updated_at` MUST be within `0..=i64::MAX` (reject values `>= 2^63` before any signed 64-bit conversion).
+- Every `entry_id` MUST contain `1..=128` Unicode scalar values, contain no ISO control characters, and be unique within the snapshot.
+- Every `origin` MUST canonicalize successfully (`allow_dev_localhost = true`).
+- Every `username` MUST be non-blank, valid UTF-8, and free of ISO control characters and Unicode Bidi override code points (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`).
+- Every `secret` MUST be non-empty; every `totp_secret` (when present) MUST decode as valid Base32.
+
+#### 7.3.2 4-Case Entry Classification & Resolution Semantics
+Each validated incoming backup entry `B` is classified against the currently unlocked local vault entries:
+
+1. **`ORIGIN_DIVERGENCE`** (`L.entry_id == B.entry_id` and `L.canonical_origin != B.canonical_origin`):
+   - Allowed resolutions: `KEEP_LOCAL`, `REPLACE_LOCAL` (strictly `entry_id`-bijective and deterministic; no UUID minting).
+   - Default: `KEEP_LOCAL` (preserves `L`, `PasswordHistory`, and `nativeAppBinding`).
+   - Explicit `REPLACE_LOCAL` (MUST set both `confirmed = true` and `origin_rebind_confirmed = true`): replaces `L` under `L.entry_id` with `B`'s `canonical_origin`, `allow_subdomains`, `username`, `secret`, `totp_secret`, `created_at = B.created_at`, and `updated_at = B.updated_at`; re-encrypts under the new AAD `"{entry_id}|{B.canonical_origin}|v1"`; and **MUST clear both `nativeAppBinding = null` and `PasswordHistory = empty`**.
+2. **`SAME_ID`** (`L.entry_id == B.entry_id` and `L.canonical_origin == B.canonical_origin`):
+   - If `(allow_subdomains, username, secret, totp_secret)` match identically: **`NO_OP`** (preserve `L` untouched, including `updated_at`, `PasswordHistory`, and `nativeAppBinding`).
+   - Otherwise classify as `SAME_ID` conflict surfacing `local_updated_at` vs `backup_updated_at` (never plaintext secrets).
+   - Allowed resolutions: `KEEP_LOCAL`, `REPLACE_LOCAL`. Default: `KEEP_LOCAL`.
+   - Explicit `REPLACE_LOCAL` (requires `confirmed = true`): preserves `L.created_at` and `L.nativeAppBinding`, sets `updated_at = B.updated_at`, and updates `(username, secret, totp_secret, allow_subdomains)`:
+     - If `L.username != B.username`: **MUST clear `PasswordHistory = empty`** (prevents cross-account password history contamination).
+     - If `L.username == B.username`: preserves `L.PasswordHistory`; if `L.secret != B.secret`, displaces `L.secret` via `displace_strict(L.secret, B.secret, now_epoch_sec)` (falling back to keeping existing `L.PasswordHistory` if strict capacity is exceeded).
+3. **`SAME_ORIGIN_USERNAME`** (no local entry matches `B.entry_id`, and one or more local entries match `L.canonical_origin == B.canonical_origin && L.username == B.username`):
+   - Secondary collision rule: if *any* matching local entry matches `(allow_subdomains, secret, totp_secret)` identically, treat `B` as **`NO_OP`**. Otherwise match the local entry with highest `updated_at`, tie-breaking by **UTF-8 byte-order ascending `entry_id`**.
+   - Allowed resolutions: `KEEP_LOCAL`, `REPLACE_LOCAL`, `KEEP_BOTH`. Default: `KEEP_LOCAL`.
+   - Explicit `REPLACE_LOCAL` (requires `confirmed = true`): updates matched `L` in place (preserving `L.entry_id`, `L.created_at`, `L.nativeAppBinding`; preserving `L.PasswordHistory` and displacing `L.secret` via `displace_strict` when `L.secret != B.secret`), setting `updated_at = B.updated_at`.
+   - Explicit `KEEP_BOTH`: keeps `L` untouched and inserts `B` under `B.entry_id` with empty `PasswordHistory` and `nativeAppBinding = null`.
+4. **`ADD_NEW`** (no match on `entry_id` or `(canonical_origin, username)`): inserts `B` under `B.entry_id` with empty `PasswordHistory` and `nativeAppBinding = null`.
+
+#### 7.3.3 Commit Safety & TOCTOU Invariants
+- Merge commit MUST re-derive the conflict plan internally under the repository lock and enforce `expectedGeneration` + `expectedUnlockEpoch` CAS guards.
+- An empty resolution map MUST resolve every conflict to `KEEP_LOCAL`.
+- Merge commit MUST fail closed if any decision references an unknown `conflict_id`, chooses an unsupported resolution for the conflict kind, requests `REPLACE_LOCAL` without `confirmed = true` (or without `origin_rebind_confirmed = true` for `ORIGIN_DIVERGENCE`), or maps two conflicts to `REPLACE_LOCAL` targeting the same `local_entry_id`.
+- Staged decrypted snapshots MUST be cleared immediately upon vault lock (`LockedClearsPendingMerge`).
+- UI and debug formatting (`toString()`) for staged backup entries MUST redact `secret` and `totp_secret`.

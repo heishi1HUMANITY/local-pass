@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import com.localpass.app.FillPromptHandle
 import com.localpass.app.LocalPassRuntime
 import com.localpass.app.crypto.BackupCrypto
+import com.localpass.app.vault.BackupMergeDecision
+import com.localpass.app.ui.PendingBackupMerge
 import com.localpass.app.crypto.VaultCrypto
 import com.localpass.app.crypto.isUnavailableVaultKey
 import com.localpass.app.crypto.zeroize
@@ -153,6 +155,49 @@ internal class VaultViewModel(
         val requiredEpoch = checkNotNull(epoch) { "Session required" }
         val snapshot = vaultRepository.exportSnapshot(expectedUnlockEpoch = requiredEpoch)
         return BackupCrypto.exportBackup(snapshot, recoveryKey, passphrase)
+    }
+
+    internal suspend fun prepareBackupMergeWithEpoch(
+        bytes: ByteArray,
+        recoveryKey: ByteArray,
+        passphrase: String?,
+        generation: Long,
+        epoch: Long?
+    ): PendingBackupMerge {
+        val requiredEpoch = checkNotNull(epoch) { "Session required" }
+        val snapshot = BackupCrypto.restoreBackup(bytes, recoveryKey, passphrase)
+        currentCoroutineContext().ensureActive()
+        val plan = vaultRepository.planMergeSnapshot(
+            snapshot = snapshot,
+            expectedGeneration = generation,
+            expectedUnlockEpoch = requiredEpoch
+        )
+        return PendingBackupMerge(
+            snapshot = snapshot,
+            plan = plan,
+            expectedGeneration = generation,
+            expectedUnlockEpoch = requiredEpoch
+        )
+    }
+
+    internal suspend fun commitBackupMergeWithEpoch(
+        pending: PendingBackupMerge,
+        decisions: Map<String, BackupMergeDecision>
+    ): Int {
+        try {
+            val count = vaultRepository.importSnapshot(
+                snapshot = pending.snapshot,
+                merge = true,
+                expectedGeneration = pending.expectedGeneration,
+                expectedUnlockEpoch = pending.expectedUnlockEpoch,
+                mergeResolutions = decisions
+            )
+            withContext(mainDispatcher) { runtime.refreshVault() }
+            return count
+        } catch (error: VaultRepository.UncertainVaultWriteException) {
+            withContext(NonCancellable + mainDispatcher) { runtime.refreshVault() }
+            throw error
+        }
     }
 
     suspend fun importBackupWithEpoch(

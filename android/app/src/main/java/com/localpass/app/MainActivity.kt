@@ -297,6 +297,12 @@ class MainActivity : FragmentActivity() {
                                         onImportBackupBytesWithEpoch = { bytes, recoveryKey, passphrase, merge, generation, epoch ->
                                             vaultViewModel.importBackupWithEpoch(bytes, recoveryKey, passphrase, merge, generation, epoch)
                                         },
+                                        onPrepareBackupMergeWithEpoch = { bytes, recoveryKey, passphrase, generation, epoch ->
+                                            vaultViewModel.prepareBackupMergeWithEpoch(bytes, recoveryKey, passphrase, generation, epoch)
+                                        },
+                                        onCommitBackupMergeWithEpoch = { pending, decisions ->
+                                            vaultViewModel.commitBackupMergeWithEpoch(pending, decisions)
+                                        },
                                         onStatusMessage = uiStatus::post,
                                         onGoToVault = { settingsViewModel.goToTab(0) }
                                     )

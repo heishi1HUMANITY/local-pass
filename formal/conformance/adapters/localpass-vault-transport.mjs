@@ -373,6 +373,101 @@ export const localPassBackupAdapter = {
   },
 };
 
+export const localPassBackupMergeAdapter = {
+  model: "LocalPassBackupMerge",
+  invariants: [
+    "TypeOK",
+    "ZeroPcDiskPersistence",
+    "LockedClearsPendingMerge",
+    "NoSilentOverwriteWithoutConfirmation",
+    "KeepLocalPreservesLocalMetadata",
+    "OriginChangeClearsNativeBinding",
+    "CommitRequiresFreshGenerationAndSession",
+  ],
+  buildTraceCheckSpec(trace, moduleId) {
+    const steps = trace.events.map((ev, idx) => {
+      const params = ev.params ?? {};
+      const expected = ev.expectedState ?? {};
+      const clauses = [];
+      let desc = `${ev.action} (${ev.decision})`;
+
+      switch (ev.action) {
+        case "UnlockSession":
+          clauses.push("UnlockSession");
+          clauses.push("vaultUnlocked' = TRUE");
+          desc = "UnlockSession must unlock vault and clear pendingMerge";
+          break;
+        case "LockSession":
+          clauses.push("LockSession");
+          clauses.push("vaultUnlocked' = FALSE");
+          clauses.push("pendingMerge' = NoPlan");
+          desc = "LockSession must lock vault and clear pendingMerge";
+          break;
+        case "LocalUpdate":
+          clauses.push("LocalUpdate");
+          desc = "LocalUpdate increments vaultGen and updates localEntry";
+          break;
+        case "PlanMerge": {
+          const kind = params.conflictKind ?? "same_id";
+          const backupVer = Number(params.backupVer ?? 1);
+          const backupOrigin = params.backupOrigin ?? "origA";
+          clauses.push(`PlanMerge(${tlaStr(kind)}, ${backupVer}, ${tlaStr(backupOrigin)})`);
+          clauses.push("pendingMerge' /= NoPlan");
+          desc = `PlanMerge(${kind}) stages non-committed conflict plan`;
+          break;
+        }
+        case "ChooseResolution": {
+          const res = params.resolution ?? "keep_local";
+          const conf = Boolean(params.confirmed ?? false);
+          const rebindConf = Boolean(params.originRebindConfirmed ?? false);
+          clauses.push(`ChooseResolution(${tlaStr(res)}, ${tlaBool(conf)}, ${tlaBool(rebindConf)})`);
+          desc = `ChooseResolution(${res}, confirmed=${conf})`;
+          break;
+        }
+        case "CommitMerge":
+          if (isPositiveDecision(ev.decision)) {
+            clauses.push("CommitMerge");
+            clauses.push("pendingMerge' = NoPlan");
+            desc = "CommitMerge applies confirmed/default resolution and clears pendingMerge";
+          } else {
+            clauses.push(
+              `~(vaultUnlocked /\\ pendingMerge /= NoPlan /\\ pendingMerge.planEpoch = sessionEpoch /\\ pendingMerge.planGen = vaultGen /\\ (pendingMerge.decision = "replace_local" => (pendingMerge.confirmed /\\ (pendingMerge.conflictKind /= "origin_divergence" \\/ pendingMerge.originRebindConfirmed))))`
+            );
+            clauses.push("UNCHANGED vars");
+            desc = "CommitMerge must be rejected when unconfirmed or stale";
+          }
+          break;
+        case "CancelMerge":
+          clauses.push("CancelMerge");
+          clauses.push("pendingMerge' = NoPlan");
+          desc = "CancelMerge clears pendingMerge";
+          break;
+        default:
+          throw new Error(`Unknown LocalPassBackupMerge action "${ev.action}".`);
+      }
+
+      if (typeof expected.vaultUnlocked === "boolean") {
+        clauses.push(`vaultUnlocked' = ${tlaBool(expected.vaultUnlocked)}`);
+      }
+      if (typeof expected.lastAction === "string") {
+        clauses.push(`lastAction' = ${tlaStr(expected.lastAction)}`);
+      }
+
+      const body = [`traceIdx = ${idx}`, ...clauses, `traceIdx' = ${idx + 1}`]
+        .map((line) => `    /\\ ${line}`)
+        .join("\n");
+      return { block: `Step_${idx} ==\n${body}`, desc };
+    });
+    return buildSpec({
+      model: this.model,
+      moduleId,
+      constants: ['Fault = "none"'],
+      invariants: this.invariants,
+      steps,
+    });
+  },
+};
+
 export const localPassTransportAdapter = {
   model: "LocalPassTransport",
   invariants: [

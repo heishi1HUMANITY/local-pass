@@ -32,7 +32,24 @@ class NativeAppBindingTest {
         repo.addOrUpdateEntry("https://other.example", "user", "secret", entryId = entry.entryId, expectedGeneration = repo.currentGeneration())
         assertNull(repo.listEntries().single().nativeAppBinding)
         repo.setNativeAppBinding(entry.entryId, binding, repo.currentGeneration())
+        // Default merge must preserve the newer local entry and its native app binding on origin divergence.
         repo.importSnapshot(snapshot, merge = true, expectedGeneration = repo.currentGeneration())
+        assertEquals("https://other.example", repo.listEntries().single().canonicalOrigin)
+        assertEquals(binding, repo.listEntries().single().nativeAppBinding)
+        // Explicit REPLACE_LOCAL with originRebindConfirmed updates origin and clears the old native app binding.
+        val rebindDecision = mapOf(
+            entry.entryId to com.localpass.app.vault.BackupMergeDecision.replaceLocal(
+                confirmed = true,
+                originRebindConfirmed = true
+            )
+        )
+        repo.importSnapshot(
+            snapshot,
+            merge = true,
+            expectedGeneration = repo.currentGeneration(),
+            mergeResolutions = rebindDecision
+        )
+        assertEquals("https://example.com", repo.listEntries().single().canonicalOrigin)
         assertNull(repo.listEntries().single().nativeAppBinding)
     }
 }

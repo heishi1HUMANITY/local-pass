@@ -19,7 +19,12 @@ data class BackupVaultEntry(
     val totpSecret: String? = null,
     val createdAt: Long,
     val updatedAt: Long
-)
+) {
+    override fun toString(): String =
+        "BackupVaultEntry(entryId=$entryId, origin=$origin, allowSubdomains=$allowSubdomains, " +
+            "username=$username, secret=[REDACTED], totpSecret=${if (totpSecret != null) "[REDACTED]" else "null"}, " +
+            "createdAt=$createdAt, updatedAt=$updatedAt)"
+}
 
 data class BackupVaultSnapshot(
     val version: Int = 1,
@@ -94,21 +99,27 @@ object BackupCrypto {
         passphrase: String? = null
     ): BackupVaultSnapshot = mapBackupErrors {
         val restored = ffiRestoreLpbkBackup(backupBytes, recoveryKey, passphrase)
+        require(restored.version <= Int.MAX_VALUE.toUInt()) { "Unsupported backup snapshot version" }
+        require(restored.createdAt <= Long.MAX_VALUE.toULong()) { "Backup snapshot timestamp exceeds Long.MAX_VALUE" }
+        val entries = restored.entries.map { entry ->
+            require(entry.createdAt <= Long.MAX_VALUE.toULong() && entry.updatedAt <= Long.MAX_VALUE.toULong()) {
+                "Backup entry timestamp exceeds Long.MAX_VALUE"
+            }
+            BackupVaultEntry(
+                entryId = entry.entryId,
+                origin = entry.origin,
+                allowSubdomains = entry.allowSubdomains,
+                username = entry.username,
+                secret = entry.secret,
+                totpSecret = entry.totpSecret,
+                createdAt = entry.createdAt.toLong(),
+                updatedAt = entry.updatedAt.toLong()
+            )
+        }
         BackupVaultSnapshot(
             version = restored.version.toInt(),
             createdAt = restored.createdAt.toLong(),
-            entries = restored.entries.map { entry ->
-                BackupVaultEntry(
-                    entryId = entry.entryId,
-                    origin = entry.origin,
-                    allowSubdomains = entry.allowSubdomains,
-                    username = entry.username,
-                    secret = entry.secret,
-                    totpSecret = entry.totpSecret,
-                    createdAt = entry.createdAt.toLong(),
-                    updatedAt = entry.updatedAt.toLong()
-                )
-            }
+            entries = entries
         )
     }
 }

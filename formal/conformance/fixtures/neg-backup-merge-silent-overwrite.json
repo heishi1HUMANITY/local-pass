@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-backup-merge-silent-overwrite-001",
+  "model": "LocalPassBackupMerge",
+  "feature": "FEAT-05",
+  "metadata": {
+    "description": "Unconfirmed replace_local must never be accepted during LPBK merge",
+    "expected": "FAIL"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "UnlockSession",
+      "decision": "allow",
+      "logicalTime": 1
+    },
+    {
+      "step": 1,
+      "action": "PlanMerge",
+      "decision": "allow",
+      "logicalTime": 2,
+      "params": { "conflictKind": "same_id", "backupVer": 1, "backupOrigin": "origA" }
+    },
+    {
+      "step": 2,
+      "action": "ChooseResolution",
+      "decision": "allow",
+      "logicalTime": 3,
+      "params": { "resolution": "replace_local", "confirmed": false, "originRebindConfirmed": false }
+    },
+    {
+      "step": 3,
+      "action": "CommitMerge",
+      "decision": "accept",
+      "logicalTime": 4
+    }
+  ]
+}

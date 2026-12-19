@@ -16,11 +16,11 @@ For every security-critical feature (`FEAT-01` through `FEAT-09`), this map link
 | **FEAT-02** | [Biometric-Gated Autofill (`Noise_KK`, DOM Direct Injection)](#feat-02-biometric-gated-autofill-noise-kk-dom-direct-injection) | `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SLOP-001` | `L51-L78` |
 | **FEAT-03** | [Anti-Phishing, IDN/Punycode & Replay Defense](#feat-03-anti-phishing-idnpunycode-replay-defense) | `LP-SPEC-001` | `L82-L104` |
 | **FEAT-04** | [Zero-Knowledge Vault & Keystore Protection](#feat-04-zero-knowledge-vault-keystore-protection) | `LP-ARCH-001`, `LP-SEC-002` | `L108-L127` |
-| **FEAT-05** | [Offline `LPBK` Backup & Recovery Key](#feat-05-offline-lpbk-backup-recovery-key) | `LP-SPEC-001`, `LP-SEC-002` | `L131-L148` |
-| **FEAT-06** | [Transport Abstraction (LAN TCP / mDNS / BLE Chunking)](#feat-06-transport-abstraction-lan-tcp-mdns-ble-chunking) | `LP-ARCH-001`, `LP-SPEC-001` | `L152-L172` |
-| **FEAT-07** | [Device-local Android App Autofill](#feat-07-device-local-android-app-autofill) | `LP-SEC-002` | `L176-L191` |
-| **FEAT-08** | [Password Save & Update](#feat-08-password-save-update) | `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SEC-003`, `LP-SLOP-001`, `LP-SPEC-001` | `L195-L237` |
-| **FEAT-09** | [CSPRNG Password Generation & Controlled Handoff](#feat-09-csprng-password-generation-controlled-handoff) | `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SEC-003`, `LP-SEC-005`, `LP-SLOP-001`, `LP-SPEC-001` | `L241-L272` |
+| **FEAT-05** | [Offline `LPBK` Backup & Recovery Key](#feat-05-offline-lpbk-backup-recovery-key) | `LP-SPEC-001`, `LP-SEC-002` | `L131-L149` |
+| **FEAT-06** | [Transport Abstraction (LAN TCP / mDNS / BLE Chunking)](#feat-06-transport-abstraction-lan-tcp-mdns-ble-chunking) | `LP-ARCH-001`, `LP-SPEC-001` | `L153-L173` |
+| **FEAT-07** | [Device-local Android App Autofill](#feat-07-device-local-android-app-autofill) | `LP-SEC-002` | `L177-L192` |
+| **FEAT-08** | [Password Save & Update](#feat-08-password-save-update) | `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SEC-003`, `LP-SLOP-001`, `LP-SPEC-001` | `L196-L238` |
+| **FEAT-09** | [CSPRNG Password Generation & Controlled Handoff](#feat-09-csprng-password-generation-controlled-handoff) | `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SEC-003`, `LP-SEC-005`, `LP-SLOP-001`, `LP-SPEC-001` | `L242-L273` |
 
 ---
 
@@ -140,6 +140,7 @@ For every security-critical feature (`FEAT-01` through `FEAT-09`), this map link
 | TLA+ Module & Actions | Checked Safety / Liveness Properties |
 | :--- | :--- |
 | [LocalPassBackup.tla](../formal/LocalPassBackup.tla) (`UnlockSession`, `LockSession`, `LaunchPicker`, `CompletePicker`, `CommitRestore`, `FailRestore`, `UncertainRestore`) | `LocalPassBackup.cfg`: `TypeOK`, `ZeroPcDiskPersistence`, `NoPartialOrCorruptedVault`, `RestoreRequiresCurrentSessionAndAuth`, `LockedClearsDraft`, `PickerTerminates`, `RestoreTerminates` |
+| [LocalPassBackupMerge.tla](../formal/LocalPassBackupMerge.tla) (`UnlockSession`, `LockSession`, `LocalUpdate`, `PlanMerge`, `ChooseResolution`, `CommitMerge`, `CancelMerge`) | `LocalPassBackupMerge.cfg`: `TypeOK`, `ZeroPcDiskPersistence`, `LockedClearsPendingMerge`, `NoSilentOverwriteWithoutConfirmation`, `KeepLocalPreservesLocalMetadata`, `OriginChangeClearsNativeBinding`, `CommitRequiresFreshGenerationAndSession`, `MergePlanTerminates` |
 
 - **Implementation & Conformance Tests**:
   - **Rust**: `test_3_offline_backup_and_restore_e2e`, `prop_recovery_key_roundtrip_and_single_char_typo_detection`, `prop_lpbk_backup_tamper_resistance`, `lpbk_backup_tests.rs`, `feat04_05_06_vault_backup_transport_traces_conform`

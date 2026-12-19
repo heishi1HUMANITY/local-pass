@@ -534,15 +534,15 @@ test("formal/run-tla-models.mjs expands models.manifest.json and evaluates nomin
     "../formal/run-tla-models.mjs"
   );
   const manifest = loadModelsManifest();
-  assert.equal(manifest.models.length, 14);
+  assert.equal(manifest.models.length, 15);
 
   const checks = expandManifestChecks(manifest);
   const nominal = checks.filter((c) => c.kind === "nominal");
   const faults = checks.filter((c) => c.kind === "fault");
   const witnesses = checks.filter((c) => c.kind === "witness");
-  assert.equal(nominal.length, 18);
+  assert.equal(nominal.length, 19);
   assert.equal(witnesses.length, 20);
-  assert.equal(faults.length, 59);
+  assert.equal(faults.length, 64);
 
   const cfg = 'SPECIFICATION Spec\nCONSTANT Route = "pc"\nCONSTANT Fault = "none"\nINVARIANTS Safe\n';
   assert.match(buildCheckCfg(cfg, { model: "M", fault: "bad", route: "pc", witness: null }), /CONSTANT Fault = "bad"/);

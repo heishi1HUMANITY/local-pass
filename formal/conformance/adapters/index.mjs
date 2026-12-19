@@ -16,6 +16,7 @@ import {
 } from "./localpass-password-save.mjs";
 import {
   localPassBackupAdapter,
+  localPassBackupMergeAdapter,
   localPassTransportAdapter,
   localPassVaultAdapter,
 } from "./localpass-vault-transport.mjs";
@@ -34,6 +35,7 @@ const ADAPTERS = new Map([
   [localPassAndroidAutofillAdapter.model, localPassAndroidAutofillAdapter],
   [localPassVaultAdapter.model, localPassVaultAdapter],
   [localPassBackupAdapter.model, localPassBackupAdapter],
+  [localPassBackupMergeAdapter.model, localPassBackupMergeAdapter],
   [localPassTransportAdapter.model, localPassTransportAdapter],
 ]);
 

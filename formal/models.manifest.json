@@ -48,6 +48,17 @@
       "faults": []
     },
     {
+      "name": "LocalPassBackupMerge",
+      "deadlock": false,
+      "faults": [
+        { "fault": "silentOverwrite", "expect": "NoSilentOverwriteWithoutConfirmation" },
+        { "fault": "stripLocalMeta", "expect": "KeepLocalPreservesLocalMetadata" },
+        { "fault": "originRebindBypass", "expect": "OriginChangeClearsNativeBinding" },
+        { "fault": "staleGenBypass", "expect": "CommitRequiresFreshGenerationAndSession" },
+        { "fault": "lockedDraftLeak", "expect": "LockedClearsPendingMerge" }
+      ]
+    },
+    {
       "name": "LocalPassTransport",
       "deadlock": false,
       "faults": []

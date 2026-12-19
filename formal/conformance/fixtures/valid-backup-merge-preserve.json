@@ -1,0 +1,39 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-backup-merge-preserve-001",
+  "model": "LocalPassBackupMerge",
+  "feature": "FEAT-05",
+  "metadata": {
+    "description": "Default LPBK merge keeps newer local credential and local metadata",
+    "expected": "PASS"
+  },
+  "events": [
+    {
+      "step": 0,
+      "action": "UnlockSession",
+      "decision": "allow",
+      "logicalTime": 1,
+      "expectedState": { "vaultUnlocked": true }
+    },
+    {
+      "step": 1,
+      "action": "LocalUpdate",
+      "decision": "allow",
+      "logicalTime": 2
+    },
+    {
+      "step": 2,
+      "action": "PlanMerge",
+      "decision": "allow",
+      "logicalTime": 3,
+      "params": { "conflictKind": "same_id", "backupVer": 1, "backupOrigin": "origA" }
+    },
+    {
+      "step": 3,
+      "action": "CommitMerge",
+      "decision": "accept",
+      "logicalTime": 4,
+      "expectedState": { "lastAction": "commit_keep" }
+    }
+  ]
+}
