@@ -61,12 +61,18 @@ impl BleChunkCodec {
         self.mtu - BLE_CHUNK_HEADER_LEN
     }
 
-    /// Resets any partially reassembled frame state.
-    pub fn reset(&mut self) {
+    fn clear_state(&mut self) {
         self.buffer.clear();
         self.expected_seq = 0;
         self.expected_frame_len = None;
         self.in_progress = false;
+    }
+
+    /// Resets any partially reassembled frame state.
+    pub fn reset(&mut self) {
+        self.clear_state();
+        #[cfg(feature = "conformance-trace")]
+        crate::conformance_trace::emit(crate::conformance_trace::RuntimeTransition::BleReset);
     }
 
     /// Encodes a frame payload into BLE chunks covering `[u32 BE frame_len][payload]`.
@@ -105,13 +111,33 @@ impl BleChunkCodec {
     /// or `Ok(None)` when more chunks are awaited.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Option<Vec<u8>>, ProtocolError> {
         if chunk.len() <= BLE_CHUNK_HEADER_LEN {
-            self.reset();
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                    is_start: false,
+                    is_end: false,
+                    seq: 0,
+                    valid_header: false,
+                    completed: false,
+                },
+            );
+            self.clear_state();
             return Err(ProtocolError::BleChunk(
                 "chunk shorter than or equal to 3-byte header".to_string(),
             ));
         }
         if chunk.len() > self.mtu {
-            self.reset();
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                    is_start: (chunk[0] & BLE_FLAG_START) != 0,
+                    is_end: (chunk[0] & BLE_FLAG_END) != 0,
+                    seq: u16::from_be_bytes([chunk[1], chunk[2]]),
+                    valid_header: false,
+                    completed: false,
+                },
+            );
+            self.clear_state();
             return Err(ProtocolError::BleChunk(format!(
                 "chunk length {} exceeds configured MTU {}",
                 chunk.len(),
@@ -120,35 +146,75 @@ impl BleChunkCodec {
         }
 
         let flags = chunk[0];
+        let seq = u16::from_be_bytes([chunk[1], chunk[2]]);
+        let is_start = (flags & BLE_FLAG_START) != 0;
+        let is_end = (flags & BLE_FLAG_END) != 0;
         if (flags & !(BLE_FLAG_START | BLE_FLAG_END)) != 0 {
-            self.reset();
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                    is_start,
+                    is_end,
+                    seq,
+                    valid_header: false,
+                    completed: false,
+                },
+            );
+            self.clear_state();
             return Err(ProtocolError::BleChunk(format!(
                 "unknown BLE chunk flags 0x{flags:02x}"
             )));
         }
-        let seq = u16::from_be_bytes([chunk[1], chunk[2]]);
         let data = &chunk[BLE_CHUNK_HEADER_LEN..];
-        let is_start = (flags & BLE_FLAG_START) != 0;
-        let is_end = (flags & BLE_FLAG_END) != 0;
 
         if is_start {
             if seq != 0 {
-                self.reset();
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                        is_start,
+                        is_end,
+                        seq,
+                        valid_header: false,
+                        completed: false,
+                    },
+                );
+                self.clear_state();
                 return Err(ProtocolError::BleChunk(format!(
                     "START chunk must have seq=0, got {seq}"
                 )));
             }
-            self.reset();
+            self.clear_state();
             self.in_progress = true;
             self.expected_seq = 0;
         } else {
             if !self.in_progress {
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                        is_start,
+                        is_end,
+                        seq,
+                        valid_header: false,
+                        completed: false,
+                    },
+                );
                 return Err(ProtocolError::BleChunk(
                     "received continuation chunk without START".to_string(),
                 ));
             }
             if seq != self.expected_seq {
-                self.reset();
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                        is_start,
+                        is_end,
+                        seq,
+                        valid_header: false,
+                        completed: false,
+                    },
+                );
+                self.clear_state();
                 return Err(ProtocolError::BleChunk(format!(
                     "out-of-order BLE chunk: expected seq {}, got {seq}",
                     self.expected_seq
@@ -158,7 +224,17 @@ impl BleChunkCodec {
 
         let new_len = self.buffer.len() + data.len();
         if new_len > 4 + MAX_FRAME_BYTES {
-            self.reset();
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                    is_start,
+                    is_end,
+                    seq,
+                    valid_header: false,
+                    completed: false,
+                },
+            );
+            self.clear_state();
             return Err(ProtocolError::InvalidFrameLength(
                 u32::try_from(new_len - 4).unwrap_or(u32::MAX),
             ));
@@ -175,7 +251,17 @@ impl BleChunkCodec {
             match decode_frame_header(header) {
                 Ok(len) => self.expected_frame_len = Some(len),
                 Err(err) => {
-                    self.reset();
+                    #[cfg(feature = "conformance-trace")]
+                    crate::conformance_trace::emit(
+                        crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                            is_start,
+                            is_end,
+                            seq,
+                            valid_header: false,
+                            completed: false,
+                        },
+                    );
+                    self.clear_state();
                     return Err(err);
                 }
             }
@@ -183,7 +269,17 @@ impl BleChunkCodec {
 
         if let Some(expected_len) = self.expected_frame_len {
             if self.buffer.len() > 4 + expected_len {
-                self.reset();
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                        is_start,
+                        is_end,
+                        seq,
+                        valid_header: false,
+                        completed: false,
+                    },
+                );
+                self.clear_state();
                 return Err(ProtocolError::BleChunk(
                     "reassembled bytes exceed declared frame length".to_string(),
                 ));
@@ -194,7 +290,17 @@ impl BleChunkCodec {
             let expected_len = match self.expected_frame_len {
                 Some(len) => len,
                 None => {
-                    self.reset();
+                    #[cfg(feature = "conformance-trace")]
+                    crate::conformance_trace::emit(
+                        crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                            is_start,
+                            is_end,
+                            seq,
+                            valid_header: false,
+                            completed: false,
+                        },
+                    );
+                    self.clear_state();
                     return Err(ProtocolError::BleChunk(
                         "END chunk received before 4-byte frame length header".to_string(),
                     ));
@@ -202,26 +308,66 @@ impl BleChunkCodec {
             };
             if self.buffer.len() != 4 + expected_len {
                 let actual = self.buffer.len();
-                self.reset();
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                        is_start,
+                        is_end,
+                        seq,
+                        valid_header: false,
+                        completed: false,
+                    },
+                );
+                self.clear_state();
                 return Err(ProtocolError::BleChunk(format!(
                     "truncated frame on END: expected {} bytes, got {actual}",
                     4 + expected_len
                 )));
             }
             let payload = self.buffer[4..].to_vec();
-            self.reset();
+            self.clear_state();
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                    is_start,
+                    is_end,
+                    seq,
+                    valid_header: true,
+                    completed: true,
+                },
+            );
             return Ok(Some(payload));
         }
 
         self.expected_seq = match self.expected_seq.checked_add(1) {
             Some(next) => next,
             None => {
-                self.reset();
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                        is_start,
+                        is_end,
+                        seq,
+                        valid_header: false,
+                        completed: false,
+                    },
+                );
+                self.clear_state();
                 return Err(ProtocolError::BleChunk(
                     "sequence number overflow".to_string(),
                 ));
             }
         };
+        #[cfg(feature = "conformance-trace")]
+        crate::conformance_trace::emit(
+            crate::conformance_trace::RuntimeTransition::BleChunkPushed {
+                is_start,
+                is_end,
+                seq,
+                valid_header: true,
+                completed: false,
+            },
+        );
         Ok(None)
     }
 
@@ -230,11 +376,11 @@ impl BleChunkCodec {
         &mut self,
         chunks: &[C],
     ) -> Result<Vec<u8>, ProtocolError> {
-        self.reset();
+        self.clear_state();
         let mut completed: Option<Vec<u8>> = None;
         for chunk in chunks {
             if completed.is_some() {
-                self.reset();
+                self.clear_state();
                 return Err(ProtocolError::BleChunk(
                     "trailing chunks after END chunk".to_string(),
                 ));
@@ -242,7 +388,7 @@ impl BleChunkCodec {
             completed = self.push_chunk(chunk.as_ref())?;
         }
         completed.ok_or_else(|| {
-            self.reset();
+            self.clear_state();
             ProtocolError::BleChunk("incomplete BLE frame (missing END chunk)".to_string())
         })
     }

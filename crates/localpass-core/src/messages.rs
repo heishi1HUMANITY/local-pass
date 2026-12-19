@@ -192,50 +192,83 @@ impl PairingQrPayload {
         &self,
         now_epoch_secs: Option<u64>,
     ) -> Result<ValidatedQrPayload, ProtocolError> {
-        if self.v != 1 {
-            return Err(ProtocolError::InvalidQrPayload(format!(
-                "unsupported QR version {}",
-                self.v
-            )));
-        }
-        let name_len = self.pc_name.chars().count();
-        if name_len == 0 || name_len > 64 {
-            return Err(ProtocolError::InvalidQrPayload(
-                "pc_name must be 1..=64 characters".to_string(),
-            ));
-        }
-        if !is_valid_uuid_v4(&self.pc_id) {
-            return Err(ProtocolError::InvalidQrPayload(
-                "pc_id must be a valid UUID v4".to_string(),
-            ));
-        }
-        if self.endpoints.is_empty() {
-            return Err(ProtocolError::InvalidQrPayload(
-                "endpoints must not be empty".to_string(),
-            ));
-        }
-        for ep in &self.endpoints {
-            if parse_local_endpoint(ep).is_none() {
-                return Err(ProtocolError::InvalidQrPayload(format!(
-                    "invalid endpoint socket address: {ep}"
-                )));
-            }
-        }
-        if let Some(now) = now_epoch_secs {
-            if now > self.exp {
-                return Err(ProtocolError::InvalidQrPayload(
-                    "pairing QR code has expired".to_string(),
+        let result = (|| -> Result<ValidatedQrPayload, (ProtocolError, bool)> {
+            if self.v != 1 {
+                return Err((
+                    ProtocolError::InvalidQrPayload(format!("unsupported QR version {}", self.v)),
+                    false,
                 ));
             }
+            let name_len = self.pc_name.chars().count();
+            if name_len == 0 || name_len > 64 {
+                return Err((
+                    ProtocolError::InvalidQrPayload(
+                        "pc_name must be 1..=64 characters".to_string(),
+                    ),
+                    false,
+                ));
+            }
+            if !is_valid_uuid_v4(&self.pc_id) {
+                return Err((
+                    ProtocolError::InvalidQrPayload("pc_id must be a valid UUID v4".to_string()),
+                    false,
+                ));
+            }
+            if self.endpoints.is_empty() {
+                return Err((
+                    ProtocolError::InvalidQrPayload("endpoints must not be empty".to_string()),
+                    false,
+                ));
+            }
+            for ep in &self.endpoints {
+                if parse_local_endpoint(ep).is_none() {
+                    return Err((
+                        ProtocolError::InvalidQrPayload(format!(
+                            "invalid endpoint socket address: {ep}"
+                        )),
+                        false,
+                    ));
+                }
+            }
+            if let Some(now) = now_epoch_secs {
+                if now > self.exp {
+                    return Err((
+                        ProtocolError::InvalidQrPayload("pairing QR code has expired".to_string()),
+                        true,
+                    ));
+                }
+            }
+            Ok(ValidatedQrPayload {
+                pc_id: self.pc_id.clone(),
+                pc_name: self.pc_name.clone(),
+                pc_pub: self.pc_pub_bytes().map_err(|e| (e, false))?,
+                token: self.token_bytes().map_err(|e| (e, false))?,
+                endpoints: self.endpoints.clone(),
+                exp: self.exp,
+            })
+        })();
+        match result {
+            Ok(validated) => {
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::QrPayloadValidated {
+                        valid: true,
+                        expired: false,
+                    },
+                );
+                Ok(validated)
+            }
+            Err((err, _expired)) => {
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::QrPayloadValidated {
+                        valid: false,
+                        expired: _expired,
+                    },
+                );
+                Err(err)
+            }
         }
-        Ok(ValidatedQrPayload {
-            pc_id: self.pc_id.clone(),
-            pc_name: self.pc_name.clone(),
-            pc_pub: self.pc_pub_bytes()?,
-            token: self.token_bytes()?,
-            endpoints: self.endpoints.clone(),
-            exp: self.exp,
-        })
     }
 }
 

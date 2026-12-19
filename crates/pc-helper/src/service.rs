@@ -219,10 +219,16 @@ impl PcHelperService {
     async fn handle_remove_device(&self, phone_id: String) -> NativeResponse {
         let mut guard = self.store.lock().await;
         match guard.remove_device(&phone_id) {
-            Ok(removed) => NativeResponse::success(
-                "remove_device",
-                json!(RemoveDeviceData { removed, phone_id }),
-            ),
+            Ok(removed) => {
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PcUnpaired { removed },
+                );
+                NativeResponse::success(
+                    "remove_device",
+                    json!(RemoveDeviceData { removed, phone_id }),
+                )
+            }
             Err(e) => NativeResponse::failure(
                 "remove_device",
                 e.to_string(),

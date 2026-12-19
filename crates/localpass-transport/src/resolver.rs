@@ -151,10 +151,27 @@ impl<B: PhoneEndpointBrowser> EndpointResolver<B> {
             )));
         }
 
+        #[cfg(feature = "conformance-trace")]
+        let kind_tag = match kind {
+            SessionKind::Pairing => localpass_core::conformance_trace::SessionKindTag::Pairing,
+            SessionKind::Session => localpass_core::conformance_trace::SessionKindTag::Session,
+            SessionKind::Save => localpass_core::conformance_trace::SessionKindTag::Save,
+        };
+
         let explicit = explicit
             .map(|raw| {
-                parse_local_endpoint(raw).ok_or_else(|| TransportError::InvalidLocalEndpoint {
-                    endpoint: raw.to_string(),
+                parse_local_endpoint(raw).ok_or_else(|| {
+                    #[cfg(feature = "conformance-trace")]
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::EndpointSelected {
+                            kind: kind_tag,
+                            local: false,
+                            accepted: false,
+                        },
+                    );
+                    TransportError::InvalidLocalEndpoint {
+                        endpoint: raw.to_string(),
+                    }
                 })
             })
             .transpose()?;
@@ -176,6 +193,14 @@ impl<B: PhoneEndpointBrowser> EndpointResolver<B> {
                 )
                 .await
                 {
+                    #[cfg(feature = "conformance-trace")]
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::EndpointSelected {
+                            kind: kind_tag,
+                            local: true,
+                            accepted: true,
+                        },
+                    );
                     return Ok(session);
                 }
             }
@@ -187,6 +212,15 @@ impl<B: PhoneEndpointBrowser> EndpointResolver<B> {
             .await
         {
             if discovered.phone_id == phone_id && discovered.version.as_deref() == Some("1") {
+                #[cfg(feature = "conformance-trace")]
+                {
+                    let has_local = discovered.addresses.iter().any(|a| is_local_endpoint(*a));
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::EndpointDiscovered {
+                            local: has_local,
+                        },
+                    );
+                }
                 let phase_deadline = Instant::now() + self.mdns_phase_timeout;
                 let mut attempts = 0usize;
                 for addr in discovered
@@ -220,6 +254,14 @@ impl<B: PhoneEndpointBrowser> EndpointResolver<B> {
                     )
                     .await
                     {
+                        #[cfg(feature = "conformance-trace")]
+                        localpass_core::conformance_trace::emit(
+                            localpass_core::conformance_trace::RuntimeTransition::EndpointSelected {
+                                kind: kind_tag,
+                                local: true,
+                                accepted: true,
+                            },
+                        );
                         return Ok(session);
                     }
                 }

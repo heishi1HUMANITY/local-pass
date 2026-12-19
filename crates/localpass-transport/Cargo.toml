@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+conformance-trace = ["localpass-core/conformance-trace"]
+
 [dependencies]
 localpass-core = { path = "../localpass-core" }
 tokio = { version = "1", default-features = false, features = ["net", "io-util", "rt", "time"] }

@@ -147,21 +147,63 @@ impl SaveCommand {
         if let Self::Password {
             origin,
             top_level_origin,
+            mode,
             username,
             new_password,
             ..
         } = self
         {
-            let canonical = crate::origin::OriginValidator::new(false)
-                .validate_frame_origins(origin, top_level_origin)?;
+            #[cfg(feature = "conformance-trace")]
+            let mode_tag = match mode {
+                SaveMode::Create => crate::conformance_trace::SaveModeTag::Create,
+                SaveMode::Replace => crate::conformance_trace::SaveModeTag::Replace,
+            };
+            #[cfg(not(feature = "conformance-trace"))]
+            let _ = mode;
+            let canonical = match crate::origin::OriginValidator::new(false)
+                .validate_frame_origins(origin, top_level_origin)
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    #[cfg(feature = "conformance-trace")]
+                    crate::conformance_trace::emit(
+                        crate::conformance_trace::RuntimeTransition::SaveCommandValidated {
+                            mode: mode_tag,
+                            valid: false,
+                        },
+                    );
+                    return Err(err);
+                }
+            };
             if canonical.canonical != *origin || canonical.canonical != *top_level_origin {
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::SaveCommandValidated {
+                        mode: mode_tag,
+                        valid: false,
+                    },
+                );
                 return Err(ProtocolError::CborDecode(
                     "save origins must be canonical".into(),
                 ));
             }
             if !is_valid_save_account(username) || !is_valid_save_password(new_password) {
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::SaveCommandValidated {
+                        mode: mode_tag,
+                        valid: false,
+                    },
+                );
                 return Err(ProtocolError::CborDecode("invalid save candidate".into()));
             }
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::SaveCommandValidated {
+                    mode: mode_tag,
+                    valid: true,
+                },
+            );
         }
         Ok(())
     }

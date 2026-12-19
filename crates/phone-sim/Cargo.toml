@@ -9,6 +9,14 @@ publish = false
 name = "localpass-phone-sim"
 path = "src/main.rs"
 
+[features]
+default = []
+conformance-trace = [
+    "localpass-core/conformance-trace",
+    "localpass-transport/conformance-trace",
+    "localpass-vault/conformance-trace",
+]
+
 [dependencies]
 localpass-core = { path = "../localpass-core" }
 localpass-transport = { path = "../localpass-transport" }

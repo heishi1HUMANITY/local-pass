@@ -80,9 +80,23 @@ impl SaveSession {
             } if ct_eq(&echoed, &request_id) => {
                 let expires = quote_started + Duration::from_millis(u64::from(ttl_ms));
                 if Instant::now() >= expires {
+                    #[cfg(feature = "conformance-trace")]
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::PcSaveQuoted {
+                            accepted: false,
+                            ttl_ms: Some(ttl_ms),
+                        },
+                    );
                     let _ = session.close().await;
                     return Err(HelperError::SaveDeadlineInvalid);
                 }
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PcSaveQuoted {
+                        accepted: true,
+                        ttl_ms: Some(ttl_ms),
+                    },
+                );
                 Ok(Self {
                     session,
                     operation_id,
@@ -92,6 +106,13 @@ impl SaveSession {
                 })
             }
             _ => {
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PcSaveQuoted {
+                        accepted: false,
+                        ttl_ms: None,
+                    },
+                );
                 let _ = session.close().await;
                 Err(HelperError::SaveQuoteUnavailable)
             }
@@ -146,6 +167,13 @@ impl SaveSession {
             .min(original_deadline)
             .min(Instant::now() + Duration::from_secs(5));
         if Instant::now() >= deadline {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PcSaveCandidateSent {
+                    status: None,
+                    expired_deadline: true,
+                },
+            );
             return Err(HelperError::SaveDeadlineInvalid);
         }
         let reply = timeout_at(deadline, async {
@@ -158,7 +186,16 @@ impl SaveSession {
             Ok::<_, HelperError>(SaveReply::from_cbor(&plaintext)?)
         })
         .await
-        .map_err(|_| HelperError::SaveDeadlineInvalid)??;
+        .map_err(|_| {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PcSaveCandidateSent {
+                    status: None,
+                    expired_deadline: true,
+                },
+            );
+            HelperError::SaveDeadlineInvalid
+        })??;
         match reply {
             SaveReply::Password {
                 request_id: echoed,
@@ -166,6 +203,13 @@ impl SaveSession {
                 status,
             } if ct_eq(&echoed, &request_id) && ct_eq(&operation_id, &self.operation_id) => {
                 self.healthy = true;
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PcSaveCandidateSent {
+                        status: Some(save_status_tag(status)),
+                        expired_deadline: false,
+                    },
+                );
                 Ok(status)
             }
             _ => Err(HelperError::InvalidSaveReceipt),
@@ -216,6 +260,13 @@ impl SaveSession {
                 && ct_eq(&operation_id, &self.operation_id) =>
             {
                 self.healthy = true;
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PcSaveControlSent {
+                        cancel: true,
+                        status: Some(save_status_tag(status)),
+                    },
+                );
                 Ok(status)
             }
             SaveReply::Status {
@@ -227,6 +278,13 @@ impl SaveSession {
                 && ct_eq(&operation_id, &self.operation_id) =>
             {
                 self.healthy = true;
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PcSaveControlSent {
+                        cancel: false,
+                        status: Some(save_status_tag(status)),
+                    },
+                );
                 Ok(status)
             }
             _ => Err(HelperError::InvalidSaveReceipt),
@@ -341,8 +399,25 @@ async fn control_over_session(
         Ok(res) => res,
         Err(_) => Err(HelperError::SaveTimeout),
     };
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PcSaveControlSent {
+            cancel,
+            status: res.as_ref().ok().copied().map(save_status_tag),
+        },
+    );
     let _ = session.close().await;
     res
+}
+
+#[cfg(feature = "conformance-trace")]
+fn save_status_tag(status: SaveStatus) -> localpass_core::conformance_trace::SaveStatusTag {
+    match status {
+        SaveStatus::Pending => localpass_core::conformance_trace::SaveStatusTag::Pending,
+        SaveStatus::Done => localpass_core::conformance_trace::SaveStatusTag::Done,
+        SaveStatus::NotSaved => localpass_core::conformance_trace::SaveStatusTag::NotSaved,
+        SaveStatus::Unknown => localpass_core::conformance_trace::SaveStatusTag::Unknown,
+    }
 }
 
 fn random_id() -> [u8; 16] {

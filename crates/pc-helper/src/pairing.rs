@@ -240,6 +240,10 @@ pub(crate) fn confirm_pair(
     }
     pending.status.pc_confirmed = Some(confirmed);
     save_pending(data_dir, &pending)?;
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PcPairSasDecided { confirmed },
+    );
     Ok(pending.status)
 }
 
@@ -311,6 +315,10 @@ pub(crate) fn init_pair_status(
             phone_pub: None,
         },
     )?;
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PcPairStarted { valid_token: true },
+    );
     Ok(status)
 }
 
@@ -333,8 +341,20 @@ pub(crate) async fn run_pairing_listener(
         Ok(Ok((mut session, phone))) => {
             complete_pairing(&store, &mut session, phone, deadline).await
         }
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(HelperError::Pairing("pairing confirmation expired".into())),
+        Ok(Err(error)) => {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PcPairRejected,
+            );
+            Err(error)
+        }
+        Err(_) => {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PcPairExpired,
+            );
+            Err(HelperError::Pairing("pairing confirmation expired".into()))
+        }
     };
     status.stage = if result.is_ok() {
         PairStage::Paired
@@ -385,10 +405,24 @@ async fn agree_session(
                     let conflict = store.lock().await.devices().iter().any(|device| device.phone_id == request.phone_id
                         && device.phone_pub_bytes().ok().as_ref() != Some(phone_pub));
                     if conflict {
+                        #[cfg(feature = "conformance-trace")]
+                        localpass_core::conformance_trace::emit(
+                            localpass_core::conformance_trace::RuntimeTransition::PcPairPeerConnected {
+                                key_conflict: true,
+                                accepted: false,
+                            },
+                        );
                         let (mut session, _, _) = candidate;
                         send_pair_response(&mut session, PairingResponse::reject("phone ID already belongs to another key")).await?;
                         continue;
                     }
+                    #[cfg(feature = "conformance-trace")]
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::PcPairPeerConnected {
+                            key_conflict: false,
+                            accepted: true,
+                        },
+                    );
                     break candidate;
                 }
             }
@@ -475,8 +509,20 @@ async fn complete_pairing(
     .await;
     if let Err(error) = write_result {
         store.roll_back_pairing(&phone, previous)?;
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PcPairTrustCommitted {
+                rolled_back: true,
+            },
+        );
         return Err(error);
     }
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PcPairTrustCommitted {
+            rolled_back: false,
+        },
+    );
     Ok(())
 }
 

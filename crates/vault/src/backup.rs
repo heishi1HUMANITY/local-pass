@@ -296,6 +296,12 @@ impl OfflineBackup {
         let mut out = Vec::with_capacity(aad.len() + ciphertext.len());
         out.extend_from_slice(&aad);
         out.extend_from_slice(&ciphertext);
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::BackupExported {
+                entry_count: snapshot.entries.len(),
+            },
+        );
         Ok(out)
     }
 
@@ -305,74 +311,86 @@ impl OfflineBackup {
         recovery_key: &RecoveryKey,
         passphrase: Option<&str>,
     ) -> Result<VaultSnapshot, VaultError> {
-        let passphrase = passphrase.filter(|value| !value.is_empty());
-        if data.len() < 10 {
-            return Err(VaultError::InvalidBackupFormat(
-                "backup shorter than 10-byte prefix".to_string(),
-            ));
-        }
-        if &data[..6] != BACKUP_MAGIC {
-            return Err(VaultError::InvalidBackupFormat(
-                "invalid LPBK magic header".to_string(),
-            ));
-        }
-        let header_len = u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize;
-        if !(1..=MAX_BACKUP_HEADER_BYTES).contains(&header_len) || data.len() < 10 + header_len + 16
-        {
-            return Err(VaultError::InvalidBackupFormat(
-                "invalid or truncated header length".to_string(),
-            ));
-        }
+        let res = (|| -> Result<VaultSnapshot, VaultError> {
+            let passphrase = passphrase.filter(|value| !value.is_empty());
+            if data.len() < 10 {
+                return Err(VaultError::InvalidBackupFormat(
+                    "backup shorter than 10-byte prefix".to_string(),
+                ));
+            }
+            if &data[..6] != BACKUP_MAGIC {
+                return Err(VaultError::InvalidBackupFormat(
+                    "invalid LPBK magic header".to_string(),
+                ));
+            }
+            let header_len = u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize;
+            if !(1..=MAX_BACKUP_HEADER_BYTES).contains(&header_len)
+                || data.len() < 10 + header_len + 16
+            {
+                return Err(VaultError::InvalidBackupFormat(
+                    "invalid or truncated header length".to_string(),
+                ));
+            }
 
-        let (aad, ciphertext) = data.split_at(10 + header_len);
-        let header_cbor = &aad[10..];
-        let header: BackupHeader = decode_cbor_with_limits(header_cbor, BACKUP_HEADER_CBOR_LIMITS)?;
+            let (aad, ciphertext) = data.split_at(10 + header_len);
+            let header_cbor = &aad[10..];
+            let header: BackupHeader =
+                decode_cbor_with_limits(header_cbor, BACKUP_HEADER_CBOR_LIMITS)?;
 
-        if header.v != BACKUP_VERSION {
-            return Err(VaultError::InvalidBackupFormat(format!(
-                "unsupported backup version {}",
-                header.v
-            )));
-        }
-        if header.kdf != "argon2id"
-            || header.m_kib != BACKUP_ARGON2_M_KIB
-            || header.t != BACKUP_ARGON2_T
-            || header.p != BACKUP_ARGON2_P
-        {
-            return Err(VaultError::InvalidBackupFormat(
-                "unexpected KDF parameters in backup header".to_string(),
-            ));
-        }
-        if header.has_passphrase && passphrase.is_none() {
-            return Err(VaultError::PassphraseRequired);
-        }
-        if !header.has_passphrase && passphrase.is_some() {
-            return Err(VaultError::UnexpectedPassphrase);
-        }
+            if header.v != BACKUP_VERSION {
+                return Err(VaultError::InvalidBackupFormat(format!(
+                    "unsupported backup version {}",
+                    header.v
+                )));
+            }
+            if header.kdf != "argon2id"
+                || header.m_kib != BACKUP_ARGON2_M_KIB
+                || header.t != BACKUP_ARGON2_T
+                || header.p != BACKUP_ARGON2_P
+            {
+                return Err(VaultError::InvalidBackupFormat(
+                    "unexpected KDF parameters in backup header".to_string(),
+                ));
+            }
+            if header.has_passphrase && passphrase.is_none() {
+                return Err(VaultError::PassphraseRequired);
+            }
+            if !header.has_passphrase && passphrase.is_some() {
+                return Err(VaultError::UnexpectedPassphrase);
+            }
 
-        let backup_kek = derive_backup_kek(recovery_key, passphrase, &header)?;
-        let cipher = Aes256Gcm::new_from_slice(&*backup_kek).map_err(|_| VaultError::Crypto)?;
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(
-                    Nonce::from_slice(&header.nonce),
-                    Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| VaultError::Crypto)?,
+            let backup_kek = derive_backup_kek(recovery_key, passphrase, &header)?;
+            let cipher = Aes256Gcm::new_from_slice(&*backup_kek).map_err(|_| VaultError::Crypto)?;
+            let plaintext = Zeroizing::new(
+                cipher
+                    .decrypt(
+                        Nonce::from_slice(&header.nonce),
+                        Payload {
+                            msg: ciphertext,
+                            aad,
+                        },
+                    )
+                    .map_err(|_| VaultError::Crypto)?,
+            );
+
+            let snapshot: VaultSnapshot =
+                decode_cbor_with_limits(plaintext.as_slice(), VAULT_CBOR_LIMITS)?;
+            if snapshot.v != BACKUP_VERSION {
+                return Err(VaultError::InvalidBackupFormat(format!(
+                    "unsupported snapshot version {}",
+                    snapshot.v
+                )));
+            }
+            Ok(snapshot)
+        })();
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::BackupRestored {
+                ok: res.is_ok(),
+                entry_count: res.as_ref().map_or(0, |s| s.entries.len()),
+            },
         );
-
-        let snapshot: VaultSnapshot =
-            decode_cbor_with_limits(plaintext.as_slice(), VAULT_CBOR_LIMITS)?;
-        if snapshot.v != BACKUP_VERSION {
-            return Err(VaultError::InvalidBackupFormat(format!(
-                "unsupported snapshot version {}",
-                snapshot.v
-            )));
-        }
-        Ok(snapshot)
+        res
     }
 }
 

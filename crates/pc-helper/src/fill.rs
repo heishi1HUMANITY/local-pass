@@ -91,62 +91,143 @@ pub async fn execute_fill_with_resolver<B: PhoneEndpointBrowser>(
     params: FillParams<'_>,
     resolver: &EndpointResolver<B>,
 ) -> Result<FillOutcome, HelperError> {
+    let clamped_ms = params
+        .timeout_ms
+        .unwrap_or(DEFAULT_FILL_TIMEOUT_MS)
+        .clamp(1_000, 60_000);
+    let io_timeout = Duration::from_millis(u64::from(clamped_ms) + 5_000);
+    execute_fill_with_timeout(store, params, resolver, io_timeout).await
+}
+
+/// Executes a `Noise_KK` authenticated fill request with an explicit PC-side I/O timeout.
+pub async fn execute_fill_with_timeout<B: PhoneEndpointBrowser>(
+    store: &Mutex<PcKeyStore>,
+    params: FillParams<'_>,
+    resolver: &EndpointResolver<B>,
+    io_timeout: Duration,
+) -> Result<FillOutcome, HelperError> {
     let action = parse_fill_action(params.action)?;
     let validator = OriginValidator::new(params.allow_dev_localhost);
     let canon = validator.validate_frame_origins(params.origin, params.top_level_origin)?;
 
-    let (device, pc_kp) = {
-        let store = store.lock().await;
-        (
-            store.resolve_device(params.phone_id)?.clone(),
-            StaticKeypair::from_bytes(*store.pc_priv(), *store.pc_pub()),
-        )
+    #[cfg(feature = "conformance-trace")]
+    let mut cancel_guard = {
+        struct CancelGuard {
+            active: bool,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::PcFillCancelled,
+                    );
+                }
+            }
+        }
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PcFillStarted {
+                action: match action {
+                    FillAction::Login => localpass_core::conformance_trace::FillActionTag::Login,
+                    FillAction::Totp => localpass_core::conformance_trace::FillActionTag::Totp,
+                },
+                origin_tag: localpass_core::conformance_trace::sanitize_origin_tag(
+                    &canon.canonical,
+                ),
+                top_origin_tag: localpass_core::conformance_trace::sanitize_origin_tag(
+                    params.top_level_origin,
+                ),
+            },
+        );
+        CancelGuard { active: true }
     };
-    let phone_pub = device.phone_pub_bytes()?;
-    let mut session = resolver
-        .connect_kk_session(
-            &device.phone_id,
-            SessionKind::Session,
-            params.explicit_endpoint,
-            device.last_endpoint.as_deref(),
-            &pc_kp,
-            &phone_pub,
-        )
-        .await?;
 
-    let mut request_id = [0u8; 16];
-    OsRng.fill_bytes(&mut request_id);
+    let exchange = async {
+        let (device, pc_kp) = {
+            let store = store.lock().await;
+            (
+                store.resolve_device(params.phone_id)?.clone(),
+                StaticKeypair::from_bytes(*store.pc_priv(), *store.pc_pub()),
+            )
+        };
+        let phone_pub = device.phone_pub_bytes()?;
+        let mut session = resolver
+            .connect_kk_session(
+                &device.phone_id,
+                SessionKind::Session,
+                params.explicit_endpoint,
+                device.last_endpoint.as_deref(),
+                &pc_kp,
+                &phone_pub,
+            )
+            .await?;
 
-    let req = FillRequest::new(
-        request_id,
-        ReplayGuard::now_ms(),
-        params
-            .timeout_ms
-            .unwrap_or(DEFAULT_FILL_TIMEOUT_MS)
-            .clamp(1_000, 60_000),
-        canon.canonical.clone(),
-        canon.canonical.clone(),
-        action,
-    );
+        let mut request_id = [0u8; 16];
+        OsRng.fill_bytes(&mut request_id);
 
-    let req_cbor = req.to_cbor()?;
-    let res_cbor = timeout(
-        Duration::from_millis(u64::from(req.timeout_ms) + 5_000),
-        async {
+        let req = FillRequest::new(
+            request_id,
+            ReplayGuard::now_ms(),
+            params
+                .timeout_ms
+                .unwrap_or(DEFAULT_FILL_TIMEOUT_MS)
+                .clamp(1_000, 60_000),
+            canon.canonical.clone(),
+            canon.canonical.clone(),
+            action,
+        );
+
+        let req_cbor = req.to_cbor()?;
+        let res_cbor = match timeout(io_timeout, async {
             session.send_encrypted(&req_cbor).await?;
             session.recv_encrypted().await
-        },
-    )
-    .await
-    .map_err(|_| HelperError::FillTimeout)??;
-    let received_instant = std::time::Instant::now();
-    let received_at_ms = ReplayGuard::now_ms();
-    let endpoint = session.endpoint();
-    let _ = session.close().await;
+        })
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PcFillTimedOut,
+                );
+                return Err(HelperError::FillTimeout);
+            }
+        };
+        let received_instant = std::time::Instant::now();
+        let received_at_ms = ReplayGuard::now_ms();
+        let endpoint = session.endpoint();
+        let _ = session.close().await;
 
-    let mut resp = FillResponse::from_cbor(&res_cbor)?;
-    if !ct_eq(&resp.request_id, &request_id) {
-        return Err(HelperError::FillRequestIdMismatch);
+        let resp = FillResponse::from_cbor(&res_cbor)?;
+        if !ct_eq(&resp.request_id, &request_id) {
+            return Err(HelperError::FillRequestIdMismatch);
+        }
+        Ok((device, endpoint, received_instant, received_at_ms, resp))
+    }
+    .await;
+
+    #[cfg(feature = "conformance-trace")]
+    {
+        cancel_guard.active = false;
+    }
+    let (device, endpoint, received_instant, received_at_ms, mut resp) = exchange?;
+
+    #[cfg(feature = "conformance-trace")]
+    {
+        let status_tag = match resp.status {
+            FillStatus::Approved => localpass_core::conformance_trace::FillStatusTag::Approved,
+            FillStatus::Denied => localpass_core::conformance_trace::FillStatusTag::Denied,
+            FillStatus::NotFound => localpass_core::conformance_trace::FillStatusTag::NotFound,
+            FillStatus::Expired => localpass_core::conformance_trace::FillStatusTag::Expired,
+            FillStatus::OriginMismatch => {
+                localpass_core::conformance_trace::FillStatusTag::OriginMismatch
+            }
+        };
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PcFillResponseReceived {
+                status: status_tag,
+                ttl_ms: resp.credential.as_ref().map(|c| c.max_use_ttl_ms),
+            },
+        );
     }
 
     let _ = store.lock().await.record_contact(
@@ -181,7 +262,9 @@ pub async fn execute_fill_with_resolver<B: PhoneEndpointBrowser>(
     }
 }
 
-fn finalize_approved_outcome(
+/// Validates and finalizes an approved credential before handoff to the browser extension,
+/// enforcing `1..=MAX_CREDENTIAL_TTL_MS` bounds and monotonic expiry.
+pub fn finalize_approved_outcome(
     cred: &mut localpass_core::Credential,
     origin: String,
     elapsed_ms: u128,
@@ -189,12 +272,26 @@ fn finalize_approved_outcome(
     emitted_at_ms: u64,
 ) -> Result<FillOutcome, HelperError> {
     if !(1..=MAX_CREDENTIAL_TTL_MS).contains(&cred.max_use_ttl_ms) {
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PcFillTtlEvaluated {
+                expired: true,
+                ttl_ms: cred.max_use_ttl_ms,
+            },
+        );
         return Err(HelperError::CredentialTtlExceeded {
             actual: cred.max_use_ttl_ms,
             limit: MAX_CREDENTIAL_TTL_MS,
         });
     }
     if elapsed_ms >= u128::from(cred.max_use_ttl_ms) {
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PcFillTtlEvaluated {
+                expired: true,
+                ttl_ms: cred.max_use_ttl_ms,
+            },
+        );
         return Ok(FillOutcome {
             status: FillStatus::Expired,
             username: None,
@@ -205,6 +302,13 @@ fn finalize_approved_outcome(
             diagnostic: Some("credential TTL elapsed before helper handoff".into()),
         });
     }
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PcFillTtlEvaluated {
+            expired: false,
+            ttl_ms: cred.max_use_ttl_ms,
+        },
+    );
     let elapsed_u64 = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
     let effective_received_at_ms = received_at_ms.min(emitted_at_ms.saturating_sub(elapsed_u64));
     let username = std::mem::take(&mut cred.username);

@@ -195,6 +195,13 @@ pub async fn pair_with_pc_json(
         if (pc.pc_id == validated.pc_id && existing_pub != validated.pc_pub)
             || (pc.pc_id != validated.pc_id && existing_pub == validated.pc_pub)
         {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PhonePairConnected {
+                    key_conflict: true,
+                    accepted: false,
+                },
+            );
             return Err(PhoneError::PairingKeyConflict);
         }
     }
@@ -244,12 +251,30 @@ pub async fn pair_with_pc_json(
         .await
         .map_err(|_| PhoneError::PairingRejected("pairing ready timed out".into()))??;
     if PairingReady::from_cbor(&ready).is_err() {
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PhonePairConnected {
+                key_conflict: false,
+                accepted: false,
+            },
+        );
         let rejected = PairingResponse::from_cbor(&ready)?;
         return Err(PhoneError::PairingRejected(
             rejected.error.unwrap_or_default(),
         ));
     }
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PhonePairConnected {
+            key_conflict: false,
+            accepted: true,
+        },
+    );
     let confirmed = confirm_sas(&sas)?;
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PhonePairSasDecided { confirmed },
+    );
     let confirmation = PairingConfirmation::PairConfirm { confirmed }.to_cbor()?;
     tokio::time::timeout_at(deadline, session.send_encrypted(&confirmation))
         .await
@@ -275,6 +300,10 @@ pub async fn pair_with_pc_json(
         validated.pc_name.clone(),
         &validated.pc_pub,
     )?;
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PhonePairTrustCommitted,
+    );
 
     Ok(PairResult {
         pc_id: validated.pc_id.clone(),
