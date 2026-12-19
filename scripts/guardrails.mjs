@@ -25,6 +25,7 @@ import {
   checkSpecSync,
   checkSupplyChainGuardrails,
 } from "./guardrails/spec-docs-ci.mjs";
+import { checkFormalIntegrity } from "./guardrails/formal.mjs";
 
 export {
   SENSITIVE_ACTIVITIES,
@@ -36,6 +37,7 @@ export {
   checkEnglishOnlyDocs,
   checkExtensionGuardrails,
   checkExtensionSenderAuth,
+  checkFormalIntegrity,
   checkInstallerGuardrails,
   checkRustCrateBoundaries,
   checkSpecSync,
@@ -56,6 +58,7 @@ export function runGuardrails(root = DEFAULT_ROOT) {
   checkSpecSync(root, violations);
   checkConformanceHygiene(root, violations);
   checkDocAndModelIntegrity(root, violations);
+  checkFormalIntegrity(root, violations);
   checkEnglishOnlyDocs(root, violations);
   checkSupplyChainGuardrails(root, violations);
   checkInstallerGuardrails(root, violations);

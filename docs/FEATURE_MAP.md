@@ -3,7 +3,7 @@
 Canonical vocabulary shared between developers, AI agents, verification reports, and formal specifications.
 
 For every security-critical feature (`FEAT-01` through `FEAT-09`), this map links:
-1. **TLA+ Module & Actions** (`formal/*.tla`)
+1. **TLA+ Module & Actions** (`formal/*.tla`, digest-pinned via `formal/SPEC_MANIFEST.json` and `LP-FORMAL-001`)
 2. **Checked Safety & Liveness Properties** (`formal/*.cfg`)
 3. **Implementation & Conformance Tests** (Rust, MV3 Extension, Android)
 4. **Abstractions Covered by Other Test Layers** (byte-level crypto, framing, DOM, OS keystore, guardrails)
@@ -269,4 +269,4 @@ For every security-critical feature (`FEAT-01` through `FEAT-09`), this map link
   - **Android**: `PasswordGeneratorTest`, `PasswordHistoryTest`, `VaultWriterTest`, `GeneratedDraftControllerTest`
   - **Formal**: `formal/check_generation_models.py`, `formal/password_generation_policy_check.py`, `formal/conformance/adapters/localpass-password-generation.mjs`, `formal/conformance/self-test.mjs`, `formal/conformance/scenarios/LocalPassPasswordGenerationFlow.scenarios.json`, `formal/conformance/scenarios/LocalPassPasswordGenerationWrite.scenarios.json`, `formal/conformance/scenarios/LocalPassPasswordGenerationSave.scenarios.json`
 - **Abstractions Covered by Other Layers**: 128-bit inclusion-exclusion policy counting (`>= 2^128`), unbiased `256 - (256 % n)` rejection sampling over OS CSPRNG (`crypto.getRandomValues` / `SecureRandom`), strict `displaceStrict` history retention (`<= 4096` CBOR bytes, `<= 2` recent, preserved `pinned` anchor), and `SensitiveSurfaceCoordinator.Kind.GENERATED_EDITOR` lease (`formal/password_generation_policy_check.py`, `LP-SEC-005`)
-- **Guardrail Rules**: `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SEC-003`, `LP-SEC-005`, `LP-SLOP-001`, `LP-SPEC-001`, `LP-DOC-001`
+- **Guardrail Rules**: `LP-ARCH-001`, `LP-ARCH-002`, `LP-SEC-001`, `LP-SEC-002`, `LP-SEC-003`, `LP-SEC-005`, `LP-SLOP-001`, `LP-SPEC-001`, `LP-DOC-001`, `LP-FORMAL-001`
