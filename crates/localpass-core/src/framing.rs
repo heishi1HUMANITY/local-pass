@@ -58,10 +58,18 @@ pub fn parse_local_endpoint(raw: &str) -> Option<std::net::SocketAddr> {
 /// Validates a frame payload length against `1..=MAX_FRAME_BYTES`.
 pub fn validate_frame_len(len: usize) -> Result<u32, ProtocolError> {
     if len == 0 || len > MAX_FRAME_BYTES {
+        #[cfg(feature = "conformance-trace")]
+        crate::conformance_trace::emit(
+            crate::conformance_trace::RuntimeTransition::FrameLenValidated { valid: false },
+        );
         return Err(ProtocolError::InvalidFrameLength(
             u32::try_from(len).unwrap_or(u32::MAX),
         ));
     }
+    #[cfg(feature = "conformance-trace")]
+    crate::conformance_trace::emit(
+        crate::conformance_trace::RuntimeTransition::FrameLenValidated { valid: true },
+    );
     Ok(len as u32)
 }
 

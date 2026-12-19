@@ -270,14 +270,70 @@ impl OriginValidator {
         origin: &str,
         top_level_origin: &str,
     ) -> Result<CanonicalOrigin, ProtocolError> {
-        let target = self.canonicalize(origin)?;
-        let top = self.canonicalize(top_level_origin)?;
+        let target = match self.canonicalize(origin) {
+            Ok(target) => target,
+            Err(err) => {
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::OriginValidated {
+                        allowed: false,
+                        cross_origin: false,
+                        idn_warning: false,
+                        origin_tag: crate::conformance_trace::sanitize_origin_tag(origin),
+                        top_origin_tag: crate::conformance_trace::sanitize_origin_tag(
+                            top_level_origin,
+                        ),
+                    },
+                );
+                return Err(err);
+            }
+        };
+        let top = match self.canonicalize(top_level_origin) {
+            Ok(top) => top,
+            Err(err) => {
+                #[cfg(feature = "conformance-trace")]
+                crate::conformance_trace::emit(
+                    crate::conformance_trace::RuntimeTransition::OriginValidated {
+                        allowed: false,
+                        cross_origin: false,
+                        idn_warning: target.idn_warning,
+                        origin_tag: crate::conformance_trace::sanitize_origin_tag(
+                            &target.canonical,
+                        ),
+                        top_origin_tag: crate::conformance_trace::sanitize_origin_tag(
+                            top_level_origin,
+                        ),
+                    },
+                );
+                return Err(err);
+            }
+        };
         if target.canonical != top.canonical {
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::OriginValidated {
+                    allowed: false,
+                    cross_origin: true,
+                    idn_warning: target.idn_warning,
+                    origin_tag: crate::conformance_trace::sanitize_origin_tag(&target.canonical),
+                    top_origin_tag: crate::conformance_trace::sanitize_origin_tag(&top.canonical),
+                },
+            );
             return Err(ProtocolError::CrossOriginIframe {
                 origin: target.canonical,
                 top_level_origin: top.canonical,
             });
         }
+        #[cfg(feature = "conformance-trace")]
+        crate::conformance_trace::emit(
+            crate::conformance_trace::RuntimeTransition::OriginValidated {
+                allowed: true,
+                cross_origin: false,
+                idn_warning: target.idn_warning,
+                origin_tag: crate::conformance_trace::sanitize_origin_tag(&target.canonical),
+                top_origin_tag: crate::conformance_trace::sanitize_origin_tag(&top.canonical),
+            },
+        );
         Ok(target)
     }
 

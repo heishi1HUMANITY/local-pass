@@ -3,6 +3,8 @@
 
 pub mod ble;
 pub mod cbor;
+#[cfg(feature = "conformance-trace")]
+pub mod conformance_trace;
 pub mod ct;
 pub mod error;
 pub mod framing;

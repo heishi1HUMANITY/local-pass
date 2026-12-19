@@ -64,6 +64,14 @@ impl RunningPhoneServer {
         &self.save_coordinator
     }
 
+    /// Returns the interactive `ApprovalQueue` when the server runs in interactive mode.
+    pub fn approval_queue(&self) -> Option<&ApprovalQueue> {
+        match &self.approval_mode {
+            ApprovalMode::Interactive(queue) => Some(queue),
+            _ => None,
+        }
+    }
+
     pub async fn set_remote_save_enabled(&self, enabled: bool) -> Result<(), PhoneError> {
         let (res, cancel_ids) = {
             let mut state = self.state.lock().await;
@@ -74,6 +82,17 @@ impl RunningPhoneServer {
             } else {
                 Vec::new()
             };
+            #[cfg(feature = "conformance-trace")]
+            if res.is_ok() {
+                let allowed_peer_count =
+                    state.paired_pcs.iter().filter(|p| p.save_enabled()).count();
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PhoneSavePolicyUpdated {
+                        global_enabled: state.remote_save_enabled(),
+                        allowed_peer_count,
+                    },
+                );
+            }
             (res, cancel_ids)
         };
         if !enabled {
@@ -104,6 +123,17 @@ impl RunningPhoneServer {
                     cancel_ids = coord.revoke_peer(&owner);
                     should_notify = true;
                 }
+            }
+            #[cfg(feature = "conformance-trace")]
+            if matches!(res, Ok(true)) {
+                let allowed_peer_count =
+                    state.paired_pcs.iter().filter(|p| p.save_enabled()).count();
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PhoneSavePolicyUpdated {
+                        global_enabled: state.remote_save_enabled(),
+                        allowed_peer_count,
+                    },
+                );
             }
             (res, cancel_ids, should_notify)
         };
@@ -156,6 +186,8 @@ pub async fn start_phone_server(
     // Separate save semaphore so 4 armed save sessions leave 8 slots for fill.
     let total_permits = Arc::new(Semaphore::new(12));
     let save_permits = Arc::new(Semaphore::new(4));
+    // Single-active-fill slot enforces LocalPassProtocol.tla::DenyConcurrentFill.
+    let fill_slot = Arc::new(Semaphore::new(1));
 
     let state_for_loop = Arc::clone(&shared_state);
     let coord_for_loop = Arc::clone(&save_coordinator);
@@ -178,6 +210,7 @@ pub async fn start_phone_server(
                     let rg = Arc::clone(&replay_guard);
                     let sc = Arc::clone(&coord_for_loop);
                     let sp = Arc::clone(&save_permits);
+                    let fs = Arc::clone(&fill_slot);
                     let sc_ctr = Arc::clone(&session_counter);
                     let mode = mode_for_loop.clone();
                     let policy_rx = policy_for_loop.subscribe();
@@ -190,6 +223,7 @@ pub async fn start_phone_server(
                             rg,
                             sc,
                             sp,
+                            fs,
                             sc_ctr,
                             mode,
                             policy_rx,
@@ -229,6 +263,7 @@ async fn handle_client_connection(
     replay_guard: Arc<Mutex<ReplayGuard>>,
     save_coordinator: Arc<Mutex<SaveCoordinator>>,
     save_permits: Arc<Semaphore>,
+    fill_slot: Arc<Semaphore>,
     session_counter: Arc<AtomicU64>,
     approval_mode: ApprovalMode,
     policy_rx: watch::Receiver<u64>,
@@ -309,6 +344,7 @@ async fn handle_client_connection(
                 &pc_name,
                 &state,
                 &replay_guard,
+                &fill_slot,
                 &approval_mode,
                 allow_dev_localhost,
             )
@@ -336,6 +372,7 @@ async fn handle_fill_session(
     pc_name: &str,
     state: &Arc<Mutex<PhoneState>>,
     replay_guard: &Arc<Mutex<ReplayGuard>>,
+    fill_slot: &Arc<Semaphore>,
     approval_mode: &ApprovalMode,
     allow_dev_localhost: bool,
 ) -> Result<(), PhoneError> {
@@ -351,6 +388,7 @@ async fn handle_fill_session(
         pc_name,
         state,
         replay_guard,
+        fill_slot,
         approval_mode,
         allow_dev_localhost,
     )
@@ -381,9 +419,21 @@ async fn handle_save_session(
 
     // Spec §1.2: check device switch & authenticated PC grant BEFORE reading any save frame.
     if !state.lock().await.is_save_authorized(&owner) {
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PhoneSaveSessionAdmitted {
+                allowed: false,
+            },
+        );
         let _ = session.close().await;
         return Ok(());
     }
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PhoneSaveSessionAdmitted {
+            allowed: true,
+        },
+    );
 
     let res = handle_save_session_inner(
         &mut session,
@@ -682,13 +732,46 @@ async fn process_fill_request(
     pc_name: &str,
     state: &Arc<Mutex<PhoneState>>,
     replay_guard: &Arc<Mutex<ReplayGuard>>,
+    fill_slot: &Arc<Semaphore>,
     approval_mode: &ApprovalMode,
     allow_dev_localhost: bool,
 ) -> Result<FillResponse, PhoneError> {
+    #[cfg(feature = "conformance-trace")]
+    let req_tag = localpass_core::conformance_trace::synthetic_req_tag(&req.request_id);
+    #[cfg(feature = "conformance-trace")]
+    let raw_origin_tag = localpass_core::conformance_trace::sanitize_origin_tag(&req.origin);
+    #[cfg(feature = "conformance-trace")]
+    let raw_top_tag = localpass_core::conformance_trace::sanitize_origin_tag(&req.top_level_origin);
+
+    // 0. Single-active-fill concurrency guard (matches LocalPassProtocol.tla::DenyConcurrentFill;
+    //    checked before ReplayGuard so concurrent denials do not mutate seenReqIds).
+    let Ok(_fill_permit) = fill_slot.clone().try_acquire_owned() else {
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PhoneConcurrentFillDenied {
+                req_tag,
+            },
+        );
+        return Ok(FillResponse::rejected(
+            req.request_id,
+            FillStatus::Denied,
+            Some("another fill request is already pending".to_string()),
+        )?);
+    };
+
     // 1. Replay & clock skew protection (+-30s, 16-byte request_id cache)
     {
         let mut rg = replay_guard.lock().await;
         if let Err(e) = rg.check_and_record_now(&req.request_id, req.timestamp_ms) {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PhoneFillRejected {
+                    req_tag,
+                    reason: localpass_core::conformance_trace::FillRejectReason::ReplayOrSkew,
+                    origin_tag: raw_origin_tag,
+                    top_origin_tag: raw_top_tag,
+                },
+            );
             let err = PhoneError::ReplayRejected(e);
             return Ok(FillResponse::rejected(
                 req.request_id,
@@ -703,6 +786,15 @@ async fn process_fill_request(
     let canon = match validator.validate_frame_origins(&req.origin, &req.top_level_origin) {
         Ok(c) => c,
         Err(e) => {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PhoneFillRejected {
+                    req_tag,
+                    reason: localpass_core::conformance_trace::FillRejectReason::OriginMismatch,
+                    origin_tag: raw_origin_tag,
+                    top_origin_tag: raw_top_tag,
+                },
+            );
             let err = PhoneError::Protocol(e);
             return Ok(FillResponse::rejected(
                 req.request_id,
@@ -711,6 +803,22 @@ async fn process_fill_request(
             )?);
         }
     };
+
+    #[cfg(feature = "conformance-trace")]
+    let canon_origin_tag = localpass_core::conformance_trace::sanitize_origin_tag(&canon.canonical);
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PhoneFillAdmitted {
+            req_tag,
+            action: match req.action {
+                FillAction::Login => localpass_core::conformance_trace::FillActionTag::Login,
+                FillAction::Totp => localpass_core::conformance_trace::FillActionTag::Totp,
+            },
+            origin_tag: canon_origin_tag.clone(),
+            top_origin_tag: canon_origin_tag.clone(),
+            idn_warning: canon.idn_warning,
+        },
+    );
 
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(u64::from(req.timeout_ms).clamp(1_000, 60_000));
@@ -742,9 +850,16 @@ async fn process_fill_request(
         }
     };
     if let Err(err) = approval_result {
+        let status = err.to_fill_status().unwrap_or(FillStatus::Denied);
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(if status == FillStatus::Expired {
+            localpass_core::conformance_trace::RuntimeTransition::PhoneFillExpired { req_tag }
+        } else {
+            localpass_core::conformance_trace::RuntimeTransition::PhoneFillDenied { req_tag }
+        });
         return Ok(FillResponse::rejected(
             req.request_id,
-            err.to_fill_status().unwrap_or(FillStatus::Denied),
+            status,
             Some(err.to_string()),
         )?);
     }
@@ -781,9 +896,20 @@ async fn process_fill_request(
             let choice = match selection {
                 Ok(id) => id,
                 Err(err) => {
+                    let status = err.to_fill_status().unwrap_or(FillStatus::Denied);
+                    #[cfg(feature = "conformance-trace")]
+                    localpass_core::conformance_trace::emit(if status == FillStatus::Expired {
+                        localpass_core::conformance_trace::RuntimeTransition::PhoneFillExpired {
+                            req_tag,
+                        }
+                    } else {
+                        localpass_core::conformance_trace::RuntimeTransition::PhoneFillDenied {
+                            req_tag,
+                        }
+                    });
                     return Ok(FillResponse::rejected(
                         req.request_id,
-                        err.to_fill_status().unwrap_or(FillStatus::Denied),
+                        status,
                         Some(err.to_string()),
                     )?);
                 }
@@ -796,6 +922,10 @@ async fn process_fill_request(
         _ => entries.into_iter().next(),
     };
     let Some(mut entry) = entry else {
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PhoneFillNotFound { req_tag },
+        );
         return Ok(FillResponse::rejected(
             req.request_id,
             FillStatus::NotFound,
@@ -817,11 +947,17 @@ async fn process_fill_request(
             let code = match localpass_vault::generate_totp_code(&seed, now) {
                 Ok(code) => code,
                 Err(_) => {
+                    #[cfg(feature = "conformance-trace")]
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::PhoneFillNotFound {
+                            req_tag,
+                        },
+                    );
                     return Ok(FillResponse::rejected(
                         req.request_id,
                         FillStatus::NotFound,
                         None,
-                    )?)
+                    )?);
                 }
             };
             (String::new(), code)
@@ -832,6 +968,14 @@ async fn process_fill_request(
         secret,
         max_use_ttl_ms: MAX_CREDENTIAL_TTL_MS,
     };
+    #[cfg(feature = "conformance-trace")]
+    localpass_core::conformance_trace::emit(
+        localpass_core::conformance_trace::RuntimeTransition::PhoneFillApproved {
+            req_tag,
+            origin_tag: canon_origin_tag,
+            ttl_ms: cred.max_use_ttl_ms,
+        },
+    );
     Ok(FillResponse::approved(req.request_id, cred)?)
 }
 

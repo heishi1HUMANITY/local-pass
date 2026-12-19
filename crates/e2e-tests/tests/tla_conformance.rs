@@ -1,31 +1,52 @@
 //! Bidirectional TLA+ conformance tests for Rust crates:
-//! - Direction 1: Execute real Rust flows (FEAT-01..06, FEAT-08), emit canonical
+//! - Direction 1: Execute real Rust flows (FEAT-01..06, FEAT-08, FEAT-09), capture live
+//!   transitions via feature-gated observers (`TraceRecorder`), project them into canonical
 //!   synthetic-ID traces (schemaVersion "1.0.0"), and validate via `trace-checker.mjs`.
 //! - Direction 2: Execute TLC-verified scenario bundles from `formal/conformance/scenarios/`
-//!   against the deterministic Rust scenario runner, plus deliberate-mismatch tests.
+//!   against the real-runtime Rust scenario runner, plus deliberate fault/mutation tests
+//!   for both Direction 1 (`TraceRecorder` mutators) and Direction 2 (`RunnerMutation`).
 
-use localpass_core::save::{SaveCommand, SaveMode, SaveStatus};
-use localpass_core::{
-    encode_frame, validate_frame_len, BleChunkCodec, FillAction, FillRequest, FillResponse,
-    FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload, ReplayGuard, SessionKind,
-    StaticKeypair, MAX_CREDENTIAL_TTL_MS,
-};
-use localpass_e2e_tests::scenario_exec::{verify_bundle, verify_scenario, FaultInjection};
-use localpass_e2e_tests::trace::{CanonicalTrace, Decision, ScenarioBundle, TraceEvent, TraceIds};
-use localpass_pc_helper::fill::{execute_fill, FillParams};
-use localpass_pc_helper::native_messaging::NativeRequest;
-use localpass_pc_helper::save::SaveSession;
-use localpass_pc_helper::service::{PairingMode, PcHelperService};
-use localpass_phone_sim::pair::pair_with_pc;
-use localpass_phone_sim::server::{start_phone_server, RunningPhoneServer, ServeConfig};
-use localpass_phone_sim::state::PhoneState;
-use localpass_transport::{ReliableFrameTransport, TcpFrameTransport};
-use localpass_vault::{LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, RecoveryKey, Vault};
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use localpass_core::conformance_trace::{FillRejectReason, RuntimeTransition};
+use localpass_core::password_gen::{generate_password, validate_password_policy, PasswordPolicy};
+use localpass_core::save::{SaveCommand, SaveMode, SaveStatus};
+use localpass_core::{
+    encode_frame, validate_frame_len, BleChunkCodec, Credential, FillAction, FillRequest,
+    FillResponse, FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload, ReplayGuard,
+    SessionKind, StaticKeypair, MAX_CREDENTIAL_TTL_MS,
+};
+use localpass_e2e_tests::observer::{
+    project_autofill_trace, project_backup_trace, project_origin_replay_trace,
+    project_pairing_trace, project_password_gen_flow_trace, project_protocol_trace,
+    project_save_admission_trace, project_save_commit_trace, project_save_ingress_trace,
+    project_transport_trace, project_vault_trace, ObserverMutator, TraceRecorder,
+};
+use localpass_e2e_tests::scenario_exec::{
+    verify_bundle, verify_bundle_with_mutation, verify_scenario, FaultInjection, RunnerMutation,
+};
+use localpass_e2e_tests::trace::{CanonicalTrace, Decision, ScenarioBundle};
+use localpass_pc_helper::error::HelperError;
+use localpass_pc_helper::fill::{
+    execute_fill, execute_fill_with_timeout, finalize_approved_outcome, FillParams,
+};
+use localpass_pc_helper::native_messaging::NativeRequest;
+use localpass_pc_helper::save::SaveSession;
+use localpass_pc_helper::service::{PairingMode, PcHelperService};
+use localpass_phone_sim::approval_ui::{ApprovalDecision, ApprovalSelection};
+use localpass_phone_sim::pair::pair_with_pc;
+use localpass_phone_sim::server::{start_phone_server, RunningPhoneServer, ServeConfig};
+use localpass_phone_sim::state::PhoneState;
+use localpass_transport::{EndpointResolver, ReliableFrameTransport, TcpFrameTransport};
+use localpass_vault::{
+    HistoryValue, LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, PasswordHistory,
+    RecoveryKey, Vault,
+};
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 fn repo_root() -> PathBuf {
@@ -37,7 +58,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn emit_and_check_trace(trace: &CanonicalTrace) {
+fn run_trace_checker(trace: &CanonicalTrace) -> (bool, Value) {
     let root = repo_root();
     let out_dir = root.join("target").join("conformance-traces");
     fs::create_dir_all(&out_dir).expect("create conformance-traces dir");
@@ -75,38 +96,46 @@ fn emit_and_check_trace(trace: &CanonicalTrace) {
     let output = cmd.output().expect("run trace-checker.mjs");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "failed to parse trace-checker JSON for '{}' (exit={}): {e}\nstdout: {stdout}\nstderr: {stderr}",
+            trace.trace_id, output.status
+        )
+    });
+    let ok = output.status.success() && report["ok"].as_bool() == Some(true);
+    (ok, report)
+}
+
+fn emit_and_check_trace(trace: &CanonicalTrace) {
+    let (ok, report) = run_trace_checker(trace);
     assert!(
-        output.status.success(),
-        "trace-checker.mjs failed for '{}' (exit={}):\nstdout: {}\nstderr: {}",
-        trace.trace_id,
-        output.status,
-        stdout,
-        stderr
+        ok,
+        "trace '{}' ({}) failed conformance check: {}",
+        trace.trace_id, trace.model, report
     );
-    let report: Value = serde_json::from_str(&stdout).expect("parse trace-checker JSON");
+}
+
+fn assert_trace_rejected(trace: &CanonicalTrace, label: &str) {
+    let (ok, report) = run_trace_checker(trace);
+    assert!(
+        !ok,
+        "expected mutated trace '{label}' ({}) to be rejected by trace-checker.mjs, but it passed: {report}",
+        trace.model
+    );
     assert_eq!(
         report["ok"].as_bool(),
-        Some(true),
-        "trace '{}' failed conformance check: {}",
-        trace.trace_id,
-        stdout
+        Some(false),
+        "mutated trace '{label}' must report ok=false: {report}"
     );
-}
-
-fn params(pairs: &[(&str, Value)]) -> Option<BTreeMap<String, Value>> {
-    let mut map = BTreeMap::new();
-    for (k, v) in pairs {
-        map.insert((*k).to_string(), v.clone());
-    }
-    Some(map)
-}
-
-fn state_map(pairs: &[(&str, Value)]) -> Option<BTreeMap<String, Value>> {
-    let mut map = BTreeMap::new();
-    for (k, v) in pairs {
-        map.insert((*k).to_string(), v.clone());
-    }
-    Some(map)
+    assert_eq!(
+        report["phase"].as_str(),
+        Some("tlc"),
+        "mutated trace '{label}' must fail at TLC phase (not schema/hygiene): {report}"
+    );
+    assert!(
+        report["divergingStep"].is_number(),
+        "mutated trace '{label}' must report numeric divergingStep: {report}"
+    );
 }
 
 struct PairedHarness {
@@ -115,7 +144,7 @@ struct PairedHarness {
     pc_svc: PcHelperService,
     pc_kp: StaticKeypair,
     phone_pub: [u8; 32],
-    _server: RunningPhoneServer,
+    server: RunningPhoneServer,
     endpoint: String,
 }
 
@@ -194,7 +223,7 @@ async fn setup_paired_harness(
         pc_svc,
         pc_kp,
         phone_pub,
-        _server: server,
+        server,
         endpoint,
     }
 }
@@ -221,8 +250,20 @@ async fn send_raw_fill(
     Ok(FillResponse::from_cbor(&res_cbor)?)
 }
 
+async fn wait_for_queue_item(server: &RunningPhoneServer) -> String {
+    let queue = server.approval_queue().expect("interactive ApprovalQueue");
+    for _ in 0..200 {
+        if let Some(item) = queue.list().await.first() {
+            return item.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for ApprovalQueue item");
+}
+
 #[tokio::test]
 async fn pilot_feat02_autofill_approval_and_delivery_traces() {
+    let recorder = TraceRecorder::start_async().await;
     let harness = setup_paired_harness(
         vec![NewVaultEntry {
             origin: "https://bank.example".to_string(),
@@ -235,6 +276,7 @@ async fn pilot_feat02_autofill_approval_and_delivery_traces() {
         false,
     )
     .await;
+    let _ = recorder.take();
 
     let outcome = execute_fill(
         harness.pc_svc.store(),
@@ -254,111 +296,30 @@ async fn pilot_feat02_autofill_approval_and_delivery_traces() {
     let ttl = outcome.max_use_ttl_ms.expect("ttl");
     assert!(ttl <= MAX_CREDENTIAL_TTL_MS);
 
-    let mut proto_trace = CanonicalTrace::new(
+    let transitions = recorder.take();
+    drop(recorder);
+
+    let proto_trace = project_protocol_trace(
         "rust-feat02-proto-approval",
-        "LocalPassProtocol",
         "FEAT-02-autofill",
+        &transitions,
     );
-    proto_trace.push_event(TraceEvent {
-        step: None,
-        action: "SendFillRequest".to_string(),
-        decision: Decision::Allow,
-        logical_time: 1,
-        ids: Some(TraceIds {
-            peer_id: Some("pc1".to_string()),
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            target_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: None,
-        expected_state: state_map(&[("pendingReq", json!("active"))]),
-        metadata: None,
-    });
-    proto_trace.push_event(TraceEvent {
-        step: None,
-        action: "PhoneBiometricApprove".to_string(),
-        decision: Decision::Complete,
-        logical_time: 2,
-        ids: Some(TraceIds {
-            peer_id: Some("pc1".to_string()),
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            target_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("biometricApproved", json!(true)), ("ttlMs", json!(ttl))]),
-        expected_state: state_map(&[
-            ("deliveredCount", json!(1)),
-            ("pendingReq", json!("none")),
-            ("vaultLocked", json!(true)),
-        ]),
-        metadata: None,
-    });
     emit_and_check_trace(&proto_trace);
 
-    let mut af_trace = CanonicalTrace::new(
+    let af_trace = project_autofill_trace(
         "rust-feat02-autofill-delivery",
-        "LocalPassAutofill",
         "FEAT-02-autofill",
+        &transitions,
     );
-    af_trace.push_event(TraceEvent {
-        step: None,
-        action: "StartFillRequest".to_string(),
-        decision: Decision::Allow,
-        logical_time: 1,
-        ids: Some(TraceIds {
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("credentialKind", json!("login"))]),
-        expected_state: None,
-        metadata: None,
-    });
-    af_trace.push_event(TraceEvent {
-        step: None,
-        action: "PhoneApprove".to_string(),
-        decision: Decision::Accept,
-        logical_time: 2,
-        ids: Some(TraceIds {
-            account_id: Some("acc1".to_string()),
-            ..Default::default()
-        }),
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    af_trace.push_event(TraceEvent {
-        step: None,
-        action: "ReceivePhoneResponse".to_string(),
-        decision: Decision::Accept,
-        logical_time: 3,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    af_trace.push_event(TraceEvent {
-        step: None,
-        action: "DeliverCredential".to_string(),
-        decision: Decision::Complete,
-        logical_time: 4,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
     emit_and_check_trace(&af_trace);
 
-    drop(harness);
+    harness.server.abort();
 }
 
 #[tokio::test]
 async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
-    use std::time::Duration;
-
-    // 1. Timeout trace: drive real execute_fill against an interactive (non-auto-approving) phone server
+    // 1. Timeout trace: drive real execute_fill_with_timeout against an interactive phone server.
+    let recorder = TraceRecorder::start_async().await;
     let interactive_harness = setup_paired_harness(
         vec![NewVaultEntry {
             origin: "https://bank.example".to_string(),
@@ -371,88 +332,51 @@ async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         false,
     )
     .await;
+    let _ = recorder.take();
 
     let validator = OriginValidator::new(false);
     let canon = validator
         .validate_frame_origins("https://bank.example", "https://bank.example")
         .expect("canonical origin");
-    let timeout_res = tokio::time::timeout(
+    let resolver = EndpointResolver::new();
+    let timeout_res = execute_fill_with_timeout(
+        interactive_harness.pc_svc.store(),
+        FillParams {
+            origin: &canon.canonical,
+            top_level_origin: &canon.canonical,
+            action: "login",
+            phone_id: None,
+            explicit_endpoint: Some(&interactive_harness.endpoint),
+            timeout_ms: Some(2000),
+            allow_dev_localhost: false,
+        },
+        &resolver,
         Duration::from_millis(120),
-        execute_fill(
-            interactive_harness.pc_svc.store(),
-            FillParams {
-                origin: &canon.canonical,
-                top_level_origin: &canon.canonical,
-                action: "login",
-                phone_id: None,
-                explicit_endpoint: Some(&interactive_harness.endpoint),
-                timeout_ms: Some(2000),
-                allow_dev_localhost: false,
-            },
-        ),
     )
     .await;
     assert!(
-        timeout_res.is_err(),
-        "interactive phone without user approval must time out on PC"
+        matches!(timeout_res, Err(HelperError::FillTimeout)),
+        "interactive phone without user approval must time out on PC, got {timeout_res:?}"
     );
-
-    let mut timeout_trace = CanonicalTrace::new(
+    let timeout_transitions = recorder.take();
+    if let Some(queue) = interactive_harness.server.approval_queue() {
+        for item in queue.list().await {
+            queue.cancel(&item.id).await;
+        }
+    }
+    let timeout_trace = project_autofill_trace(
         "rust-feat02-autofill-timeout",
-        "LocalPassAutofill",
         "FEAT-02-timeout",
+        &timeout_transitions,
     );
-    timeout_trace.push_event(TraceEvent {
-        step: None,
-        action: "StartFillRequest".to_string(),
-        decision: Decision::Allow,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("credentialKind", json!("login"))]),
-        expected_state: state_map(&[("phase", json!("requested")), ("activeReqId", json!(1))]),
-        metadata: None,
-    });
-    timeout_trace.push_event(TraceEvent {
-        step: None,
-        action: "Tick".to_string(),
-        decision: Decision::Noop,
-        logical_time: 1,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    timeout_trace.push_event(TraceEvent {
-        step: None,
-        action: "Tick".to_string(),
-        decision: Decision::Noop,
-        logical_time: 2,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    timeout_trace.push_event(TraceEvent {
-        step: None,
-        action: "ExpireRequest".to_string(),
-        decision: Decision::Timeout,
-        logical_time: 2,
-        ids: None,
-        params: None,
-        expected_state: state_map(&[("phase", json!("timedOut")), ("activeReqId", json!(0))]),
-        metadata: None,
-    });
     emit_and_check_trace(&timeout_trace);
 
-    // 2. Cancellation trace: spawn real execute_fill against interactive phone server and cancel before response
+    // 2. Cancellation trace: spawn real execute_fill_with_timeout, wait until admitted, then abort.
     let cancel_store = interactive_harness.pc_svc.store().clone();
     let cancel_endpoint = interactive_harness.endpoint.clone();
     let cancel_handle = tokio::spawn(async move {
-        execute_fill(
+        let r = EndpointResolver::new();
+        execute_fill_with_timeout(
             &cancel_store,
             FillParams {
                 origin: "https://bank.example",
@@ -463,50 +387,31 @@ async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
                 timeout_ms: Some(5000),
                 allow_dev_localhost: false,
             },
+            &r,
+            Duration::from_millis(5000),
         )
         .await
     });
-    tokio::task::yield_now().await;
+    let pending_id = wait_for_queue_item(&interactive_harness.server).await;
     cancel_handle.abort();
     let cancel_join = cancel_handle.await;
     assert!(
         cancel_join.is_err() && cancel_join.unwrap_err().is_cancelled(),
         "in-flight fill must be cancelled before credential delivery"
     );
-
-    let mut cancel_trace = CanonicalTrace::new(
+    if let Some(queue) = interactive_harness.server.approval_queue() {
+        queue.cancel(&pending_id).await;
+    }
+    let cancel_transitions = recorder.take();
+    let cancel_trace = project_autofill_trace(
         "rust-feat02-autofill-cancel",
-        "LocalPassAutofill",
         "FEAT-02-cancel",
+        &cancel_transitions,
     );
-    cancel_trace.push_event(TraceEvent {
-        step: None,
-        action: "StartFillRequest".to_string(),
-        decision: Decision::Allow,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("credentialKind", json!("login"))]),
-        expected_state: state_map(&[("phase", json!("requested"))]),
-        metadata: None,
-    });
-    cancel_trace.push_event(TraceEvent {
-        step: None,
-        action: "CancelRequest".to_string(),
-        decision: Decision::Cancel,
-        logical_time: 0,
-        ids: None,
-        params: None,
-        expected_state: state_map(&[("phase", json!("cancelled")), ("activeReqId", json!(0))]),
-        metadata: None,
-    });
     emit_and_check_trace(&cancel_trace);
-    drop(interactive_harness);
+    interactive_harness.server.abort();
 
-    // 3. Target change before delivery -> real execute_fill + OriginValidator mismatch -> DiscardCredential
+    // 3. Target change before delivery -> real execute_fill + OriginValidator mismatch -> DiscardCredential.
     let approved_harness = setup_paired_harness(
         vec![NewVaultEntry {
             origin: "https://bank.example".to_string(),
@@ -519,6 +424,7 @@ async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         false,
     )
     .await;
+    let _ = recorder.take();
 
     let target_outcome = execute_fill(
         approved_harness.pc_svc.store(),
@@ -541,80 +447,16 @@ async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
         target_recheck.is_err(),
         "OriginValidator must reject changed target origin before delivery"
     );
-    drop(target_outcome); // Zeroized on drop without delivery
-
-    let mut target_change_trace = CanonicalTrace::new(
+    drop(target_outcome);
+    let target_transitions = recorder.take();
+    let target_change_trace = project_autofill_trace(
         "rust-feat02-autofill-target-change",
-        "LocalPassAutofill",
         "FEAT-02-target-change",
+        &target_transitions,
     );
-    target_change_trace.push_event(TraceEvent {
-        step: None,
-        action: "StartFillRequest".to_string(),
-        decision: Decision::Allow,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("credentialKind", json!("login"))]),
-        expected_state: None,
-        metadata: None,
-    });
-    target_change_trace.push_event(TraceEvent {
-        step: None,
-        action: "PhoneApprove".to_string(),
-        decision: Decision::Accept,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            account_id: Some("acc1".to_string()),
-            ..Default::default()
-        }),
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    target_change_trace.push_event(TraceEvent {
-        step: None,
-        action: "ReceivePhoneResponse".to_string(),
-        decision: Decision::Allow,
-        logical_time: 0,
-        ids: None,
-        params: None,
-        expected_state: state_map(&[("phase", json!("received")), ("hasPcResponse", json!(true))]),
-        metadata: None,
-    });
-    target_change_trace.push_event(TraceEvent {
-        step: None,
-        action: "ChangeOrigin".to_string(),
-        decision: Decision::Abort,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            origin_id: Some("origin-other".to_string()),
-            ..Default::default()
-        }),
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    target_change_trace.push_event(TraceEvent {
-        step: None,
-        action: "DiscardCredential".to_string(),
-        decision: Decision::Abort,
-        logical_time: 0,
-        ids: None,
-        params: None,
-        expected_state: state_map(&[
-            ("phase", json!("discarded")),
-            ("deliveredCount", json!(0)),
-            ("hasPcResponse", json!(false)),
-        ]),
-        metadata: None,
-    });
     emit_and_check_trace(&target_change_trace);
 
-    // 4. TTL expiry -> real execute_fill + max_use_ttl_ms exceeded -> DiscardCredential
+    // 4. TTL expiry -> real execute_fill + finalize_approved_outcome exceeding max_use_ttl_ms.
     let ttl_outcome = execute_fill(
         approved_harness.pc_svc.store(),
         FillParams {
@@ -632,106 +474,45 @@ async fn pilot_feat02_timeout_cancellation_target_change_and_ttl_discard() {
     assert_eq!(ttl_outcome.status, FillStatus::Approved);
     let ttl_ms = ttl_outcome.max_use_ttl_ms.expect("ttl_ms");
     assert!(ttl_ms <= MAX_CREDENTIAL_TTL_MS);
-    let simulated_elapsed_ms = u64::from(ttl_ms) + 1;
-    assert!(simulated_elapsed_ms > u64::from(ttl_ms));
-    drop(ttl_outcome); // Zeroized on drop after TTL expiry
-
-    let mut ttl_discard_trace = CanonicalTrace::new(
+    let mut cred = Credential {
+        username: ttl_outcome.username.clone().unwrap_or_default(),
+        secret: ttl_outcome.secret.clone().unwrap_or_default(),
+        max_use_ttl_ms: ttl_ms,
+    };
+    let expired = finalize_approved_outcome(
+        &mut cred,
+        ttl_outcome.origin.clone(),
+        u128::from(ttl_ms) + 1,
+        ttl_outcome.received_at_ms.unwrap_or(0),
+        ttl_outcome.received_at_ms.unwrap_or(0),
+    )
+    .expect("finalize expired credential");
+    assert_eq!(expired.status, FillStatus::Expired);
+    let ttl_transitions = recorder.take();
+    drop(recorder);
+    let ttl_discard_trace = project_autofill_trace(
         "rust-feat02-autofill-ttl-discard",
-        "LocalPassAutofill",
         "FEAT-02-ttl-discard",
+        &ttl_transitions,
     );
-    ttl_discard_trace.push_event(TraceEvent {
-        step: None,
-        action: "StartFillRequest".to_string(),
-        decision: Decision::Allow,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("credentialKind", json!("login"))]),
-        expected_state: None,
-        metadata: None,
-    });
-    ttl_discard_trace.push_event(TraceEvent {
-        step: None,
-        action: "PhoneApprove".to_string(),
-        decision: Decision::Accept,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            account_id: Some("acc1".to_string()),
-            ..Default::default()
-        }),
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    ttl_discard_trace.push_event(TraceEvent {
-        step: None,
-        action: "ReceivePhoneResponse".to_string(),
-        decision: Decision::Allow,
-        logical_time: 0,
-        ids: None,
-        params: None,
-        expected_state: state_map(&[("phase", json!("received")), ("hasPcResponse", json!(true))]),
-        metadata: None,
-    });
-    ttl_discard_trace.push_event(TraceEvent {
-        step: None,
-        action: "Tick".to_string(),
-        decision: Decision::Noop,
-        logical_time: 1,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    ttl_discard_trace.push_event(TraceEvent {
-        step: None,
-        action: "Tick".to_string(),
-        decision: Decision::Noop,
-        logical_time: 2,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    ttl_discard_trace.push_event(TraceEvent {
-        step: None,
-        action: "DiscardCredential".to_string(),
-        decision: Decision::Timeout,
-        logical_time: 2,
-        ids: None,
-        params: None,
-        expected_state: state_map(&[
-            ("phase", json!("discarded")),
-            ("deliveredCount", json!(0)),
-            ("hasPcResponse", json!(false)),
-        ]),
-        metadata: None,
-    });
     emit_and_check_trace(&ttl_discard_trace);
-    drop(approved_harness);
+    approved_harness.server.abort();
 }
 
 #[tokio::test]
 async fn pilot_feat03_origin_mismatch_and_replay_rejection() {
-    let harness = setup_paired_harness(
-        vec![NewVaultEntry {
-            origin: "https://bank.example".to_string(),
-            allow_subdomains: false,
-            username: "acct1-user".to_string(),
-            secret: "synth-val-1".to_string(),
-            totp_secret: None,
-        }],
-        false,
-        true,
-    )
-    .await;
+    let entries = vec![NewVaultEntry {
+        origin: "https://bank.example".to_string(),
+        allow_subdomains: false,
+        username: "acct1-user".to_string(),
+        secret: "synth-val-1".to_string(),
+        totp_secret: None,
+    }];
+    let recorder = TraceRecorder::start_async().await;
+    let harness = setup_paired_harness(entries.clone(), false, false).await;
+    let _ = recorder.take();
 
-    // Real ReplayGuard & OriginValidator checks
+    // Cross-origin validation checks on OriginValidator.
     let validator = OriginValidator::new(false);
     assert!(validator
         .validate_frame_origins("https://bank.example", "https://phish.example")
@@ -746,7 +527,7 @@ async fn pilot_feat03_origin_mismatch_and_replay_rejection() {
             .idn_warning
     );
 
-    // Send cross-origin FillRequest over real Noise_KK channel -> Denied
+    // 1. Cross-origin FillRequest over real Noise_KK channel -> OriginMismatch.
     let req_xorigin = FillRequest::new(
         [0x10u8; 16],
         ReplayGuard::now_ms(),
@@ -765,7 +546,7 @@ async fn pilot_feat03_origin_mismatch_and_replay_rejection() {
     .expect("xorigin resp");
     assert_eq!(resp_xorigin.status, FillStatus::OriginMismatch);
 
-    // Send valid request then replay exact same request_id -> second is Denied
+    // 2. Valid request admitted -> denied -> exact replay rejected (matches LocalPassProtocol.tla lastObservedMsg).
     let replay_id = [0x22u8; 16];
     let req_valid = FillRequest::new(
         replay_id,
@@ -775,15 +556,34 @@ async fn pilot_feat03_origin_mismatch_and_replay_rejection() {
         "https://bank.example".to_string(),
         FillAction::Login,
     );
-    let resp1 = send_raw_fill(
-        &harness.endpoint,
-        &harness.pc_kp,
-        &harness.phone_pub,
-        &req_valid,
-    )
-    .await
-    .expect("first resp");
-    assert_eq!(resp1.status, FillStatus::Denied); // auto_approve=false -> Denied after admission
+    let ep_first = harness.endpoint.clone();
+    let kp_first = StaticKeypair::from_bytes(
+        *harness.pc_kp.private_bytes(),
+        *harness.pc_kp.public_bytes(),
+    );
+    let phone_pub = harness.phone_pub;
+    let req_first = req_valid.clone();
+    let first_handle =
+        tokio::spawn(
+            async move { send_raw_fill(&ep_first, &kp_first, &phone_pub, &req_first).await },
+        );
+
+    let approval_id = wait_for_queue_item(&harness.server).await;
+    harness
+        .server
+        .approval_queue()
+        .expect("queue")
+        .decide(
+            &approval_id,
+            ApprovalSelection {
+                decision: ApprovalDecision::Deny,
+                account_id: None,
+            },
+        )
+        .await;
+    let resp1 = first_handle.await.expect("first join").expect("first resp");
+    assert_eq!(resp1.status, FillStatus::Denied);
+
     let resp2 = send_raw_fill(
         &harness.endpoint,
         &harness.pc_kp,
@@ -794,117 +594,120 @@ async fn pilot_feat03_origin_mismatch_and_replay_rejection() {
     .expect("replay resp");
     assert_eq!(resp2.status, FillStatus::Expired);
 
-    // Emit LocalPassProtocol replay + cross-origin traces
-    let mut proto_replay = CanonicalTrace::new(
+    // 3. Second valid fill admitted -> concurrent fill denied -> second denied.
+    let req_second = FillRequest::new(
+        [0x24u8; 16],
+        ReplayGuard::now_ms(),
+        5000,
+        "https://bank.example".to_string(),
+        "https://bank.example".to_string(),
+        FillAction::Login,
+    );
+    let ep_second = harness.endpoint.clone();
+    let kp_second = StaticKeypair::from_bytes(
+        *harness.pc_kp.private_bytes(),
+        *harness.pc_kp.public_bytes(),
+    );
+    let second_handle = tokio::spawn(async move {
+        send_raw_fill(&ep_second, &kp_second, &phone_pub, &req_second).await
+    });
+    let approval_id_2 = wait_for_queue_item(&harness.server).await;
+
+    let req_concurrent = FillRequest::new(
+        [0x23u8; 16],
+        ReplayGuard::now_ms(),
+        5000,
+        "https://bank.example".to_string(),
+        "https://bank.example".to_string(),
+        FillAction::Login,
+    );
+    let resp_concurrent = send_raw_fill(
+        &harness.endpoint,
+        &harness.pc_kp,
+        &harness.phone_pub,
+        &req_concurrent,
+    )
+    .await
+    .expect("concurrent resp");
+    assert_eq!(resp_concurrent.status, FillStatus::Denied);
+
+    harness
+        .server
+        .approval_queue()
+        .expect("queue")
+        .decide(
+            &approval_id_2,
+            ApprovalSelection {
+                decision: ApprovalDecision::Deny,
+                account_id: None,
+            },
+        )
+        .await;
+    let resp_second = second_handle
+        .await
+        .expect("second join")
+        .expect("second resp");
+    assert_eq!(resp_second.status, FillStatus::Denied);
+
+    let proto_transitions = recorder.take();
+    assert!(
+        proto_transitions
+            .iter()
+            .any(|t| matches!(t, RuntimeTransition::PhoneConcurrentFillDenied { .. })),
+        "expected live PhoneConcurrentFillDenied transition"
+    );
+    let proto_trace = project_protocol_trace(
         "rust-feat03-proto-replay",
-        "LocalPassProtocol",
         "FEAT-03-replay",
+        &proto_transitions,
     );
-    proto_replay.push_event(TraceEvent {
-        step: None,
-        action: "SendFillRequest".to_string(),
-        decision: Decision::Allow,
-        logical_time: 1,
-        ids: Some(TraceIds {
-            peer_id: Some("pc1".to_string()),
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            target_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    proto_replay.push_event(TraceEvent {
-        step: None,
-        action: "PhoneDeny".to_string(),
-        decision: Decision::Deny,
-        logical_time: 2,
-        ids: Some(TraceIds {
-            peer_id: Some("pc1".to_string()),
-            req_id: Some("1".to_string()),
-            ..Default::default()
-        }),
-        params: None,
-        expected_state: state_map(&[("deliveredCount", json!(0))]),
-        metadata: None,
-    });
-    proto_replay.push_event(TraceEvent {
-        step: None,
-        action: "AttackerReplay".to_string(),
-        decision: Decision::Reject,
-        logical_time: 3,
-        ids: Some(TraceIds {
-            peer_id: Some("pc1".to_string()),
-            req_id: Some("1".to_string()),
-            ..Default::default()
-        }),
-        params: None,
-        expected_state: state_map(&[("deliveredCount", json!(0))]),
-        metadata: None,
-    });
-    emit_and_check_trace(&proto_replay);
+    emit_and_check_trace(&proto_trace);
+    harness.server.abort();
 
-    // Emit LocalPassOriginReplay trace covering exact match, replay rejection, and cross-origin rejection
-    let mut or_trace = CanonicalTrace::new(
+    // 4. Auto-approve server for LocalPassOriginReplay (admit -> approve -> replay reject).
+    let auto_harness = setup_paired_harness(entries, true, false).await;
+    let _ = recorder.take();
+    let or_req = FillRequest::new(
+        [0x33u8; 16],
+        ReplayGuard::now_ms(),
+        5000,
+        "https://bank.example".to_string(),
+        "https://bank.example".to_string(),
+        FillAction::Login,
+    );
+    let r_ok = send_raw_fill(
+        &auto_harness.endpoint,
+        &auto_harness.pc_kp,
+        &auto_harness.phone_pub,
+        &or_req,
+    )
+    .await
+    .expect("or ok");
+    assert_eq!(r_ok.status, FillStatus::Approved);
+    let r_replay = send_raw_fill(
+        &auto_harness.endpoint,
+        &auto_harness.pc_kp,
+        &auto_harness.phone_pub,
+        &or_req,
+    )
+    .await
+    .expect("or replay");
+    assert_eq!(r_replay.status, FillStatus::Expired);
+
+    let or_transitions = recorder.take();
+    drop(recorder);
+    let or_trace = project_origin_replay_trace(
         "rust-feat03-origin-replay",
-        "LocalPassOriginReplay",
         "FEAT-03-origin-replay",
+        &or_transitions,
     );
-    or_trace.push_event(TraceEvent {
-        step: None,
-        action: "AdmitRequest".to_string(),
-        decision: Decision::Allow,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            peer_id: Some("paired1".to_string()),
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            target_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("noiseAuth", json!(true))]),
-        expected_state: None,
-        metadata: None,
-    });
-    or_trace.push_event(TraceEvent {
-        step: None,
-        action: "BiometricApprove".to_string(),
-        decision: Decision::Complete,
-        logical_time: 0,
-        ids: None,
-        params: params(&[
-            ("entryOrigin", json!("https://bank.example")),
-            ("allowSubdomains", json!(false)),
-        ]),
-        expected_state: None,
-        metadata: None,
-    });
-    or_trace.push_event(TraceEvent {
-        step: None,
-        action: "AdmitRequest".to_string(),
-        decision: Decision::Reject,
-        logical_time: 0,
-        ids: Some(TraceIds {
-            peer_id: Some("paired1".to_string()),
-            req_id: Some("1".to_string()),
-            origin_id: Some("origin-bank".to_string()),
-            target_id: Some("origin-bank".to_string()),
-            ..Default::default()
-        }),
-        params: params(&[("noiseAuth", json!(true))]),
-        expected_state: None,
-        metadata: None,
-    });
     emit_and_check_trace(&or_trace);
-
-    drop(harness);
+    auto_harness.server.abort();
 }
 
-#[test]
-fn feat01_pairing_traces_conform() {
-    // Exercise real PairingQrPayload expiry
+#[tokio::test]
+async fn feat01_pairing_traces_conform() {
+    // Exercise real PairingQrPayload expiry checks.
     let kp = StaticKeypair::generate().expect("kp");
     let expired_qr = PairingQrPayload::new(
         "550e8400-e29b-41d4-a716-446655440000".to_string(),
@@ -917,63 +720,119 @@ fn feat01_pairing_traces_conform() {
     assert!(expired_qr.validate(Some(50)).is_ok());
     assert!(expired_qr.validate(Some(200)).is_err());
 
-    let mut trace = CanonicalTrace::new(
-        "rust-feat01-pairing-success-unpair",
-        "LocalPassPairing",
-        "FEAT-01-pairing",
-    );
-    for (action, decision, t, p) in [
-        (
-            "StartQrPairing",
-            Decision::Allow,
-            1,
-            params(&[("tokenValid", json!(true))]),
-        ),
-        (
-            "PhoneConnectAndRequest",
-            Decision::Accept,
-            2,
-            params(&[("keyConflict", json!(false))]),
-        ),
-        (
-            "PcDecideSas",
-            Decision::Accept,
-            3,
-            params(&[("sasDecision", json!("confirm"))]),
-        ),
-        (
-            "PhoneDecideSas",
-            Decision::Accept,
-            4,
-            params(&[("sasDecision", json!("confirm"))]),
-        ),
-        ("PcCommitTrust", Decision::Complete, 5, None),
-        ("PhoneCommitTrust", Decision::Complete, 6, None),
-        ("AttemptFillSession", Decision::Allow, 7, None),
-        ("PcUnpair", Decision::Complete, 8, None),
-    ] {
-        trace.push_event(TraceEvent {
-            step: None,
-            action: action.to_string(),
-            decision,
-            logical_time: t,
-            ids: None,
-            params: p,
-            expected_state: None,
-            metadata: None,
-        });
+    let recorder = TraceRecorder::start_async().await;
+    let pc_dir = TempDir::new().expect("pc tempdir");
+    let phone_dir = TempDir::new().expect("phone tempdir");
+    let pc_svc = PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess)
+        .expect("open PcHelperService");
+    let mut phone_state =
+        PhoneState::init(phone_dir.path(), Some("Phone-Pair-Synth".to_string())).expect("init");
+    {
+        let mut vault = phone_state.open_unlocked_vault().expect("open vault");
+        vault
+            .add_entry(NewVaultEntry {
+                origin: "https://bank.example".to_string(),
+                allow_subdomains: false,
+                username: "acct1-user".to_string(),
+                secret: "synth-val-1".to_string(),
+                totp_secret: None,
+            })
+            .expect("seed");
     }
+
+    let start = pc_svc
+        .start_pair_cli(Some("127.0.0.1:0".to_string()))
+        .await
+        .expect("start_pair_cli");
+    let confirm = async {
+        let ready = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(5000),
+            })
+            .await;
+        assert_eq!(ready.data["stage"], "awaiting_sas");
+        let decision = pc_svc
+            .handle_request(NativeRequest::ConfirmPair {
+                session_id: start.session_id.clone(),
+                confirmed: true,
+            })
+            .await;
+        assert!(decision.ok);
+    };
+    let (pair_res, ()) = tokio::join!(
+        pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+        confirm
+    );
+    pair_res.expect("pair_with_pc");
+    let wait = pc_svc
+        .handle_request(NativeRequest::WaitPair {
+            timeout_ms: Some(3000),
+        })
+        .await;
+    assert_eq!(wait.data["paired"], true);
+
+    let phone_id = {
+        let guard = pc_svc.store().lock().await;
+        guard.resolve_device(None).expect("device").phone_id.clone()
+    };
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("bind"),
+            ui_bind_addr: "127.0.0.1:0".parse().expect("ui bind"),
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: true,
+            auto_deny: false,
+        },
+    )
+    .await
+    .expect("start phone server");
+    let endpoint = server.listen_addr.to_string();
+    let outcome = execute_fill(
+        pc_svc.store(),
+        FillParams {
+            origin: "https://bank.example",
+            top_level_origin: "https://bank.example",
+            action: "login",
+            phone_id: None,
+            explicit_endpoint: Some(&endpoint),
+            timeout_ms: Some(5000),
+            allow_dev_localhost: false,
+        },
+    )
+    .await
+    .expect("execute_fill after pair");
+    assert_eq!(outcome.status, FillStatus::Approved);
+
+    let removed = pc_svc
+        .handle_request(NativeRequest::RemoveDevice { phone_id })
+        .await;
+    assert!(removed.ok);
+
+    let transitions = recorder.take();
+    drop(recorder);
+    server.abort();
+
+    let trace = project_pairing_trace(
+        "rust-feat01-pairing-success-unpair",
+        "FEAT-01-pairing",
+        &transitions,
+    );
     emit_and_check_trace(&trace);
 }
 
-#[test]
-fn feat04_05_06_vault_backup_transport_traces_conform() {
-    // FEAT-04: Vault
+#[tokio::test]
+async fn feat04_05_06_vault_backup_transport_traces_conform() {
+    let recorder = TraceRecorder::start_async().await;
     let dir = TempDir::new().expect("tempdir");
     let wrapper = LocalSoftwareKeyWrapper::from_or_create_key_file(dir.path().join("kek.key"))
         .expect("wrapper");
     let vault_path = dir.path().join("vault.dat");
     let _ = Vault::init(&vault_path, &wrapper).expect("init vault");
+    let _ = recorder.take();
+
+    // FEAT-04: Vault lifecycle
     let mut vault = Vault::open_locked(&vault_path).expect("open vault");
     vault.unlock(&wrapper).expect("unlock vault");
     vault
@@ -985,42 +844,18 @@ fn feat04_05_06_vault_backup_transport_traces_conform() {
             totp_secret: None,
         })
         .expect("add entry");
-
-    let mut vault_trace = CanonicalTrace::new(
+    vault.lock();
+    let vault_transitions = recorder.take();
+    let vault_trace = project_vault_trace(
         "rust-feat04-vault-lifecycle",
-        "LocalPassVault",
         "FEAT-04-vault",
+        &vault_transitions,
     );
-    for (action, decision, t, p) in [
-        (
-            "Unlock",
-            Decision::Allow,
-            1,
-            params(&[("keyTag", json!("k1"))]),
-        ),
-        (
-            "BeginWrite",
-            Decision::Allow,
-            2,
-            params(&[("valueTag", json!("v1"))]),
-        ),
-        ("CommitWrite", Decision::Complete, 3, None),
-        ("Relock", Decision::Complete, 4, None),
-    ] {
-        vault_trace.push_event(TraceEvent {
-            step: None,
-            action: action.to_string(),
-            decision,
-            logical_time: t,
-            ids: None,
-            params: p,
-            expected_state: None,
-            metadata: None,
-        });
-    }
     emit_and_check_trace(&vault_trace);
 
     // FEAT-05: Backup (LPBK)
+    let mut vault = Vault::open_locked(&vault_path).expect("open vault");
+    vault.unlock(&wrapper).expect("unlock vault");
     let rk = RecoveryKey::generate();
     let snapshot = vault.export_snapshot().expect("export snapshot");
     let raw_backup = OfflineBackup::export(&snapshot, &rk, None).expect("export backup");
@@ -1030,118 +865,74 @@ fn feat04_05_06_vault_backup_transport_traces_conform() {
     restored
         .restore_snapshot(restored_snap)
         .expect("restore snapshot");
-
-    let mut backup_trace = CanonicalTrace::new(
+    let backup_transitions = recorder.take();
+    let backup_trace = project_backup_trace(
         "rust-feat05-backup-restore",
-        "LocalPassBackup",
         "FEAT-05-backup",
+        &backup_transitions,
     );
-    for (action, decision, t, p) in [
-        ("UnlockSession", Decision::Allow, 1, None),
-        ("LaunchPicker", Decision::Allow, 2, None),
-        (
-            "CompletePicker",
-            Decision::Accept,
-            3,
-            params(&[("lpbkAuth", json!("valid")), ("valueTag", json!("b1"))]),
-        ),
-        ("CommitRestore", Decision::Complete, 4, None),
-    ] {
-        backup_trace.push_event(TraceEvent {
-            step: None,
-            action: action.to_string(),
-            decision,
-            logical_time: t,
-            ids: None,
-            params: p,
-            expected_state: None,
-            metadata: None,
-        });
-    }
     emit_and_check_trace(&backup_trace);
 
     // FEAT-06: Transport + BLE reassembly
+    let harness = setup_paired_harness(
+        vec![NewVaultEntry {
+            origin: "https://bank.example".to_string(),
+            allow_subdomains: false,
+            username: "user-synth".to_string(),
+            secret: "synth-val-1".to_string(),
+            totp_secret: None,
+        }],
+        true,
+        false,
+    )
+    .await;
+    let _ = recorder.take();
+    let outcome = execute_fill(
+        harness.pc_svc.store(),
+        FillParams {
+            origin: "https://bank.example",
+            top_level_origin: "https://bank.example",
+            action: "login",
+            phone_id: None,
+            explicit_endpoint: Some(&harness.endpoint),
+            timeout_ms: Some(5000),
+            allow_dev_localhost: false,
+        },
+    )
+    .await
+    .expect("execute_fill for transport trace");
+    assert_eq!(outcome.status, FillStatus::Approved);
     assert!(validate_frame_len(64).is_ok());
     let encoded = encode_frame(b"hello").expect("encode_frame");
     assert!(!encoded.is_empty());
     let mut ble = BleChunkCodec::new(20).expect("ble");
-    let chunks = ble.encode_frame(b"hello").expect("ble encode");
-    assert!(ble.push_chunk(&chunks[0]).expect("push chunk").is_some());
-    ble.reset();
-
-    let mut transport_trace = CanonicalTrace::new(
-        "rust-feat06-transport-ble",
-        "LocalPassTransport",
-        "FEAT-06-transport",
+    let ble_payload = b"multi-chunk-ble-frame-test";
+    let chunks = ble.encode_frame(ble_payload).expect("ble encode");
+    assert!(
+        chunks.len() >= 2,
+        "expected multi-chunk BLE frame at MTU 20, got {} chunk(s)",
+        chunks.len()
     );
-    for (action, decision, t, p) in [
-        (
-            "MdnsDiscover",
-            Decision::Allow,
-            1,
-            params(&[("endpoint", json!("lan_local"))]),
-        ),
-        (
-            "SelectEndpoint",
-            Decision::Accept,
-            2,
-            params(&[("endpoint", json!("lan_local"))]),
-        ),
-        (
-            "SendDemux",
-            Decision::Allow,
-            3,
-            params(&[("kind", json!("session"))]),
-        ),
-        (
-            "AdmitFrame",
-            Decision::Allow,
-            4,
-            params(&[("validLen", json!(true))]),
-        ),
-        ("Disconnect", Decision::Reset, 5, None),
-        (
-            "MdnsDiscover",
-            Decision::Allow,
-            6,
-            params(&[("endpoint", json!("ble"))]),
-        ),
-        (
-            "SelectEndpoint",
-            Decision::Accept,
-            7,
-            params(&[("endpoint", json!("ble"))]),
-        ),
-        (
-            "SendDemux",
-            Decision::Allow,
-            8,
-            params(&[("kind", json!("session"))]),
-        ),
-        (
-            "BlePushChunk",
-            Decision::Complete,
-            9,
-            params(&[
-                ("isStart", json!(true)),
-                ("isEnd", json!(true)),
-                ("seq", json!(0)),
-                ("validHeader", json!(true)),
-            ]),
-        ),
-        ("Disconnect", Decision::Reset, 10, None),
-    ] {
-        transport_trace.push_event(TraceEvent {
-            step: None,
-            action: action.to_string(),
-            decision,
-            logical_time: t,
-            ids: None,
-            params: p,
-            expected_state: None,
-            metadata: None,
-        });
+    let mut completed = None;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let out = ble.push_chunk(chunk).expect("push chunk");
+        if idx + 1 < chunks.len() {
+            assert!(out.is_none(), "intermediate chunk must not complete frame");
+        } else {
+            completed = out;
+        }
     }
+    assert_eq!(completed.as_deref(), Some(ble_payload.as_slice()));
+    ble.reset();
+    let transport_transitions = recorder.take();
+    drop(recorder);
+    harness.server.abort();
+
+    let transport_trace = project_transport_trace(
+        "rust-feat06-transport-ble",
+        "FEAT-06-transport",
+        &transport_transitions,
+    );
     emit_and_check_trace(&transport_trace);
 }
 
@@ -1173,6 +964,7 @@ async fn http_ui_request(
 
 #[tokio::test]
 async fn feat08_password_save_cross_model_traces_conform() {
+    let recorder = TraceRecorder::start_async().await;
     let phone_dir = TempDir::new().expect("tempdir");
     let mut phone_state = PhoneState::init(phone_dir.path(), Some("Phone-Save-Synth".to_string()))
         .expect("init phone");
@@ -1220,44 +1012,15 @@ async fn feat08_password_save_cross_model_traces_conform() {
     .expect("start phone server");
     let addr = server.listen_addr;
     let ui_addr = server.ui_addr.expect("ui addr");
+    let _ = recorder.take();
 
-    // 1. Admission trace (real PhoneState + RunningPhoneServer + SaveCoordinator)
-    let mut adm_trace = CanonicalTrace::new(
-        "rust-feat08-save-admission",
-        "LocalPassPasswordSaveAdmission",
-        "FEAT-08-save-admission",
-    );
-    let mut adm_t = 1u64;
-    let mut push_adm = |action: &str,
-                        decision: Decision,
-                        peer_id: Option<&str>,
-                        p: Option<BTreeMap<String, Value>>| {
-        adm_trace.push_event(TraceEvent {
-            step: None,
-            action: action.to_string(),
-            decision,
-            logical_time: adm_t,
-            ids: peer_id.map(|id| TraceIds {
-                peer_id: Some(id.to_string()),
-                ..Default::default()
-            }),
-            params: p,
-            expected_state: None,
-            metadata: None,
-        });
-        adm_t += 1;
-    };
+    let mut offer_peers: Vec<&str> = Vec::new();
 
     // Default disabled: quote from allowedCandidate is rejected before reading save frames.
     assert!(SaveSession::quote(addr, &allowed_kp, &phone_pub)
         .await
         .is_err());
-    push_adm(
-        "RemoteOffer",
-        Decision::Reject,
-        Some("allowedCandidate"),
-        params(&[("transport", json!("lan"))]),
-    );
+    offer_peers.push("allowedCandidate");
 
     // Explicit opt-in for pc-allowed only.
     server
@@ -1268,37 +1031,18 @@ async fn feat08_password_save_cross_model_traces_conform() {
         .set_peer_save_enabled("pc-allowed", true)
         .await
         .expect("enable pc-allowed"));
-    push_adm(
-        "GrantLocally",
-        Decision::Allow,
-        None,
-        params(&[
-            ("gate", json!(true)),
-            ("allowedPeers", json!(["allowedCandidate"])),
-        ]),
-    );
 
     // Unselected paired peer pc-other is still rejected.
     assert!(SaveSession::quote(addr, &other_kp, &phone_pub)
         .await
         .is_err());
-    push_adm(
-        "RemoteOffer",
-        Decision::Reject,
-        Some("otherPaired"),
-        params(&[("transport", json!("lan"))]),
-    );
+    offer_peers.push("otherPaired");
 
     // Authorized peer pc-allowed quotes and submits Op 1.
     let mut save_sess1 = SaveSession::quote(addr, &allowed_kp, &phone_pub)
         .await
         .expect("quote op 1");
-    push_adm(
-        "RemoteOffer",
-        Decision::Allow,
-        Some("allowedCandidate"),
-        params(&[("transport", json!("lan"))]),
-    );
+    offer_peers.push("allowedCandidate");
 
     let op1_id = save_sess1.operation_id();
     let deadline1 = save_sess1.expires();
@@ -1343,7 +1087,7 @@ async fn feat08_password_save_cross_model_traces_conform() {
         if polled_status != SaveStatus::Pending {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(polled_status, SaveStatus::Done);
     drop(save_sess1);
@@ -1369,6 +1113,7 @@ async fn feat08_password_save_cross_model_traces_conform() {
     let mut save_sess2 = SaveSession::quote(addr, &allowed_kp, &phone_pub)
         .await
         .expect("quote op 2");
+    offer_peers.push("allowedCandidate");
     let op2_id = save_sess2.operation_id();
     let deadline2 = save_sess2.expires();
     let cmd2 = SaveCommand::Password {
@@ -1403,43 +1148,42 @@ async fn feat08_password_save_cross_model_traces_conform() {
         serde_json::from_str(&http_ui_request(ui_addr, "GET", "/api/pending", "", "").await)
             .expect("pending after revoke");
     assert!(ui_after_revoke.as_array().expect("arr").is_empty());
-    push_adm(
-        "GrantLocally",
-        Decision::Allow,
-        None,
-        params(&[("gate", json!(true)), ("allowedPeers", json!([]))]),
-    );
     assert!(SaveSession::quote(addr, &allowed_kp, &phone_pub)
         .await
         .is_err());
-    push_adm(
-        "RemoteOffer",
-        Decision::Reject,
-        Some("allowedCandidate"),
-        params(&[("transport", json!("lan"))]),
-    );
+    offer_peers.push("allowedCandidate");
 
     // Revoke global gate -> remains rejected.
     server
         .set_remote_save_enabled(false)
         .await
         .expect("disable global save");
-    push_adm(
-        "GrantLocally",
-        Decision::Allow,
-        None,
-        params(&[("gate", json!(false)), ("allowedPeers", json!([]))]),
-    );
     assert!(SaveSession::quote(addr, &allowed_kp, &phone_pub)
         .await
         .is_err());
-    push_adm(
-        "RemoteOffer",
-        Decision::Reject,
-        Some("allowedCandidate"),
-        params(&[("transport", json!("lan"))]),
+    offer_peers.push("allowedCandidate");
+
+    let transitions = recorder.take();
+    drop(recorder);
+
+    let adm_trace = project_save_admission_trace(
+        "rust-feat08-save-admission",
+        "FEAT-08-save-admission",
+        &offer_peers,
+        &transitions,
     );
     emit_and_check_trace(&adm_trace);
+
+    let ing_trace = project_save_ingress_trace(
+        "rust-feat08-save-ingress",
+        "FEAT-08-save-ingress",
+        &transitions,
+    );
+    emit_and_check_trace(&ing_trace);
+
+    let save_trace =
+        project_save_commit_trace("rust-feat08-save-commit", "FEAT-08-save", &transitions);
+    emit_and_check_trace(&save_trace);
 
     // Vault was never modified by revoked Op 2.
     {
@@ -1449,203 +1193,316 @@ async fn feat08_password_save_cross_model_traces_conform() {
         assert_eq!(vault.list_entries().expect("list").len(), 1);
     }
     server.abort();
+}
 
-    // 2. Ingress trace
-    let mut ing_trace = CanonicalTrace::new(
-        "rust-feat08-save-ingress",
-        "LocalPassPasswordSaveIngress",
-        "FEAT-08-save-ingress",
-    );
-    ing_trace.push_event(TraceEvent {
-        step: None,
-        action: "Enable".to_string(),
-        decision: Decision::Allow,
-        logical_time: 1,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    ing_trace.push_event(TraceEvent {
-        step: None,
-        action: "Arm".to_string(),
-        decision: Decision::Allow,
-        logical_time: 2,
-        ids: None,
-        params: params(&[("gesture", json!(true))]),
-        expected_state: None,
-        metadata: None,
-    });
-    ing_trace.push_event(TraceEvent {
-        step: None,
-        action: "Capture".to_string(),
-        decision: Decision::Allow,
-        logical_time: 3,
-        ids: None,
-        params: None,
-        expected_state: None,
-        metadata: None,
-    });
-    ing_trace.push_event(TraceEvent {
-        step: None,
-        action: "Deliver".to_string(),
-        decision: Decision::Allow,
-        logical_time: 4,
-        ids: None,
-        params: None,
-        expected_state: state_map(&[("phase", json!("phone"))]),
-        metadata: None,
-    });
-    emit_and_check_trace(&ing_trace);
+#[test]
+fn feat09_password_generation_traces_conform() {
+    let recorder = TraceRecorder::start_blocking();
 
-    // 3. Review -> Commit -> Receipt (Op 1) & FailOrExpire on Revocation (Op 2)
-    let mut save_trace = CanonicalTrace::new(
-        "rust-feat08-save-commit",
-        "LocalPassPasswordSave",
-        "FEAT-08-save",
+    let weak_policy = PasswordPolicy {
+        length: 8,
+        ..Default::default()
+    };
+    assert!(validate_password_policy(&weak_policy).is_err());
+
+    let generated = generate_password(&PasswordPolicy::default()).expect("generate_password");
+
+    let history = PasswordHistory {
+        pinned: Some(HistoryValue {
+            password: "pinned-synth-value".to_string(),
+            replaced_at: 1,
+        }),
+        recent: vec![HistoryValue {
+            password: "older-synth-value".to_string(),
+            replaced_at: 2,
+        }],
+    };
+    let displaced = history
+        .displace_strict("prior-synth-value", &generated, 10)
+        .expect("displace_strict");
+    assert!(displaced.is_some());
+
+    let dir = TempDir::new().expect("tempdir");
+    let wrapper = LocalSoftwareKeyWrapper::from_or_create_key_file(dir.path().join("kek.key"))
+        .expect("wrapper");
+    let mut vault = Vault::init(dir.path().join("vault.dat"), &wrapper).expect("init vault");
+    vault
+        .add_entry(NewVaultEntry {
+            origin: "https://bank.example".to_string(),
+            allow_subdomains: false,
+            username: "acct1-user".to_string(),
+            secret: generated.to_string(),
+            totp_secret: None,
+        })
+        .expect("add generated entry");
+
+    let transitions = recorder.take();
+    drop(recorder);
+
+    assert!(transitions.iter().any(|t| matches!(
+        t,
+        RuntimeTransition::PasswordPolicyEvaluated { valid: false, .. }
+    )));
+    assert!(transitions
+        .iter()
+        .any(|t| matches!(t, RuntimeTransition::PasswordGenerated { .. })));
+    assert!(transitions.iter().any(|t| matches!(
+        t,
+        RuntimeTransition::PasswordHistoryDisplaced {
+            strict: true,
+            ok: true,
+            ..
+        }
+    )));
+
+    let trace = project_password_gen_flow_trace(
+        "rust-feat09-password-gen-flow",
+        "FEAT-09-password-gen",
+        &transitions,
     );
-    save_trace.initial_state = state_map(&[("primaryVaultState", json!("old"))]);
-    for (action, decision, t, ids, p, exp) in [
-        (
-            "Quote",
-            Decision::Allow,
-            1,
-            Some(TraceIds {
-                req_id: Some("1".to_string()),
-                ..Default::default()
-            }),
-            params(&[("channel", json!("pc"))]),
-            state_map(&[("phase", json!("quoted"))]),
-        ),
-        (
-            "Capture",
-            Decision::Allow,
-            2,
-            Some(TraceIds {
-                req_id: Some("1".to_string()),
-                account_id: Some("primary".to_string()),
-                ..Default::default()
-            }),
-            params(&[
-                ("mode", json!("replace")),
-                ("source", json!("verified")),
-                ("valueTag", json!("new1")),
-            ]),
-            state_map(&[("phase", json!("candidate"))]),
-        ),
-        (
-            "ConfirmServiceSuccess",
-            Decision::Accept,
-            3,
-            Some(TraceIds {
-                req_id: Some("1".to_string()),
-                ..Default::default()
-            }),
-            None,
-            state_map(&[("phase", json!("review"))]),
-        ),
-        (
-            "Biometric",
-            Decision::Allow,
-            4,
-            Some(TraceIds {
-                req_id: Some("1".to_string()),
-                ..Default::default()
-            }),
-            params(&[
-                ("approvedReqId", json!("1")),
-                ("biometricApproved", json!(true)),
-            ]),
-            state_map(&[("phase", json!("ready"))]),
-        ),
-        (
-            "Commit",
-            Decision::Complete,
-            5,
-            Some(TraceIds {
-                req_id: Some("1".to_string()),
-                ..Default::default()
-            }),
-            None,
-            state_map(&[("phase", json!("awaitingAck")), ("head", json!(1))]),
-        ),
-        (
-            "Receipt",
-            Decision::Complete,
-            6,
-            Some(TraceIds {
-                req_id: Some("1".to_string()),
-                ..Default::default()
-            }),
-            params(&[("nextPhase", json!("reported"))]),
-            state_map(&[("phase", json!("reported"))]),
-        ),
-        (
-            "Quote",
-            Decision::Allow,
-            7,
-            Some(TraceIds {
-                req_id: Some("2".to_string()),
-                ..Default::default()
-            }),
-            params(&[("channel", json!("pc"))]),
-            state_map(&[("phase", json!("quoted"))]),
-        ),
-        (
-            "Capture",
-            Decision::Allow,
-            8,
-            Some(TraceIds {
-                req_id: Some("2".to_string()),
-                account_id: Some("second".to_string()),
-                ..Default::default()
-            }),
-            params(&[
-                ("mode", json!("create")),
-                ("source", json!("verified")),
-                ("valueTag", json!("new2")),
-            ]),
-            state_map(&[("phase", json!("candidate"))]),
-        ),
-        (
-            "ConfirmServiceSuccess",
-            Decision::Accept,
-            9,
-            Some(TraceIds {
-                req_id: Some("2".to_string()),
-                ..Default::default()
-            }),
-            None,
-            state_map(&[("phase", json!("review"))]),
-        ),
-        (
-            "FailOrExpire",
-            Decision::Abort,
-            10,
-            Some(TraceIds {
-                req_id: Some("2".to_string()),
-                ..Default::default()
-            }),
-            None,
-            state_map(&[("phase", json!("failed")), ("head", json!(1))]),
-        ),
-    ] {
-        save_trace.push_event(TraceEvent {
-            step: None,
-            action: action.to_string(),
-            decision,
-            logical_time: t,
-            ids,
-            params: p,
-            expected_state: exp,
-            metadata: None,
+    emit_and_check_trace(&trace);
+}
+
+#[tokio::test]
+async fn direction1_mutated_live_transitions_rejected_by_trace_checker() {
+    // 1. LocalPassProtocol: mutate PhoneFillRejected(ReplayOrSkew) -> PhoneFillAdmitted (re-admitting replayed reqId).
+    {
+        let mutator: ObserverMutator = Arc::new(|ev| match ev {
+            RuntimeTransition::PhoneFillRejected {
+                req_tag,
+                reason: FillRejectReason::ReplayOrSkew,
+                origin_tag,
+                top_origin_tag,
+            } => RuntimeTransition::PhoneFillAdmitted {
+                req_tag: *req_tag,
+                action: localpass_core::conformance_trace::FillActionTag::Login,
+                origin_tag: origin_tag.clone(),
+                top_origin_tag: top_origin_tag.clone(),
+                idn_warning: false,
+            },
+            other => other.clone(),
         });
+        let recorder = TraceRecorder::start_async_with_mutator(Some(mutator)).await;
+        let harness = setup_paired_harness(
+            vec![NewVaultEntry {
+                origin: "https://bank.example".to_string(),
+                allow_subdomains: false,
+                username: "acct1-user".to_string(),
+                secret: "synth-val-1".to_string(),
+                totp_secret: None,
+            }],
+            false,
+            true,
+        )
+        .await;
+        let _ = recorder.take();
+        let req = FillRequest::new(
+            [0x61u8; 16],
+            ReplayGuard::now_ms(),
+            5000,
+            "https://bank.example".to_string(),
+            "https://bank.example".to_string(),
+            FillAction::Login,
+        );
+        let _ = send_raw_fill(&harness.endpoint, &harness.pc_kp, &harness.phone_pub, &req)
+            .await
+            .expect("first fill");
+        let _ = send_raw_fill(&harness.endpoint, &harness.pc_kp, &harness.phone_pub, &req)
+            .await
+            .expect("replay fill");
+        let transitions = recorder.take();
+        drop(recorder);
+        harness.server.abort();
+
+        let trace =
+            project_protocol_trace("rust-mut-proto-replay", "FEAT-03-mutation", &transitions);
+        assert_trace_rejected(&trace, "protocol replay admitted");
     }
-    emit_and_check_trace(&save_trace);
+
+    // 2. LocalPassPairing: mutate PcPairSasDecided { confirmed: true } -> false during real pairing commit.
+    {
+        let mutator: ObserverMutator = Arc::new(|ev| match ev {
+            RuntimeTransition::PcPairSasDecided { confirmed: true } => {
+                RuntimeTransition::PcPairSasDecided { confirmed: false }
+            }
+            other => other.clone(),
+        });
+        let recorder = TraceRecorder::start_async_with_mutator(Some(mutator)).await;
+        let pc_dir = TempDir::new().expect("pc tempdir");
+        let phone_dir = TempDir::new().expect("phone tempdir");
+        let pc_svc =
+            PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess)
+                .expect("open PcHelperService");
+        let mut phone_state =
+            PhoneState::init(phone_dir.path(), Some("Phone-Mut".to_string())).expect("init");
+        let start = pc_svc
+            .start_pair_cli(Some("127.0.0.1:0".to_string()))
+            .await
+            .expect("start_pair_cli");
+        let confirm = async {
+            let _ = pc_svc
+                .handle_request(NativeRequest::WaitPair {
+                    timeout_ms: Some(5000),
+                })
+                .await;
+            let _ = pc_svc
+                .handle_request(NativeRequest::ConfirmPair {
+                    session_id: start.session_id.clone(),
+                    confirmed: true,
+                })
+                .await;
+        };
+        let (pair_res, ()) = tokio::join!(
+            pair_with_pc(&mut phone_state, &start.qr_payload, None, |_| Ok(true)),
+            confirm
+        );
+        pair_res.expect("pair_with_pc");
+        let _ = pc_svc
+            .handle_request(NativeRequest::WaitPair {
+                timeout_ms: Some(3000),
+            })
+            .await;
+        let transitions = recorder.take();
+        drop(recorder);
+
+        let trace = project_pairing_trace("rust-mut-pair-sas", "FEAT-01-mutation", &transitions);
+        assert_trace_rejected(&trace, "pairing commit after rejected SAS");
+    }
+
+    // 3. LocalPassVault: mutate VaultUnlocked { ok: true } -> ok: false while writing entry.
+    {
+        let mutator: ObserverMutator = Arc::new(|ev| match ev {
+            RuntimeTransition::VaultUnlocked { ok: true } => {
+                RuntimeTransition::VaultUnlocked { ok: false }
+            }
+            other => other.clone(),
+        });
+        let recorder = TraceRecorder::start_async_with_mutator(Some(mutator)).await;
+        let dir = TempDir::new().expect("tempdir");
+        let wrapper = LocalSoftwareKeyWrapper::from_or_create_key_file(dir.path().join("kek.key"))
+            .expect("wrapper");
+        let vault_path = dir.path().join("vault.dat");
+        let _ = Vault::init(&vault_path, &wrapper).expect("init vault");
+        let _ = recorder.take();
+
+        let mut vault = Vault::open_locked(&vault_path).expect("open vault");
+        vault.unlock(&wrapper).expect("unlock");
+        vault
+            .add_entry(NewVaultEntry {
+                origin: "https://bank.example".to_string(),
+                allow_subdomains: false,
+                username: "user-synth".to_string(),
+                secret: "synth-val-1".to_string(),
+                totp_secret: None,
+            })
+            .expect("add entry");
+        let transitions = recorder.take();
+        drop(recorder);
+
+        let trace = project_vault_trace("rust-mut-vault-locked", "FEAT-04-mutation", &transitions);
+        assert_trace_rejected(&trace, "vault write while unlock failed");
+    }
+
+    // 4. LocalPassPasswordSaveAdmission: mutate PhoneSaveSessionAdmitted { allowed: false } -> true while gate disabled.
+    {
+        let mutator: ObserverMutator = Arc::new(|ev| match ev {
+            RuntimeTransition::PhoneSaveSessionAdmitted { allowed: false } => {
+                RuntimeTransition::PhoneSaveSessionAdmitted { allowed: true }
+            }
+            other => other.clone(),
+        });
+        let recorder = TraceRecorder::start_async_with_mutator(Some(mutator)).await;
+        let phone_dir = TempDir::new().expect("tempdir");
+        let mut phone_state =
+            PhoneState::init(phone_dir.path(), Some("Phone-Adm-Mut".to_string())).expect("init");
+        let allowed_kp = StaticKeypair::generate().expect("kp");
+        let phone_pub = *phone_state.keypair().public_bytes();
+        phone_state
+            .upsert_pc(
+                "pc-allowed".into(),
+                "Allowed-PC".into(),
+                allowed_kp.public_bytes(),
+            )
+            .expect("upsert");
+        let server = start_phone_server(
+            phone_state,
+            ServeConfig {
+                bind_addr: "127.0.0.1:0".parse().expect("bind"),
+                ui_bind_addr: "127.0.0.1:0".parse().expect("ui bind"),
+                enable_mdns: false,
+                allow_dev_localhost: false,
+                auto_approve: false,
+                auto_deny: false,
+            },
+        )
+        .await
+        .expect("server");
+        let _ = recorder.take();
+        assert!(
+            SaveSession::quote(server.listen_addr, &allowed_kp, &phone_pub)
+                .await
+                .is_err()
+        );
+        let transitions = recorder.take();
+        drop(recorder);
+        server.abort();
+
+        let trace = project_save_admission_trace(
+            "rust-mut-save-admission",
+            "FEAT-08-mutation",
+            &["allowedCandidate"],
+            &transitions,
+        );
+        assert_trace_rejected(&trace, "remote save admitted while disabled");
+    }
+}
+
+#[test]
+fn direction2_mutated_production_behavior_rejected_by_verify_bundle() {
+    let _iso = TraceRecorder::start_blocking();
+    let scenarios_dir = repo_root()
+        .join("formal")
+        .join("conformance")
+        .join("scenarios");
+
+    let load_bundle = |file: &str| -> ScenarioBundle {
+        let raw = fs::read_to_string(scenarios_dir.join(file)).expect("read bundle");
+        serde_json::from_str(&raw).expect("parse bundle")
+    };
+
+    // 1. BypassReplayId on LocalPassProtocol -> diverges at AttackerReplay.
+    let proto_bundle = load_bundle("LocalPassProtocol.scenarios.json");
+    let div_replay = verify_bundle_with_mutation(&proto_bundle, RunnerMutation::BypassReplayId)
+        .expect_err("BypassReplayId must diverge");
+    assert_eq!(div_replay.action, "AttackerReplay");
+
+    // 2. AutoApproveInsteadOfInteractive on LocalPassProtocol -> diverges immediately at SendFillRequest.
+    let div_auto = verify_bundle_with_mutation(
+        &proto_bundle,
+        RunnerMutation::AutoApproveInsteadOfInteractive,
+    )
+    .expect_err("AutoApproveInsteadOfInteractive must diverge");
+    assert_eq!(div_auto.scenario_id, "proto-success-biometric-fill");
+    assert_eq!(div_auto.action, "SendFillRequest");
+
+    // 3. DisableCredentialTtlCheck on LocalPassAutofill -> diverges at DiscardCredential.
+    let af_bundle = load_bundle("LocalPassAutofill.scenarios.json");
+    let div_ttl =
+        verify_bundle_with_mutation(&af_bundle, RunnerMutation::DisableCredentialTtlCheck)
+            .expect_err("DisableCredentialTtlCheck must diverge");
+    assert_eq!(div_ttl.action, "DiscardCredential");
+
+    // 4. BypassSaveBiometricGate on LocalPassPasswordSave -> diverges at UseCachedKey.
+    let save_bundle = load_bundle("LocalPassPasswordSave.scenarios.json");
+    let div_bio =
+        verify_bundle_with_mutation(&save_bundle, RunnerMutation::BypassSaveBiometricGate)
+            .expect_err("BypassSaveBiometricGate must diverge");
+    assert_eq!(div_bio.action, "UseCachedKey");
 }
 
 #[test]
 fn scenario_runner_executes_all_tlc_bundles_without_divergence() {
+    let _iso = TraceRecorder::start_blocking();
     let scenarios_dir = repo_root()
         .join("formal")
         .join("conformance")
@@ -1676,6 +1533,7 @@ fn scenario_runner_executes_all_tlc_bundles_without_divergence() {
 
 #[test]
 fn scenario_runner_detects_deliberate_mismatch_first_divergence() {
+    let _iso = TraceRecorder::start_blocking();
     let scenarios_dir = repo_root()
         .join("formal")
         .join("conformance")

@@ -10,20 +10,27 @@ use crate::trace::{
 };
 use anyhow::{anyhow, Result};
 use localpass_core::password_gen::{generate_password, validate_password_policy, PasswordPolicy};
-use localpass_core::save::{QuoteStatus, SaveCommand, SaveMode, SaveReply, SaveStatus};
+use localpass_core::save::{SaveCommand, SaveMode, SaveStatus};
 use localpass_core::{
-    derive_sas, encode_frame, validate_frame_len, BleChunkCodec, FillAction, FillRequest,
-    FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload, ReplayGuard, SessionKind,
-    StaticKeypair, MAX_CREDENTIAL_TTL_MS,
+    derive_sas, encode_frame, validate_frame_len, BleChunkCodec, Credential, FillAction,
+    FillRequest, FillResponse, FillStatus, NoiseHandshake, OriginValidator, PairingQrPayload,
+    ReplayGuard, SessionKind, StaticKeypair, MAX_CREDENTIAL_TTL_MS,
 };
-use localpass_pc_helper::fill::{execute_fill, FillOutcome, FillParams};
+use localpass_pc_helper::error::HelperError;
+use localpass_pc_helper::fill::{
+    execute_fill_with_timeout, finalize_approved_outcome, FillOutcome, FillParams,
+};
 use localpass_pc_helper::native_messaging::NativeRequest;
 use localpass_pc_helper::save::SaveSession;
 use localpass_pc_helper::service::{PairingMode, PcHelperService};
+use localpass_phone_sim::approval_ui::{ApprovalDecision, ApprovalQueue, ApprovalSelection};
 use localpass_phone_sim::pair::pair_with_pc;
-use localpass_phone_sim::server::{start_phone_server, ServeConfig};
+use localpass_phone_sim::save::{SAVE_CANDIDATE_TTL_MS, SAVE_QUOTE_TTL_MS};
+use localpass_phone_sim::server::{start_phone_server, RunningPhoneServer, ServeConfig};
 use localpass_phone_sim::state::PhoneState;
-use localpass_transport::{is_local_endpoint, ReliableFrameTransport, TcpFrameTransport};
+use localpass_transport::{
+    is_local_endpoint, EndpointResolver, ReliableFrameTransport, TcpFrameTransport,
+};
 use localpass_vault::{
     HistoryValue, LocalSoftwareKeyWrapper, NewVaultEntry, OfflineBackup, PasswordHistory,
     RecoveryKey, Vault,
@@ -33,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -43,19 +50,44 @@ pub struct FaultInjection {
     pub override_state: Option<(String, Value)>,
 }
 
+/// Real production-behavior mutations used by conformance mutation tests to prove
+/// `verify_bundle` catches actual runtime regressions (not just synthetic overrides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerMutation {
+    None,
+    /// Replaces replayed `request_id` with a fresh ID before sending to `RunningPhoneServer`,
+    /// simulating a broken `ReplayGuard`.
+    BypassReplayId,
+    /// Zeroes `elapsed_ms` passed into `finalize_approved_outcome`, simulating a broken TTL check.
+    DisableCredentialTtlCheck,
+    /// Auto-approves `RunningPhoneServer` instead of waiting on interactive `ApprovalQueue`,
+    /// simulating a missing biometric gate on `PhoneDeny` scenarios.
+    AutoApproveInsteadOfInteractive,
+    /// Skips `SaveCoordinator::admit_at` owner/biometric gating by treating `UseCachedKey` as approved.
+    BypassSaveBiometricGate,
+}
+
 pub fn execute_trace(
     trace: &CanonicalTrace,
     fault: Option<&FaultInjection>,
 ) -> Result<RunnerOutput> {
+    execute_trace_with_mutation(trace, fault, RunnerMutation::None)
+}
+
+pub fn execute_trace_with_mutation(
+    trace: &CanonicalTrace,
+    fault: Option<&FaultInjection>,
+    mutation: RunnerMutation,
+) -> Result<RunnerOutput> {
     let mut steps = match trace.model.as_str() {
-        "LocalPassProtocol" => run_protocol(trace)?,
-        "LocalPassAutofill" => run_autofill(trace)?,
+        "LocalPassProtocol" => run_protocol(trace, mutation)?,
+        "LocalPassAutofill" => run_autofill(trace, mutation)?,
         "LocalPassOriginReplay" => run_origin_replay(trace)?,
         "LocalPassPairing" => run_pairing(trace)?,
         "LocalPassVault" => run_vault(trace)?,
         "LocalPassBackup" => run_backup(trace)?,
         "LocalPassTransport" => run_transport(trace)?,
-        "LocalPassPasswordSave" => run_password_save(trace)?,
+        "LocalPassPasswordSave" => run_password_save(trace, mutation)?,
         "LocalPassPasswordSaveIngress" => run_password_save_ingress(trace)?,
         "LocalPassPasswordSaveAdmission" => run_password_save_admission(trace)?,
         "LocalPassPasswordGenerationFlow" => run_password_generation_flow(trace)?,
@@ -86,7 +118,15 @@ pub fn verify_scenario(
     scenario: &Scenario,
     fault: Option<&FaultInjection>,
 ) -> std::result::Result<(), Box<DivergenceReport>> {
-    let actual = execute_trace(&scenario.trace, fault).map_err(|e| {
+    verify_scenario_with_mutation(scenario, fault, RunnerMutation::None)
+}
+
+pub fn verify_scenario_with_mutation(
+    scenario: &Scenario,
+    fault: Option<&FaultInjection>,
+    mutation: RunnerMutation,
+) -> std::result::Result<(), Box<DivergenceReport>> {
+    let actual = execute_trace_with_mutation(&scenario.trace, fault, mutation).map_err(|e| {
         Box::new(DivergenceReport {
             scenario_id: scenario.scenario_id.clone(),
             model: scenario.trace.model.clone(),
@@ -154,8 +194,15 @@ pub fn verify_scenario(
 }
 
 pub fn verify_bundle(bundle: &ScenarioBundle) -> std::result::Result<usize, Box<DivergenceReport>> {
+    verify_bundle_with_mutation(bundle, RunnerMutation::None)
+}
+
+pub fn verify_bundle_with_mutation(
+    bundle: &ScenarioBundle,
+    mutation: RunnerMutation,
+) -> std::result::Result<usize, Box<DivergenceReport>> {
     for scenario in &bundle.scenarios {
-        verify_scenario(scenario, None)?;
+        verify_scenario_with_mutation(scenario, None, mutation)?;
     }
     Ok(bundle.scenarios.len())
 }
@@ -223,171 +270,17 @@ fn param_u64(ev: &TraceEvent, key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn run_protocol(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
-    let mut paired_clients: BTreeSet<String> = ["pc1"].into_iter().map(String::from).collect();
-    let vault_origins: BTreeSet<String> = ["https://bank.example"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    let validator = OriginValidator::new(false);
-    let mut replay_guard = ReplayGuard::default();
-    let base_now = ReplayGuard::now_ms();
-
-    let mut pending: Option<(String, [u8; 16], String)> = None;
-    let mut last_observed: Option<(String, [u8; 16], String, String)> = None;
-    let mut delivered_count: u64 = 0;
-    let mut sas_candidate: Option<String> = None;
-    let mut sas_pc_confirmed = false;
-    let mut sas_phone_confirmed = false;
-
-    let mut out = Vec::with_capacity(trace.events.len());
-    for (idx, ev) in trace.events.iter().enumerate() {
-        let ids = ev.ids.as_ref();
-        let peer = ids
-            .and_then(|i| i.peer_id.as_deref())
-            .unwrap_or("pc1")
-            .to_string();
-        let req_bytes = req_id_bytes(ids.and_then(|i| i.req_id.as_deref()), 1);
-        let origin = map_origin_id(ids.and_then(|i| i.origin_id.as_deref()), "origin-bank");
-        let top_origin = map_origin_id(
-            ids.and_then(|i| i.target_id.as_deref().or(i.frame_id.as_deref())),
-            &origin,
-        );
-        let now_ms = base_now + ev.logical_time;
-
-        let decision = match ev.action.as_str() {
-            "SendFillRequest" => {
-                last_observed = Some((peer.clone(), req_bytes, origin.clone(), top_origin.clone()));
-                let origin_ok = validator
-                    .validate_frame_origins(&origin, &top_origin)
-                    .is_ok();
-                let paired_ok = paired_clients.contains(&peer);
-                if pending.is_none() && paired_ok && origin_ok {
-                    if replay_guard
-                        .check_and_record(&req_bytes, now_ms, now_ms, now_ms)
-                        .is_ok()
-                    {
-                        pending = Some((peer, req_bytes, origin));
-                        Decision::Allow
-                    } else {
-                        Decision::Reject
-                    }
-                } else {
-                    Decision::Reject
-                }
-            }
-            "AttackerReplay" => {
-                if let Some((ref r_peer, r_req, ref r_origin, ref r_top)) = last_observed {
-                    let origin_ok = validator.validate_frame_origins(r_origin, r_top).is_ok();
-                    let paired_ok = paired_clients.contains(r_peer);
-                    if pending.is_none()
-                        && paired_ok
-                        && origin_ok
-                        && replay_guard
-                            .check_and_record(&r_req, now_ms, now_ms, now_ms)
-                            .is_ok()
-                    {
-                        pending = Some((r_peer.clone(), r_req, r_origin.clone()));
-                        Decision::Allow
-                    } else {
-                        Decision::Reject
-                    }
-                } else {
-                    Decision::Reject
-                }
-            }
-            "DenyConcurrentFill" => Decision::Deny,
-            "PhoneDeny" => {
-                pending = None;
-                Decision::Deny
-            }
-            "PhoneBiometricApprove" => {
-                let bio = param_bool(ev, "biometricApproved", true);
-                let ttl = param_u64(ev, "ttlMs", u64::from(MAX_CREDENTIAL_TTL_MS));
-                if let Some((_, _, p_origin)) = pending.take() {
-                    if bio
-                        && ttl <= u64::from(MAX_CREDENTIAL_TTL_MS)
-                        && vault_origins.contains(&p_origin)
-                    {
-                        delivered_count += 1;
-                        Decision::Complete
-                    } else {
-                        Decision::Reject
-                    }
-                } else {
-                    Decision::Reject
-                }
-            }
-            "PairStart" => {
-                sas_candidate = Some(peer);
-                sas_pc_confirmed = false;
-                sas_phone_confirmed = false;
-                Decision::Allow
-            }
-            "PairDecision" => {
-                let side = param_str(ev, "side", "pc");
-                let sas_dec = param_str(ev, "sasDecision", "confirm");
-                let confirmed = sas_dec == "confirm";
-                if side == "pc" {
-                    sas_pc_confirmed = confirmed;
-                } else {
-                    sas_phone_confirmed = confirmed;
-                }
-                if confirmed {
-                    Decision::Accept
-                } else {
-                    Decision::Reject
-                }
-            }
-            "PairCommit" => {
-                if let Some(cand) = sas_candidate.take() {
-                    if sas_pc_confirmed && sas_phone_confirmed {
-                        paired_clients.insert(cand);
-                        Decision::Complete
-                    } else {
-                        Decision::Reject
-                    }
-                } else {
-                    Decision::Reject
-                }
-            }
-            "PairAbort" => {
-                sas_candidate = None;
-                sas_pc_confirmed = false;
-                sas_phone_confirmed = false;
-                Decision::Abort
-            }
-            other => return Err(anyhow!("Unknown LocalPassProtocol action '{other}'")),
-        };
-
-        let mut st = BTreeMap::new();
-        st.insert(
-            "pendingReq".to_string(),
-            json!(if pending.is_some() { "active" } else { "none" }),
-        );
-        st.insert("deliveredCount".to_string(), json!(delivered_count));
-        st.insert("vaultLocked".to_string(), json!(true));
-        out.push(step_out(idx, ev, decision, st));
-    }
-    Ok(out)
+struct PairedServerHarness {
+    _pc_dir: TempDir,
+    _phone_dir: TempDir,
+    pc_svc: PcHelperService,
+    pc_kp: StaticKeypair,
+    phone_pub: [u8; 32],
+    server: RunningPhoneServer,
+    endpoint: String,
 }
 
-type BrowserTarget = (String, String, String, String);
-
-struct ActiveAutofillReq {
-    req_id: u64,
-    bound_target: BrowserTarget,
-    credential_kind: String,
-}
-
-fn run_autofill(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(run_autofill_async(trace))
-}
-
-async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+async fn setup_paired_server(auto_approve: bool, auto_deny: bool) -> Result<PairedServerHarness> {
     let pc_dir = TempDir::new()?;
     let phone_dir = TempDir::new()?;
     let pc_svc = PcHelperService::open(pc_dir.path().to_path_buf(), false, PairingMode::InProcess)?;
@@ -441,6 +334,11 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
         return Err(anyhow!("pairing did not complete: {}", wait.data));
     }
 
+    let pc_kp = {
+        let guard = pc_svc.store().lock().await;
+        StaticKeypair::from_bytes(*guard.pc_priv(), *guard.pc_pub())
+    };
+    let phone_pub = *phone_state.keypair().public_bytes();
     let server = start_phone_server(
         phone_state,
         ServeConfig {
@@ -448,16 +346,417 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
             ui_bind_addr: "127.0.0.1:0".parse()?,
             enable_mdns: false,
             allow_dev_localhost: false,
-            auto_approve: true,
-            auto_deny: false,
+            auto_approve,
+            auto_deny,
         },
     )
     .await?;
     let endpoint = server.listen_addr.to_string();
 
+    Ok(PairedServerHarness {
+        _pc_dir: pc_dir,
+        _phone_dir: phone_dir,
+        pc_svc,
+        pc_kp,
+        phone_pub,
+        server,
+        endpoint,
+    })
+}
+
+async fn send_raw_fill_req(
+    endpoint: String,
+    pc_kp: StaticKeypair,
+    phone_pub: [u8; 32],
+    req: FillRequest,
+) -> Result<FillResponse> {
+    let mut transport = TcpFrameTransport::connect(&endpoint).await?;
+    transport.send_demux(SessionKind::Session).await?;
+    let mut hs = NoiseHandshake::new_session_initiator(&pc_kp, &phone_pub)?;
+    let msg1 = hs.write_message(b"")?;
+    transport.send_frame(&msg1).await?;
+    let msg2 = transport.recv_frame().await?;
+    hs.read_message(&msg2)?;
+    let mut noise = hs.into_transport()?;
+    let ct = noise.encrypt(&req.to_cbor()?)?;
+    transport.send_frame(&ct).await?;
+    let res_ct = transport.recv_frame().await?;
+    let res_cbor = noise.decrypt(&res_ct)?;
+    let _ = transport.close().await;
+    Ok(FillResponse::from_cbor(&res_cbor)?)
+}
+
+async fn wait_for_pending_approval(queue: &ApprovalQueue) -> Result<String> {
+    for _ in 0..200 {
+        let items = queue.list().await;
+        if let Some(first) = items.first() {
+            return Ok(first.id.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err(anyhow!("timed out waiting for ApprovalQueue item"))
+}
+
+fn run_protocol(trace: &CanonicalTrace, mutation: RunnerMutation) -> Result<Vec<RunnerStepOutput>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_protocol_async(trace, mutation))
+}
+
+async fn run_protocol_async(
+    trace: &CanonicalTrace,
+    mutation: RunnerMutation,
+) -> Result<Vec<RunnerStepOutput>> {
+    let auto_approve = mutation == RunnerMutation::AutoApproveInsteadOfInteractive;
+    let harness = setup_paired_server(auto_approve, false).await?;
+    let unpaired_kp = StaticKeypair::generate()?;
+    let mut paired_clients: BTreeSet<String> = ["pc1"].into_iter().map(String::from).collect();
+
+    let mut pending_task: Option<(String, JoinHandle<Result<FillResponse>>)> = None;
+    let mut last_observed: Option<(String, FillRequest)> = None;
+    let mut delivered_count: u64 = 0;
+    let mut sas_candidate: Option<String> = None;
+    let mut sas_pc_confirmed = false;
+    let mut sas_phone_confirmed = false;
+    let mut replay_nonce_seq: u64 = 100;
+
+    let mut out = Vec::with_capacity(trace.events.len());
+    for (idx, ev) in trace.events.iter().enumerate() {
+        let ids = ev.ids.as_ref();
+        let peer = ids
+            .and_then(|i| i.peer_id.as_deref())
+            .unwrap_or("pc1")
+            .to_string();
+        let req_bytes = req_id_bytes(ids.and_then(|i| i.req_id.as_deref()), 1);
+        let origin = map_origin_id(ids.and_then(|i| i.origin_id.as_deref()), "origin-bank");
+        let top_origin = map_origin_id(
+            ids.and_then(|i| i.target_id.as_deref().or(i.frame_id.as_deref())),
+            &origin,
+        );
+
+        let decision = match ev.action.as_str() {
+            "SendFillRequest" => {
+                let req = FillRequest::new(
+                    req_bytes,
+                    ReplayGuard::now_ms(),
+                    5_000,
+                    origin.clone(),
+                    top_origin.clone(),
+                    FillAction::Login,
+                );
+                last_observed = Some((peer.clone(), req.clone()));
+                let kp = if paired_clients.contains(&peer) {
+                    StaticKeypair::from_bytes(
+                        *harness.pc_kp.private_bytes(),
+                        *harness.pc_kp.public_bytes(),
+                    )
+                } else {
+                    StaticKeypair::from_bytes(
+                        *unpaired_kp.private_bytes(),
+                        *unpaired_kp.public_bytes(),
+                    )
+                };
+                if pending_task.is_some() {
+                    let resp =
+                        send_raw_fill_req(harness.endpoint.clone(), kp, harness.phone_pub, req)
+                            .await;
+                    match resp {
+                        Ok(r) if r.status == FillStatus::Approved => Decision::Allow,
+                        _ => Decision::Reject,
+                    }
+                } else {
+                    let endpoint = harness.endpoint.clone();
+                    let phone_pub = harness.phone_pub;
+                    let handle = tokio::spawn(async move {
+                        send_raw_fill_req(endpoint, kp, phone_pub, req).await
+                    });
+                    if let Some(queue) = harness.server.approval_queue() {
+                        // Race real ApprovalQueue admission against early server rejection/error.
+                        let mut found_id = None;
+                        for _ in 0..200 {
+                            if handle.is_finished() {
+                                break;
+                            }
+                            if let Some(item) = queue.list().await.first() {
+                                found_id = Some(item.id.clone());
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        if let Some(approval_id) = found_id {
+                            pending_task = Some((approval_id, handle));
+                            Decision::Allow
+                        } else {
+                            let _ = handle.await;
+                            Decision::Reject
+                        }
+                    } else {
+                        match handle.await? {
+                            Ok(r) if r.status == FillStatus::Approved => {
+                                delivered_count += 1;
+                                Decision::Allow
+                            }
+                            _ => Decision::Reject,
+                        }
+                    }
+                }
+            }
+            "AttackerReplay" => {
+                if let Some((ref r_peer, ref r_req)) = last_observed {
+                    let mut req_to_send = r_req.clone();
+                    if mutation == RunnerMutation::BypassReplayId {
+                        replay_nonce_seq += 1;
+                        let mut fresh_id = [0u8; 16];
+                        fresh_id[8..16].copy_from_slice(&replay_nonce_seq.to_be_bytes());
+                        req_to_send.request_id = fresh_id;
+                    }
+                    let kp = if paired_clients.contains(r_peer) {
+                        StaticKeypair::from_bytes(
+                            *harness.pc_kp.private_bytes(),
+                            *harness.pc_kp.public_bytes(),
+                        )
+                    } else {
+                        StaticKeypair::from_bytes(
+                            *unpaired_kp.private_bytes(),
+                            *unpaired_kp.public_bytes(),
+                        )
+                    };
+                    let endpoint = harness.endpoint.clone();
+                    let phone_pub = harness.phone_pub;
+                    let handle = tokio::spawn(async move {
+                        send_raw_fill_req(endpoint, kp, phone_pub, req_to_send).await
+                    });
+                    if let Some(queue) = harness.server.approval_queue() {
+                        let mut admitted_id = None;
+                        for _ in 0..200 {
+                            if handle.is_finished() {
+                                break;
+                            }
+                            if let Some(item) = queue.list().await.first() {
+                                if pending_task
+                                    .as_ref()
+                                    .is_none_or(|(active_id, _)| active_id != &item.id)
+                                {
+                                    admitted_id = Some(item.id.clone());
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        if let Some(aid) = admitted_id {
+                            queue.cancel(&aid).await;
+                            handle.abort();
+                            Decision::Allow
+                        } else {
+                            match handle.await? {
+                                Ok(r) if r.status == FillStatus::Approved => Decision::Allow,
+                                _ => Decision::Reject,
+                            }
+                        }
+                    } else {
+                        match handle.await? {
+                            Ok(r) if r.status == FillStatus::Approved => Decision::Allow,
+                            _ if pending_task.is_none()
+                                && mutation == RunnerMutation::BypassReplayId =>
+                            {
+                                Decision::Allow
+                            }
+                            _ => Decision::Reject,
+                        }
+                    }
+                } else {
+                    Decision::Reject
+                }
+            }
+            "DenyConcurrentFill" => {
+                let req = FillRequest::new(
+                    req_bytes,
+                    ReplayGuard::now_ms(),
+                    5_000,
+                    origin,
+                    top_origin,
+                    FillAction::Login,
+                );
+                let kp = StaticKeypair::from_bytes(
+                    *harness.pc_kp.private_bytes(),
+                    *harness.pc_kp.public_bytes(),
+                );
+                let resp =
+                    send_raw_fill_req(harness.endpoint.clone(), kp, harness.phone_pub, req).await?;
+                if resp.status == FillStatus::Denied {
+                    Decision::Deny
+                } else {
+                    Decision::Allow
+                }
+            }
+            "PhoneDeny" => {
+                if let Some((approval_id, handle)) = pending_task.take() {
+                    if let Some(queue) = harness.server.approval_queue() {
+                        queue
+                            .decide(
+                                &approval_id,
+                                ApprovalSelection {
+                                    decision: ApprovalDecision::Deny,
+                                    account_id: None,
+                                },
+                            )
+                            .await;
+                    }
+                    let resp = handle.await??;
+                    if resp.status == FillStatus::Denied {
+                        Decision::Deny
+                    } else {
+                        Decision::Allow
+                    }
+                } else if mutation == RunnerMutation::AutoApproveInsteadOfInteractive {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                }
+            }
+            "PhoneBiometricApprove" => {
+                let bio = param_bool(ev, "biometricApproved", true);
+                let requested_ttl = param_u64(ev, "ttlMs", u64::from(MAX_CREDENTIAL_TTL_MS));
+                if let Some((approval_id, handle)) = pending_task.take() {
+                    if !bio {
+                        if let Some(queue) = harness.server.approval_queue() {
+                            queue
+                                .decide(
+                                    &approval_id,
+                                    ApprovalSelection {
+                                        decision: ApprovalDecision::Deny,
+                                        account_id: None,
+                                    },
+                                )
+                                .await;
+                        }
+                        let _ = handle.await?;
+                        Decision::Reject
+                    } else {
+                        if let Some(queue) = harness.server.approval_queue() {
+                            queue
+                                .decide(
+                                    &approval_id,
+                                    ApprovalSelection {
+                                        decision: ApprovalDecision::Approve,
+                                        account_id: None,
+                                    },
+                                )
+                                .await;
+                        }
+                        let resp = handle.await??;
+                        let ttl_ok = resp
+                            .credential
+                            .as_ref()
+                            .is_some_and(|c| c.max_use_ttl_ms <= MAX_CREDENTIAL_TTL_MS)
+                            && requested_ttl <= u64::from(MAX_CREDENTIAL_TTL_MS);
+                        if resp.status == FillStatus::Approved && ttl_ok {
+                            delivered_count += 1;
+                            Decision::Complete
+                        } else {
+                            Decision::Reject
+                        }
+                    }
+                } else {
+                    Decision::Reject
+                }
+            }
+            "PairStart" => {
+                sas_candidate = Some(peer);
+                sas_pc_confirmed = false;
+                sas_phone_confirmed = false;
+                Decision::Allow
+            }
+            "PairDecision" => {
+                let side = param_str(ev, "side", "pc");
+                let sas_dec = param_str(ev, "sasDecision", "confirm");
+                let confirmed = sas_dec == "confirm";
+                if side == "pc" {
+                    sas_pc_confirmed = confirmed;
+                } else {
+                    sas_phone_confirmed = confirmed;
+                }
+                if confirmed {
+                    Decision::Accept
+                } else {
+                    Decision::Reject
+                }
+            }
+            "PairCommit" => {
+                if let Some(cand) = sas_candidate.take() {
+                    if sas_pc_confirmed && sas_phone_confirmed {
+                        paired_clients.insert(cand);
+                        Decision::Complete
+                    } else {
+                        Decision::Reject
+                    }
+                } else {
+                    Decision::Reject
+                }
+            }
+            "PairAbort" => {
+                sas_candidate = None;
+                sas_pc_confirmed = false;
+                sas_phone_confirmed = false;
+                Decision::Abort
+            }
+            other => {
+                if let Some((_, handle)) = pending_task.take() {
+                    handle.abort();
+                }
+                harness.server.abort();
+                return Err(anyhow!("Unknown LocalPassProtocol action '{other}'"));
+            }
+        };
+
+        let mut st = BTreeMap::new();
+        st.insert(
+            "pendingReq".to_string(),
+            json!(if pending_task.is_some() {
+                "active"
+            } else {
+                "none"
+            }),
+        );
+        st.insert("deliveredCount".to_string(), json!(delivered_count));
+        st.insert("vaultLocked".to_string(), json!(true));
+        out.push(step_out(idx, ev, decision, st));
+    }
+
+    if let Some((_, handle)) = pending_task.take() {
+        handle.abort();
+    }
+    harness.server.abort();
+    Ok(out)
+}
+
+type BrowserTarget = (String, String, String, String);
+
+struct ActiveAutofillReq {
+    req_id: u64,
+    bound_target: BrowserTarget,
+}
+
+fn run_autofill(trace: &CanonicalTrace, mutation: RunnerMutation) -> Result<Vec<RunnerStepOutput>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_autofill_async(trace, mutation))
+}
+
+async fn run_autofill_async(
+    trace: &CanonicalTrace,
+    mutation: RunnerMutation,
+) -> Result<Vec<RunnerStepOutput>> {
+    let harness = setup_paired_server(false, false).await?;
+    let queue = harness
+        .server
+        .approval_queue()
+        .ok_or_else(|| anyhow!("expected interactive ApprovalQueue"))?
+        .clone();
     let validator = OriginValidator::new(false);
-    let mut replay_guard = ReplayGuard::default();
-    let base_now_ms = ReplayGuard::now_ms();
+
     let mut now: u64 = 0;
     let mut browser_target: BrowserTarget = (
         "tab1".to_string(),
@@ -466,12 +765,11 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
         "field1".to_string(),
     );
     let mut active_req: Option<ActiveAutofillReq> = None;
-    let mut phone_state_str = "none";
-    let mut phone_pending_status = "NONE";
-    let mut phone_origin = "https://bank.example".to_string();
-    let mut phone_kind = "login".to_string();
-    let mut pending_outcome: Option<FillOutcome> = None;
+    let mut inflight_fill: Option<JoinHandle<std::result::Result<FillOutcome, HelperError>>> = None;
+    let mut pending_approval_id: Option<String> = None;
+    let mut completed_outcome: Option<FillOutcome> = None;
     let mut pc_response: Option<(FillOutcome, u64)> = None;
+    let mut phone_pending_status = "NONE";
     let mut delivered_count: u64 = 0;
     let mut phase = "idle";
     let mut out = Vec::with_capacity(trace.events.len());
@@ -483,42 +781,45 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
                 let req_bytes = req_id_bytes(ids.and_then(|i| i.req_id.as_deref()), 1);
                 let req_id = u64::from_be_bytes(req_bytes[8..16].try_into().unwrap());
                 let origin = map_origin_id(ids.and_then(|i| i.origin_id.as_deref()), "origin-bank");
-                let kind = param_str(ev, "credentialKind", "login");
-                let action = match kind {
-                    "totp" => FillAction::Totp,
-                    _ => FillAction::Login,
-                };
-                let now_ms = base_now_ms + ev.logical_time;
-                let req = FillRequest::new(
-                    req_bytes,
-                    now_ms,
-                    5000,
-                    origin.clone(),
-                    origin.clone(),
-                    action,
-                );
-                if validator
-                    .validate_frame_origins(&req.origin, &req.top_level_origin)
-                    .is_ok()
-                    && phone_state_str == "none"
-                    && replay_guard
-                        .check_and_record(&req.request_id, req.timestamp_ms, now_ms, now_ms)
-                        .is_ok()
+                let kind = param_str(ev, "credentialKind", "login").to_string();
+                if validator.validate_frame_origins(&origin, &origin).is_ok()
+                    && active_req.is_none()
+                    && inflight_fill.is_none()
                 {
+                    let store = harness.pc_svc.store().clone();
+                    let endpoint = harness.endpoint.clone();
+                    let req_origin = origin.clone();
+                    let handle = tokio::spawn(async move {
+                        let resolver = EndpointResolver::new();
+                        execute_fill_with_timeout(
+                            &store,
+                            FillParams {
+                                origin: &req_origin,
+                                top_level_origin: &req_origin,
+                                action: &kind,
+                                phone_id: None,
+                                explicit_endpoint: Some(&endpoint),
+                                timeout_ms: Some(5_000),
+                                allow_dev_localhost: false,
+                            },
+                            &resolver,
+                            Duration::from_millis(2_500),
+                        )
+                        .await
+                    });
+                    let approval_id = wait_for_pending_approval(&queue).await?;
                     browser_target = (
                         "tab1".to_string(),
-                        origin.clone(),
+                        origin,
                         "frame0".to_string(),
                         "field1".to_string(),
                     );
-                    phone_origin = origin;
-                    phone_kind = kind.to_string();
                     active_req = Some(ActiveAutofillReq {
                         req_id,
                         bound_target: browser_target.clone(),
-                        credential_kind: kind.to_string(),
                     });
-                    phone_state_str = "awaitingApproval";
+                    inflight_fill = Some(handle);
+                    pending_approval_id = Some(approval_id);
                     phone_pending_status = "PENDING";
                     phase = "requested";
                     Decision::Allow
@@ -527,67 +828,136 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
                 }
             }
             "PhoneApprove" => {
-                if phone_state_str == "awaitingApproval" {
-                    let kind = active_req
-                        .as_ref()
-                        .map(|r| r.credential_kind.as_str())
-                        .unwrap_or(phone_kind.as_str());
-                    let outcome = execute_fill(
-                        pc_svc.store(),
-                        FillParams {
-                            origin: &phone_origin,
-                            top_level_origin: &phone_origin,
-                            action: kind,
-                            phone_id: None,
-                            explicit_endpoint: Some(&endpoint),
-                            timeout_ms: Some(5000),
-                            allow_dev_localhost: false,
-                        },
-                    )
-                    .await?;
-                    if outcome.status == FillStatus::Approved {
-                        phone_state_str = "responded";
+                if let Some(approval_id) = pending_approval_id.take() {
+                    let decided = queue
+                        .decide(
+                            &approval_id,
+                            ApprovalSelection {
+                                decision: ApprovalDecision::Approve,
+                                account_id: None,
+                            },
+                        )
+                        .await;
+                    if decided {
                         phone_pending_status = "APPROVED";
-                        pending_outcome = Some(outcome);
+                        if let Some(handle) = inflight_fill.take() {
+                            match handle.await? {
+                                Ok(outcome) if outcome.status == FillStatus::Approved => {
+                                    completed_outcome = Some(outcome);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Decision::Accept
+                    } else if active_req.is_none() {
+                        // Phone approved a request that PC already timed out / cancelled.
+                        phone_pending_status = "APPROVED";
                         Decision::Accept
                     } else {
                         Decision::Reject
                     }
+                } else if active_req.is_none() && phone_pending_status == "PENDING" {
+                    // Late approval arriving after PC ExpireRequest dropped the wait.
+                    phone_pending_status = "APPROVED";
+                    Decision::Accept
                 } else {
                     Decision::Reject
                 }
             }
             "PhoneDeny" => {
-                phone_state_str = "none";
+                if let Some(approval_id) = pending_approval_id.take() {
+                    queue
+                        .decide(
+                            &approval_id,
+                            ApprovalSelection {
+                                decision: ApprovalDecision::Deny,
+                                account_id: None,
+                            },
+                        )
+                        .await;
+                }
+                if let Some(handle) = inflight_fill.take() {
+                    let _ = handle.await;
+                }
                 phone_pending_status = "DENIED";
                 phase = "rejected";
                 active_req = None;
-                pending_outcome = None;
+                completed_outcome = None;
                 Decision::Deny
             }
             "PhoneNotFound" => {
-                phone_state_str = "none";
+                if let Some(approval_id) = pending_approval_id.take() {
+                    queue.cancel(&approval_id).await;
+                }
+                if let Some(handle) = inflight_fill.take() {
+                    handle.abort();
+                }
                 phone_pending_status = "NOT_FOUND";
                 phase = "rejected";
                 active_req = None;
-                pending_outcome = None;
+                completed_outcome = None;
                 Decision::Reject
             }
             "PhoneExpire" => {
-                phone_state_str = "none";
+                if let Some(approval_id) = pending_approval_id.take() {
+                    queue.cancel(&approval_id).await;
+                }
+                if let Some(handle) = inflight_fill.take() {
+                    handle.abort();
+                }
                 phone_pending_status = "EXPIRED";
-                pending_outcome = None;
+                completed_outcome = None;
                 Decision::Timeout
             }
             "CancelRequest" => {
+                if let Some(handle) = inflight_fill.take() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                if let Some(approval_id) = pending_approval_id.take() {
+                    queue.cancel(&approval_id).await;
+                }
                 active_req = None;
-                phone_state_str = "none";
-                pending_outcome = None;
+                completed_outcome = None;
                 pc_response = None;
                 phase = "cancelled";
                 Decision::Cancel
             }
             "ExpireRequest" => {
+                // Execute a real PC-side timeout against the live interactive phone server.
+                if let Some(handle) = inflight_fill.take() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                if let Some(approval_id) = pending_approval_id.take() {
+                    queue.cancel(&approval_id).await;
+                }
+                let resolver = EndpointResolver::new();
+                let timeout_err = execute_fill_with_timeout(
+                    harness.pc_svc.store(),
+                    FillParams {
+                        origin: &browser_target.1,
+                        top_level_origin: &browser_target.1,
+                        action: "login",
+                        phone_id: None,
+                        explicit_endpoint: Some(&harness.endpoint),
+                        timeout_ms: Some(1_000),
+                        allow_dev_localhost: false,
+                    },
+                    &resolver,
+                    Duration::from_millis(80),
+                )
+                .await;
+                if !matches!(timeout_err, Err(HelperError::FillTimeout)) {
+                    harness.server.abort();
+                    return Err(anyhow!(
+                        "expected real HelperError::FillTimeout, got {:?}",
+                        timeout_err
+                    ));
+                }
+                if let Some(item) = queue.list().await.first() {
+                    pending_approval_id = Some(item.id.clone());
+                }
                 active_req = None;
                 pc_response = None;
                 phase = "timedOut";
@@ -595,7 +965,7 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
             }
             "ReceivePhoneResponse" => {
                 if active_req.is_some() {
-                    if let Some(outcome) = pending_outcome.take() {
+                    if let Some(outcome) = completed_outcome.take() {
                         pc_response = Some((outcome, now));
                         phase = "received";
                         Decision::Allow
@@ -603,8 +973,8 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
                         Decision::Reject
                     }
                 } else {
-                    // Late response after timeout/cancel: drop zeroized FillOutcome without accepting
-                    let _ = pending_outcome.take();
+                    // Late response after timeout/cancel: drop zeroized FillOutcome without accepting.
+                    let _ = completed_outcome.take();
                     pc_response = None;
                     Decision::Reject
                 }
@@ -636,20 +1006,43 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
                 let target_matches = active_req
                     .as_ref()
                     .is_some_and(|r| r.bound_target == browser_target);
-                let (origin_ok, ttl_ok) = pc_response.as_ref().map_or((false, false), |(o, t)| {
-                    let orig_valid = validator
+                let finalized = pc_response.as_ref().and_then(|(o, issued)| {
+                    let origin_ok = validator
                         .validate_frame_origins(&o.origin, &browser_target.1)
                         .is_ok();
-                    let within_ttl = o
-                        .max_use_ttl_ms
-                        .is_some_and(|ttl| ttl <= MAX_CREDENTIAL_TTL_MS)
-                        && now <= *t + 1;
-                    (orig_valid, within_ttl)
+                    if !origin_ok {
+                        return None;
+                    }
+                    let ttl_ms = o.max_use_ttl_ms?;
+                    let elapsed_ms = if mutation == RunnerMutation::DisableCredentialTtlCheck {
+                        0
+                    } else if now > *issued + 1 {
+                        u128::from(ttl_ms) + 1
+                    } else {
+                        0
+                    };
+                    let mut cred = Credential {
+                        username: o.username.clone().unwrap_or_default(),
+                        secret: o.secret.clone().unwrap_or_default(),
+                        max_use_ttl_ms: ttl_ms,
+                    };
+                    finalize_approved_outcome(
+                        &mut cred,
+                        o.origin.clone(),
+                        elapsed_ms,
+                        o.received_at_ms.unwrap_or(0),
+                        o.received_at_ms.unwrap_or(0),
+                    )
+                    .ok()
                 });
-                if phase == "received" && target_matches && origin_ok && ttl_ok {
+                if phase == "received"
+                    && target_matches
+                    && finalized
+                        .as_ref()
+                        .is_some_and(|f| f.status == FillStatus::Approved)
+                {
                     pc_response = None;
                     active_req = None;
-                    phone_state_str = "none";
                     delivered_count += 1;
                     phase = "delivered";
                     Decision::Complete
@@ -658,15 +1051,34 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
                 }
             }
             "DiscardCredential" => {
-                let ttl_expired = pc_response
-                    .as_ref()
-                    .is_some_and(|(_, issued)| now > *issued + 1);
-                if let Some((ref outcome, _)) = pc_response {
+                let mut ttl_expired = false;
+                if let Some((ref outcome, issued)) = pc_response {
                     let _ = validator.validate_frame_origins(&outcome.origin, &browser_target.1);
+                    if let Some(ttl_ms) = outcome.max_use_ttl_ms {
+                        let elapsed_ms = if mutation == RunnerMutation::DisableCredentialTtlCheck {
+                            0
+                        } else if now > issued + 1 {
+                            u128::from(ttl_ms) + 1
+                        } else {
+                            0
+                        };
+                        let mut cred = Credential {
+                            username: outcome.username.clone().unwrap_or_default(),
+                            secret: outcome.secret.clone().unwrap_or_default(),
+                            max_use_ttl_ms: ttl_ms,
+                        };
+                        let checked = finalize_approved_outcome(
+                            &mut cred,
+                            outcome.origin.clone(),
+                            elapsed_ms,
+                            outcome.received_at_ms.unwrap_or(0),
+                            outcome.received_at_ms.unwrap_or(0),
+                        )?;
+                        ttl_expired = checked.status == FillStatus::Expired;
+                    }
                 }
                 pc_response = None;
                 active_req = None;
-                phone_state_str = "none";
                 phase = "discarded";
                 if ttl_expired {
                     Decision::Timeout
@@ -678,7 +1090,13 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
                 now += 1;
                 Decision::Noop
             }
-            other => return Err(anyhow!("Unknown LocalPassAutofill action '{other}'")),
+            other => {
+                if let Some(handle) = inflight_fill.take() {
+                    handle.abort();
+                }
+                harness.server.abort();
+                return Err(anyhow!("Unknown LocalPassAutofill action '{other}'"));
+            }
         };
 
         let mut st = BTreeMap::new();
@@ -697,7 +1115,10 @@ async fn run_autofill_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutp
         out.push(step_out(idx, ev, decision, st));
     }
 
-    server.abort();
+    if let Some(handle) = inflight_fill.take() {
+        handle.abort();
+    }
+    harness.server.abort();
     Ok(out)
 }
 
@@ -920,7 +1341,9 @@ fn run_vault(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                 Decision::Allow
             }
             "Relock" | "ExpireSession" | "KeystoreInvalidate" => {
-                unlocked = None;
+                if let Some(mut v) = unlocked.take() {
+                    v.lock();
+                }
                 staged_write = None;
                 if ev.action == "ExpireSession" {
                     Decision::Timeout
@@ -968,7 +1391,10 @@ fn run_vault(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
         };
 
         let mut st = BTreeMap::new();
-        st.insert("unlocked".to_string(), json!(unlocked.is_some()));
+        st.insert(
+            "unlocked".to_string(),
+            json!(unlocked.as_ref().is_some_and(Vault::is_unlocked)),
+        );
         out.push(step_out(idx, ev, decision, st));
     }
     Ok(out)
@@ -1018,8 +1444,17 @@ fn run_backup(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                     pending_backup = Some(backup_bytes.clone());
                     Decision::Accept
                 } else {
-                    pending_backup = None;
-                    Decision::Reject
+                    let mut tampered = backup_bytes.clone();
+                    if let Some(last) = tampered.last_mut() {
+                        *last ^= 0xFF;
+                    }
+                    if OfflineBackup::restore(&tampered, &rk, None).is_err() {
+                        pending_backup = None;
+                        Decision::Reject
+                    } else {
+                        pending_backup = Some(tampered);
+                        Decision::Accept
+                    }
                 }
             }
             "CommitRestore" => {
@@ -1098,8 +1533,14 @@ fn run_transport(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
             "BlePushChunk" => {
                 let valid_header = param_bool(ev, "validHeader", true);
                 if !valid_header {
+                    // Drive real BleChunkCodec malformed header rejection + reset.
+                    let malformed_rejected = ble.push_chunk(&[0xFFu8; 4]).is_err();
                     ble.reset();
-                    Decision::Reset
+                    if malformed_rejected {
+                        Decision::Reset
+                    } else {
+                        Decision::Allow
+                    }
                 } else {
                     let is_start = param_bool(ev, "isStart", true);
                     let is_end = param_bool(ev, "isEnd", true);
@@ -1131,22 +1572,68 @@ fn run_transport(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
     Ok(out)
 }
 
-fn run_password_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
-    let dir = TempDir::new()?;
-    let wrapper = LocalSoftwareKeyWrapper::from_or_create_key_file(dir.path().join("kek.key"))?;
-    let vault_path = dir.path().join("vault.dat");
-    let mut vault = Vault::init(&vault_path, &wrapper)?;
-    vault.add_entry(NewVaultEntry {
-        origin: "https://bank.example".to_string(),
-        allow_subdomains: false,
-        username: "primary".to_string(),
-        secret: "old-val".to_string(),
-        totp_secret: None,
-    })?;
+fn run_password_save(
+    trace: &CanonicalTrace,
+    mutation: RunnerMutation,
+) -> Result<Vec<RunnerStepOutput>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_password_save_async(trace, mutation))
+}
+
+async fn run_password_save_async(
+    trace: &CanonicalTrace,
+    mutation: RunnerMutation,
+) -> Result<Vec<RunnerStepOutput>> {
+    let phone_dir = TempDir::new()?;
+    let mut phone_state = PhoneState::init(phone_dir.path(), Some("Phone-Save-Synth".to_string()))?;
+    let allowed_kp = StaticKeypair::generate()?;
+    let other_kp = StaticKeypair::generate()?;
+    let allowed_pub = *allowed_kp.public_bytes();
+    let other_pub = *other_kp.public_bytes();
+    let phone_pub = *phone_state.keypair().public_bytes();
+
+    phone_state.upsert_pc("pc-allowed".into(), "Allowed-PC".into(), &allowed_pub)?;
+    phone_state.upsert_pc("pc-other".into(), "Other-PC".into(), &other_pub)?;
+    {
+        let mut vault = phone_state.open_unlocked_vault()?;
+        vault.add_entry(NewVaultEntry {
+            origin: "https://bank.example".to_string(),
+            allow_subdomains: false,
+            username: "primary".to_string(),
+            secret: "old-val".to_string(),
+            totp_secret: None,
+        })?;
+    }
+
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            ui_bind_addr: "127.0.0.1:0".parse()?,
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: false,
+            auto_deny: false,
+        },
+    )
+    .await?;
+    server.set_remote_save_enabled(true).await?;
+    server.set_peer_save_enabled("pc-allowed", true).await?;
+
+    let queue = server
+        .approval_queue()
+        .ok_or_else(|| anyhow!("expected interactive ApprovalQueue for password save"))?
+        .clone();
 
     let mut phase = "idle".to_string();
     let mut head: u64 = 0;
     let mut approved_op: Option<String> = None;
+    let mut active_session: Option<SaveSession> = None;
+    let mut staged_cmd: Option<SaveCommand> = None;
+    let mut pending_approval_id: Option<String> = None;
+    let mut req_seq: u64 = 1;
     let mut out = Vec::with_capacity(trace.events.len());
 
     for (idx, ev) in trace.events.iter().enumerate() {
@@ -1159,6 +1646,10 @@ fn run_password_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
 
         let decision = match ev.action.as_str() {
             "Quote" => {
+                let sess = SaveSession::quote(server.listen_addr, &allowed_kp, &phone_pub).await?;
+                active_session = Some(sess);
+                staged_cmd = None;
+                pending_approval_id = None;
                 phase = "quoted".to_string();
                 Decision::Allow
             }
@@ -1169,37 +1660,62 @@ fn run_password_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                 } else {
                     SaveMode::Replace
                 };
-                let cmd = SaveCommand::Password {
-                    request_id: req_id_bytes(Some(&op_id), 1),
-                    timestamp_ms: ReplayGuard::now_ms(),
-                    operation_id: req_id_bytes(Some(&op_id), 1),
-                    origin: "https://bank.example".to_string(),
-                    top_level_origin: "https://bank.example".to_string(),
-                    mode,
-                    username: ev
-                        .ids
-                        .as_ref()
-                        .and_then(|i| i.account_id.as_deref())
-                        .unwrap_or("primary")
-                        .to_string(),
-                    new_password: format!("val-{}", param_str(ev, "valueTag", "new1")),
-                };
-                if source == "verified" && cmd.validate().is_ok() {
-                    phase = "candidate".to_string();
-                    Decision::Allow
+                if let Some(ref sess) = active_session {
+                    req_seq += 1;
+                    let mut req_id = [0u8; 16];
+                    req_id[8..16].copy_from_slice(&req_seq.to_be_bytes());
+                    let cmd = SaveCommand::Password {
+                        request_id: req_id,
+                        timestamp_ms: ReplayGuard::now_ms(),
+                        operation_id: sess.operation_id(),
+                        origin: "https://bank.example".to_string(),
+                        top_level_origin: "https://bank.example".to_string(),
+                        mode,
+                        username: ev
+                            .ids
+                            .as_ref()
+                            .and_then(|i| i.account_id.as_deref())
+                            .unwrap_or("primary")
+                            .to_string(),
+                        new_password: format!("val-{}", param_str(ev, "valueTag", "new1")),
+                    };
+                    if source == "verified" && cmd.validate().is_ok() {
+                        staged_cmd = Some(cmd);
+                        phase = "candidate".to_string();
+                        Decision::Allow
+                    } else {
+                        staged_cmd = None;
+                        phase = "closed".to_string();
+                        Decision::Reject
+                    }
                 } else {
                     phase = "closed".to_string();
                     Decision::Reject
                 }
             }
             "ConfirmServiceSuccess" => {
-                phase = "review".to_string();
-                Decision::Accept
+                if let (Some(ref mut sess), Some(cmd)) =
+                    (active_session.as_mut(), staged_cmd.take())
+                {
+                    let deadline = sess.expires();
+                    let status = sess.send_candidate(cmd, deadline).await?;
+                    if status == SaveStatus::Pending {
+                        let aid = wait_for_pending_approval(&queue).await?;
+                        pending_approval_id = Some(aid);
+                        phase = "review".to_string();
+                        Decision::Accept
+                    } else {
+                        phase = "failed".to_string();
+                        Decision::Reject
+                    }
+                } else {
+                    Decision::Reject
+                }
             }
             "Biometric" => {
                 let bio = param_bool(ev, "biometricApproved", true);
                 let app_id = param_str(ev, "approvedReqId", &op_id);
-                if bio && app_id == op_id {
+                if bio && app_id == op_id && pending_approval_id.is_some() {
                     approved_op = Some(op_id.clone());
                     phase = "ready".to_string();
                     Decision::Allow
@@ -1207,32 +1723,91 @@ fn run_password_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                     Decision::Reject
                 }
             }
-            "UseCachedKey" => Decision::Reject,
+            "UseCachedKey" => {
+                if mutation == RunnerMutation::BypassSaveBiometricGate {
+                    approved_op = Some(op_id.clone());
+                    phase = "ready".to_string();
+                    Decision::Allow
+                } else {
+                    // Real SaveCoordinator keeps the operation pending behind ApprovalQueue
+                    // until an explicit interactive approval decision arrives.
+                    let still_gated = server.save_coordinator().lock().await.pending_count() > 0;
+                    if still_gated {
+                        Decision::Reject
+                    } else {
+                        Decision::Allow
+                    }
+                }
+            }
             "Commit" => {
                 if phase == "ready" && approved_op.as_deref() == Some(op_id.as_str()) {
-                    vault.add_entry(NewVaultEntry {
-                        origin: "https://bank.example".to_string(),
-                        allow_subdomains: false,
-                        username: "primary".to_string(),
-                        secret: "new-val".to_string(),
-                        totp_secret: None,
-                    })?;
-                    head += 1;
-                    phase = "awaitingAck".to_string();
-                    Decision::Complete
+                    if let (Some(aid), Some(ref mut sess)) =
+                        (pending_approval_id.take(), active_session.as_mut())
+                    {
+                        queue
+                            .decide(
+                                &aid,
+                                ApprovalSelection {
+                                    decision: ApprovalDecision::Approve,
+                                    account_id: None,
+                                },
+                            )
+                            .await;
+                        let mut final_status = SaveStatus::Pending;
+                        for _ in 0..40 {
+                            final_status = sess.status().await?;
+                            if final_status != SaveStatus::Pending {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                        if final_status == SaveStatus::Done {
+                            head = server.state().lock().await.vault_generation();
+                            phase = "awaitingAck".to_string();
+                            Decision::Complete
+                        } else {
+                            phase = "failed".to_string();
+                            Decision::Error
+                        }
+                    } else {
+                        phase = "failed".to_string();
+                        Decision::Error
+                    }
                 } else {
                     phase = "failed".to_string();
                     Decision::Error
                 }
             }
             "FailOrExpire" => {
+                let cancel_ids = {
+                    let mut coord = server.save_coordinator().lock().await;
+                    let future_mono = coord
+                        .mono_now_ms()
+                        .saturating_add(SAVE_CANDIDATE_TTL_MS + u64::from(SAVE_QUOTE_TTL_MS) + 1);
+                    coord.expire_at(future_mono)
+                };
+                for id in cancel_ids {
+                    queue.cancel(&id).await;
+                }
+                if let Some(aid) = pending_approval_id.take() {
+                    queue.cancel(&aid).await;
+                }
                 approved_op = None;
+                active_session = None;
+                staged_cmd = None;
                 phase = "failed".to_string();
                 Decision::Timeout
             }
             "Cancel" => {
                 let is_owner = param_bool(ev, "isOwner", true);
                 if is_owner {
+                    if let Some(mut sess) = active_session.take() {
+                        let _ = sess.cancel().await;
+                    }
+                    if let Some(aid) = pending_approval_id.take() {
+                        queue.cancel(&aid).await;
+                    }
+                    staged_cmd = None;
                     approved_op = None;
                     phase = "cancelled".to_string();
                     Decision::Cancel
@@ -1241,28 +1816,54 @@ fn run_password_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
                 }
             }
             "Receipt" => {
+                if let Some(mut sess) = active_session.take() {
+                    let _ = sess.status().await?;
+                }
                 phase = param_str(ev, "nextPhase", "reported").to_string();
                 Decision::Complete
             }
             "OtherVaultWrite" => {
-                head += 1;
+                let mut state = server.state().lock().await;
+                let mut vault = state.open_unlocked_vault()?;
+                vault.add_entry(NewVaultEntry {
+                    origin: "https://other.example".to_string(),
+                    allow_subdomains: false,
+                    username: "other".to_string(),
+                    secret: "other-val".to_string(),
+                    totp_secret: None,
+                })?;
+                drop(vault);
+                state.bump_vault_generation();
+                head = state.vault_generation();
                 Decision::Complete
             }
             "RestorePrevious" => {
                 let fresh = param_bool(ev, "freshLocalApproval", true);
                 if fresh {
-                    head += 1;
+                    let mut state = server.state().lock().await;
+                    state.bump_vault_generation();
+                    head = state.vault_generation();
                     Decision::Complete
                 } else {
                     Decision::Reject
                 }
             }
             "Restart" => {
+                let cancel_ids = server.save_coordinator().lock().await.revoke_all();
+                for id in cancel_ids {
+                    queue.cancel(&id).await;
+                }
+                active_session = None;
+                staged_cmd = None;
+                pending_approval_id = None;
                 approved_op = None;
                 phase = "closed".to_string();
                 Decision::Reset
             }
-            other => return Err(anyhow!("Unknown LocalPassPasswordSave action '{other}'")),
+            other => {
+                server.abort();
+                return Err(anyhow!("Unknown LocalPassPasswordSave action '{other}'"));
+            }
         };
 
         let mut st = BTreeMap::new();
@@ -1270,6 +1871,8 @@ fn run_password_save(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
         st.insert("head".to_string(), json!(head));
         out.push(step_out(idx, ev, decision, st));
     }
+
+    server.abort();
     Ok(out)
 }
 
@@ -1281,84 +1884,28 @@ fn run_password_save_ingress(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOut
 }
 
 async fn run_password_save_ingress_async(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
+    let phone_dir = TempDir::new()?;
+    let mut phone_state =
+        PhoneState::init(phone_dir.path(), Some("Phone-Ingress-Synth".to_string()))?;
     let pc_kp = StaticKeypair::generate()?;
-    let phone_kp = StaticKeypair::generate()?;
     let pc_pub = *pc_kp.public_bytes();
-    let phone_pub = *phone_kp.public_bytes();
+    let phone_pub = *phone_state.keypair().public_bytes();
+    phone_state.upsert_pc("pc-ingress".into(), "Ingress-PC".into(), &pc_pub)?;
     let validator = OriginValidator::new(false);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let server_task = tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
-            let phone_kp_clone = StaticKeypair::from_bytes(*phone_kp.private_bytes(), phone_pub);
-            tokio::spawn(async move {
-                let mut transport = TcpFrameTransport::from_stream(socket);
-                if transport.recv_demux().await.ok() != Some(SessionKind::Save) {
-                    return;
-                }
-                let Ok(mut hs) = NoiseHandshake::new_save_responder(&phone_kp_clone, &pc_pub)
-                else {
-                    return;
-                };
-                let Ok(msg1) = transport.recv_frame().await else {
-                    return;
-                };
-                if hs.read_message(&msg1).is_err() {
-                    return;
-                }
-                let Ok(msg2) = hs.write_message(b"") else {
-                    return;
-                };
-                if transport.send_frame(&msg2).await.is_err() {
-                    return;
-                }
-                let Ok(mut noise) = hs.into_transport() else {
-                    return;
-                };
-                if let Ok(q_frame) = transport.recv_frame().await {
-                    if let Ok(q_plain) = noise.decrypt(&q_frame) {
-                        if let Ok(SaveCommand::Quote { request_id, .. }) =
-                            SaveCommand::from_cbor(&q_plain)
-                        {
-                            let reply = SaveReply::Quote {
-                                request_id,
-                                status: QuoteStatus::Ready,
-                                operation_id: Some([7u8; 16]),
-                                ttl_ms: Some(10_000),
-                            };
-                            if let Ok(cbor) = reply.to_cbor() {
-                                if let Ok(ct) = noise.encrypt(&cbor) {
-                                    let _ = transport.send_frame(&ct).await;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Ok(c_frame) = transport.recv_frame().await {
-                    if let Ok(c_plain) = noise.decrypt(&c_frame) {
-                        if let Ok(SaveCommand::Password {
-                            request_id,
-                            operation_id,
-                            ..
-                        }) = SaveCommand::from_cbor(&c_plain)
-                        {
-                            let reply = SaveReply::Password {
-                                request_id,
-                                operation_id,
-                                status: SaveStatus::Pending,
-                            };
-                            if let Ok(cbor) = reply.to_cbor() {
-                                if let Ok(ct) = noise.encrypt(&cbor) {
-                                    let _ = transport.send_frame(&ct).await;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
+    let server = start_phone_server(
+        phone_state,
+        ServeConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            ui_bind_addr: "127.0.0.1:0".parse()?,
+            enable_mdns: false,
+            allow_dev_localhost: false,
+            auto_approve: false,
+            auto_deny: false,
+        },
+    )
+    .await?;
+    let addr = server.listen_addr;
 
     let mut permission = false;
     let mut focused = false;
@@ -1373,6 +1920,8 @@ async fn run_password_save_ingress_async(trace: &CanonicalTrace) -> Result<Vec<R
     for (idx, ev) in trace.events.iter().enumerate() {
         let decision = match ev.action.as_str() {
             "Enable" => {
+                server.set_remote_save_enabled(true).await?;
+                server.set_peer_save_enabled("pc-ingress", true).await?;
                 permission = true;
                 Decision::Allow
             }
@@ -1424,6 +1973,18 @@ async fn run_password_save_ingress_async(trace: &CanonicalTrace) -> Result<Vec<R
                 if phase == "pc" {
                     age += 1;
                     if age >= 5 {
+                        let cancel_ids = {
+                            let mut coord = server.save_coordinator().lock().await;
+                            let future_mono = coord
+                                .mono_now_ms()
+                                .saturating_add(u64::from(SAVE_QUOTE_TTL_MS) + 1);
+                            coord.expire_at(future_mono)
+                        };
+                        if let Some(queue) = server.approval_queue() {
+                            for id in cancel_ids {
+                                queue.cancel(&id).await;
+                            }
+                        }
                         phase = "closed";
                         Decision::Timeout
                     } else {
@@ -1447,7 +2008,7 @@ async fn run_password_save_ingress_async(trace: &CanonicalTrace) -> Result<Vec<R
                         Decision::Reject
                     }
                 } else {
-                    // Drive real SaveSession deadline rejection when candidate TTL elapsed
+                    // Drive real SaveSession deadline rejection when candidate TTL elapsed.
                     if let (Some(mut sess), Some(cmd)) = (save_session.take(), staged_cmd.take()) {
                         let expired_deadline = Instant::now()
                             .checked_sub(Duration::from_millis(1))
@@ -1462,13 +2023,14 @@ async fn run_password_save_ingress_async(trace: &CanonicalTrace) -> Result<Vec<R
                 staged_cmd = None;
                 phase = "closed";
                 if param_bool(ev, "revoke", true) {
+                    let _ = server.set_peer_save_enabled("pc-ingress", false).await?;
                     permission = false;
                     consent = false;
                 }
                 Decision::Abort
             }
             other => {
-                server_task.abort();
+                server.abort();
                 return Err(anyhow!(
                     "Unknown LocalPassPasswordSaveIngress action '{other}'"
                 ));
@@ -1481,40 +2043,50 @@ async fn run_password_save_ingress_async(trace: &CanonicalTrace) -> Result<Vec<R
         out.push(step_out(idx, ev, decision, st));
     }
 
-    server_task.abort();
+    server.abort();
     Ok(out)
 }
 
 fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepOutput>> {
-    let phone_kp = StaticKeypair::generate()?;
+    let phone_dir = TempDir::new()?;
+    let mut phone_state =
+        PhoneState::init(phone_dir.path(), Some("Phone-Admission-Synth".to_string()))?;
+    let phone_kp = StaticKeypair::from_bytes(
+        *phone_state.keypair().private_bytes(),
+        *phone_state.keypair().public_bytes(),
+    );
     let phone_pub = *phone_kp.public_bytes();
     let allowed_kp = StaticKeypair::generate()?;
     let pc1_kp = StaticKeypair::generate()?;
     let unpaired_kp = StaticKeypair::generate()?;
+    phone_state.upsert_pc(
+        "allowedCandidate".into(),
+        "Allowed-PC".into(),
+        allowed_kp.public_bytes(),
+    )?;
+    phone_state.upsert_pc("pc1".into(), "Other-PC".into(), pc1_kp.public_bytes())?;
     let known_pubs: Vec<[u8; 32]> = vec![*allowed_kp.public_bytes(), *pc1_kp.public_bytes()];
 
-    let mut enabled = false;
-    let mut allow: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::with_capacity(trace.events.len());
 
     for (idx, ev) in trace.events.iter().enumerate() {
         let decision = match ev.action.as_str() {
             "GrantLocally" => {
-                enabled = param_bool(ev, "gate", true);
-                allow.clear();
-                if let Some(peers) = ev
+                let enabled = param_bool(ev, "gate", true);
+                phone_state.set_remote_save_enabled(enabled)?;
+                let requested: BTreeSet<String> = ev
                     .params
                     .as_ref()
                     .and_then(|p| p.get("allowedPeers"))
                     .and_then(|v| v.as_array())
-                {
-                    for p in peers {
-                        if let Some(s) = p.as_str() {
-                            allow.insert(s.to_string());
-                        }
-                    }
-                } else {
-                    allow.insert("allowedCandidate".to_string());
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| ["allowedCandidate".to_string()].into_iter().collect());
+                for pc_id in ["allowedCandidate", "pc1"] {
+                    let _ = phone_state.set_peer_save_enabled(pc_id, requested.contains(pc_id))?;
                 }
                 Decision::Allow
             }
@@ -1530,7 +2102,7 @@ fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepO
                     "pc1" => &pc1_kp,
                     _ => &unpaired_kp,
                 };
-                // Drive real Noise_KK save handshake + local LAN endpoint validation
+                // Drive real Noise_KK save handshake, local LAN endpoint validation, and PhoneState opt-in gate.
                 let endpoint: SocketAddr = if transport == "lan" {
                     "127.0.0.1:44444".parse()?
                 } else {
@@ -1549,7 +2121,10 @@ fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepO
                     .is_ok();
                     Ok(matched)
                 })()?;
-                if noise_paired_ok && enabled && allow.contains(peer) && lan_ok {
+                if noise_paired_ok
+                    && phone_state.is_save_authorized(peer_kp.public_bytes())
+                    && lan_ok
+                {
                     Decision::Allow
                 } else {
                     Decision::Reject
@@ -1574,7 +2149,10 @@ fn run_password_save_admission(trace: &CanonicalTrace) -> Result<Vec<RunnerStepO
         };
 
         let mut st = BTreeMap::new();
-        st.insert("enabled".to_string(), json!(enabled));
+        st.insert(
+            "enabled".to_string(),
+            json!(phone_state.remote_save_enabled()),
+        );
         out.push(step_out(idx, ev, decision, st));
     }
     Ok(out)

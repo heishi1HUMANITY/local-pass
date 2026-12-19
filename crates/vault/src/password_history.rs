@@ -92,10 +92,28 @@ impl PasswordHistory {
             result.recent.remove(0);
         }
         if result.encoded_size()? > MAX_HISTORY_BYTES {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PasswordHistoryDisplaced {
+                    strict: false,
+                    ok: false,
+                    has_pinned: self.pinned.is_some(),
+                    recent_len: self.recent.len(),
+                },
+            );
             return Err(VaultError::InvalidVaultFormat(
                 "Password history exceeds limit".to_string(),
             ));
         }
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PasswordHistoryDisplaced {
+                strict: false,
+                ok: true,
+                has_pinned: result.pinned.is_some(),
+                recent_len: result.recent.len(),
+            },
+        );
         Ok(result)
     }
 
@@ -108,6 +126,15 @@ impl PasswordHistory {
         now: u64,
     ) -> Result<Option<Self>, VaultError> {
         if active == replacement {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PasswordHistoryDisplaced {
+                    strict: true,
+                    ok: true,
+                    has_pinned: self.pinned.is_some(),
+                    recent_len: self.recent.len(),
+                },
+            );
             return Ok(Some(self.clone()));
         }
         let value = HistoryValue {
@@ -145,6 +172,15 @@ impl PasswordHistory {
 
         let encoded = proposed.encode_raw()?;
         if encoded.len() > MAX_HISTORY_BYTES || proposed.recent.len() > MAX_RECENT_HISTORY {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PasswordHistoryDisplaced {
+                    strict: true,
+                    ok: false,
+                    has_pinned: self.pinned.is_some(),
+                    recent_len: self.recent.len(),
+                },
+            );
             return Ok(None);
         }
         let pinned_preserved = match &self.pinned {
@@ -152,6 +188,15 @@ impl PasswordHistory {
             None => proposed.pinned.as_ref() == Some(&value),
         };
         if !pinned_preserved {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PasswordHistoryDisplaced {
+                    strict: true,
+                    ok: false,
+                    has_pinned: self.pinned.is_some(),
+                    recent_len: self.recent.len(),
+                },
+            );
             return Ok(None);
         }
         let active_preserved = proposed
@@ -160,8 +205,26 @@ impl PasswordHistory {
             .is_some_and(|p| p.password == active)
             || proposed.recent.iter().any(|r| r.password == active);
         if !active_preserved {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PasswordHistoryDisplaced {
+                    strict: true,
+                    ok: false,
+                    has_pinned: self.pinned.is_some(),
+                    recent_len: self.recent.len(),
+                },
+            );
             return Ok(None);
         }
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PasswordHistoryDisplaced {
+                strict: true,
+                ok: true,
+                has_pinned: proposed.pinned.is_some(),
+                recent_len: proposed.recent.len(),
+            },
+        );
         Ok(Some(proposed))
     }
 

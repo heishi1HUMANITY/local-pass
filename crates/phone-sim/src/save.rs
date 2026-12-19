@@ -148,6 +148,8 @@ impl SaveCoordinator {
     /// Expires stale quotes, pending operations, and receipts, returning any
     /// `approval_id`s that callers must cancel from `ApprovalQueue`.
     pub fn expire_at(&mut self, mono_now_ms: u64) -> Vec<String> {
+        #[cfg(feature = "conformance-trace")]
+        let quotes_before = self.quotes.len();
         self.quotes.retain(|_, q| q.deadline_ms > mono_now_ms);
 
         let expired_ops: Vec<[u8; 16]> = self
@@ -176,6 +178,14 @@ impl SaveCoordinator {
         }
 
         self.receipts.retain(|_, r| r.expires_ms > mono_now_ms);
+        #[cfg(feature = "conformance-trace")]
+        if self.quotes.len() < quotes_before || !expired_approval_ids.is_empty() {
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PhoneSaveAborted {
+                    reason: localpass_core::conformance_trace::SaveAbortReason::Expired,
+                },
+            );
+        }
         expired_approval_ids
     }
 
@@ -184,6 +194,8 @@ impl SaveCoordinator {
     }
 
     pub fn revoke_peer(&mut self, owner: &[u8; 32]) -> Vec<String> {
+        #[cfg(feature = "conformance-trace")]
+        let quotes_before = self.quotes.len();
         self.quotes.retain(|_, q| &q.owner != owner);
         let op_ids: Vec<[u8; 16]> = self
             .pending
@@ -200,10 +212,20 @@ impl SaveCoordinator {
             }
         }
         self.receipts.retain(|_, r| &r.owner != owner);
+        #[cfg(feature = "conformance-trace")]
+        if self.quotes.len() < quotes_before || !cancel_ids.is_empty() {
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PhoneSaveAborted {
+                    reason: localpass_core::conformance_trace::SaveAbortReason::PeerRevoked,
+                },
+            );
+        }
         cancel_ids
     }
 
     pub fn revoke_all(&mut self) -> Vec<String> {
+        #[cfg(feature = "conformance-trace")]
+        let had_items = !self.quotes.is_empty() || !self.pending.is_empty();
         self.quotes.clear();
         let mut cancel_ids = Vec::new();
         for (_, mut entry) in self.pending.drain() {
@@ -212,6 +234,14 @@ impl SaveCoordinator {
             }
         }
         self.receipts.clear();
+        #[cfg(feature = "conformance-trace")]
+        if had_items {
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PhoneSaveAborted {
+                    reason: localpass_core::conformance_trace::SaveAbortReason::GlobalRevoked,
+                },
+            );
+        }
         cancel_ids
     }
 
@@ -279,6 +309,13 @@ impl SaveCoordinator {
                 base_generation: state.vault_generation(),
                 vault_fingerprint,
                 deadline_ms: mono_now_ms.saturating_add(u64::from(SAVE_QUOTE_TTL_MS)),
+            },
+        );
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PhoneSaveQuoted {
+                accepted: true,
+                ttl_ms: Some(SAVE_QUOTE_TTL_MS),
             },
         );
         (Some((operation_id, SAVE_QUOTE_TTL_MS)), expired_ids)
@@ -399,6 +436,13 @@ impl SaveCoordinator {
                         expires_ms: mono_now_ms.saturating_add(SAVE_RECEIPT_TTL_MS),
                     },
                 );
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PhoneSaveAdmitted {
+                        mode: save_mode_tag(mode),
+                        status: save_status_tag(status),
+                    },
+                );
                 (AdmitResolution::Immediate(status), expired_ids)
             }
             ApprovalMode::AutoDeny => {
@@ -409,6 +453,13 @@ impl SaveCoordinator {
                         owner,
                         status: SaveStatus::NotSaved,
                         expires_ms: mono_now_ms.saturating_add(SAVE_RECEIPT_TTL_MS),
+                    },
+                );
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PhoneSaveAdmitted {
+                        mode: save_mode_tag(mode),
+                        status: localpass_core::conformance_trace::SaveStatusTag::NotSaved,
                     },
                 );
                 (
@@ -445,6 +496,13 @@ impl SaveCoordinator {
                         password: new_password,
                         deadline_ms: candidate_deadline_ms,
                         approval_id: Some(approval_id.clone()),
+                    },
+                );
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PhoneSaveAdmitted {
+                        mode: save_mode_tag(mode),
+                        status: localpass_core::conformance_trace::SaveStatusTag::Pending,
                     },
                 );
                 let deadline = self.mono_origin + Duration::from_millis(candidate_deadline_ms);
@@ -497,6 +555,14 @@ impl SaveCoordinator {
                 expires_ms: mono_now_ms.saturating_add(SAVE_RECEIPT_TTL_MS),
             },
         );
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PhoneSaveResolved {
+                approved,
+                status: save_status_tag(status),
+                vault_generation: state.vault_generation(),
+            },
+        );
         (Some(status), cancel_ids)
     }
 
@@ -539,14 +605,18 @@ impl SaveCoordinator {
         }
 
         if let Some(entry) = self.pending.get(&operation_id) {
-            return (
-                if entry.owner == owner {
-                    SaveStatus::Pending
-                } else {
-                    SaveStatus::Unknown
+            let status = if entry.owner == owner {
+                SaveStatus::Pending
+            } else {
+                SaveStatus::Unknown
+            };
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::PhoneSaveReceiptPolled {
+                    status: save_status_tag(status),
                 },
-                expired_ids,
             );
+            return (status, expired_ids);
         }
         let status = self
             .receipts
@@ -554,6 +624,12 @@ impl SaveCoordinator {
             .filter(|r| r.owner == owner)
             .map(|r| r.status)
             .unwrap_or(SaveStatus::Unknown);
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PhoneSaveReceiptPolled {
+                status: save_status_tag(status),
+            },
+        );
         (status, expired_ids)
     }
 
@@ -613,6 +689,13 @@ impl SaveCoordinator {
                         expires_ms: mono_now_ms.saturating_add(SAVE_RECEIPT_TTL_MS),
                     },
                 );
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::PhoneSaveCancelled {
+                        status: localpass_core::conformance_trace::SaveStatusTag::NotSaved,
+                        owner_matched: true,
+                    },
+                );
                 return (SaveStatus::NotSaved, cancel_ids);
             }
         }
@@ -624,13 +707,43 @@ impl SaveCoordinator {
         {
             self.quotes.remove(&operation_id);
         }
+        let owner_matched = self
+            .receipts
+            .get(&operation_id)
+            .is_some_and(|r| r.owner == owner);
         let status = self
             .receipts
             .get(&operation_id)
             .filter(|r| r.owner == owner)
             .map(|r| r.status)
             .unwrap_or(SaveStatus::Unknown);
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::PhoneSaveCancelled {
+                status: save_status_tag(status),
+                owner_matched,
+            },
+        );
+        let _ = owner_matched;
         (status, cancel_ids)
+    }
+}
+
+#[cfg(feature = "conformance-trace")]
+fn save_mode_tag(mode: SaveMode) -> localpass_core::conformance_trace::SaveModeTag {
+    match mode {
+        SaveMode::Create => localpass_core::conformance_trace::SaveModeTag::Create,
+        SaveMode::Replace => localpass_core::conformance_trace::SaveModeTag::Replace,
+    }
+}
+
+#[cfg(feature = "conformance-trace")]
+fn save_status_tag(status: SaveStatus) -> localpass_core::conformance_trace::SaveStatusTag {
+    match status {
+        SaveStatus::Pending => localpass_core::conformance_trace::SaveStatusTag::Pending,
+        SaveStatus::Done => localpass_core::conformance_trace::SaveStatusTag::Done,
+        SaveStatus::NotSaved => localpass_core::conformance_trace::SaveStatusTag::NotSaved,
+        SaveStatus::Unknown => localpass_core::conformance_trace::SaveStatusTag::Unknown,
     }
 }
 

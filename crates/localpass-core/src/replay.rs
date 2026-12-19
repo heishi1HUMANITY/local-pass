@@ -86,18 +86,50 @@ impl ReplayGuard {
 
         let skew = wall_now_ms.abs_diff(timestamp_ms);
         if skew > self.max_clock_skew_ms {
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                    scoped: false,
+                    req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                    outcome: crate::conformance_trace::ReplayOutcome::ClockSkewOrExpired,
+                },
+            );
             return Err(ProtocolError::ClockSkewOrExpired);
         }
 
         if self.seen.contains_key(request_id) {
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                    scoped: false,
+                    req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                    outcome: crate::conformance_trace::ReplayOutcome::ReplayDetected,
+                },
+            );
             return Err(ProtocolError::ReplayDetected);
         }
 
         if self.seen.len() >= self.max_capacity {
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                    scoped: false,
+                    req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                    outcome: crate::conformance_trace::ReplayOutcome::CacheFull,
+                },
+            );
             return Err(ProtocolError::ReplayCacheFull);
         }
 
         self.seen.insert(*request_id, mono_now_ms);
+        #[cfg(feature = "conformance-trace")]
+        crate::conformance_trace::emit(
+            crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                scoped: false,
+                req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                outcome: crate::conformance_trace::ReplayOutcome::Accepted,
+            },
+        );
         Ok(())
     }
 
@@ -177,6 +209,14 @@ impl ScopedReplayGuard {
         mono_now_ms: u64,
     ) -> Result<(), ProtocolError> {
         if wall_now_ms.abs_diff(timestamp_ms) > self.max_clock_skew_ms {
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                    scoped: true,
+                    req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                    outcome: crate::conformance_trace::ReplayOutcome::ClockSkewOrExpired,
+                },
+            );
             return Err(ProtocolError::ClockSkewOrExpired);
         }
         let ttl = self.ttl_ms;
@@ -188,10 +228,26 @@ impl ScopedReplayGuard {
             .keys()
             .any(|(seen_owner, seen_id)| seen_owner == owner && seen_id == request_id)
         {
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                    scoped: true,
+                    req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                    outcome: crate::conformance_trace::ReplayOutcome::ReplayDetected,
+                },
+            );
             return Err(ProtocolError::ReplayDetected);
         }
 
         if self.seen.len() >= self.max_total {
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                    scoped: true,
+                    req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                    outcome: crate::conformance_trace::ReplayOutcome::CacheFull,
+                },
+            );
             return Err(ProtocolError::ReplayCacheFull);
         }
 
@@ -201,11 +257,27 @@ impl ScopedReplayGuard {
             .filter(|(seen_owner, _)| seen_owner == owner)
             .count();
         if owner_count >= self.max_per_owner {
+            #[cfg(feature = "conformance-trace")]
+            crate::conformance_trace::emit(
+                crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                    scoped: true,
+                    req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                    outcome: crate::conformance_trace::ReplayOutcome::CacheFull,
+                },
+            );
             return Err(ProtocolError::ReplayCacheFull);
         }
 
         self.seen
             .insert((owner.to_string(), *request_id), mono_now_ms);
+        #[cfg(feature = "conformance-trace")]
+        crate::conformance_trace::emit(
+            crate::conformance_trace::RuntimeTransition::ReplayChecked {
+                scoped: true,
+                req_tag: crate::conformance_trace::synthetic_req_tag(request_id),
+                outcome: crate::conformance_trace::ReplayOutcome::Accepted,
+            },
+        );
         Ok(())
     }
 }

@@ -506,7 +506,19 @@ pub fn min_satisfying_length(classes: &PasswordPolicyClasses, excluded: &[char])
 pub fn validate_password_policy(
     policy: &PasswordPolicy,
 ) -> Result<ValidatedPasswordPolicy, PolicyValidationError> {
+    #[cfg(feature = "conformance-trace")]
+    let emit_invalid = || {
+        crate::conformance_trace::emit(
+            crate::conformance_trace::RuntimeTransition::PasswordPolicyEvaluated {
+                valid: false,
+                bit_strength: 0,
+            },
+        );
+    };
+
     if policy.length < MIN_PASSWORD_LENGTH || policy.length > MAX_PASSWORD_LENGTH {
+        #[cfg(feature = "conformance-trace")]
+        emit_invalid();
         return Err(PolicyValidationError::simple(
             PolicyErrorCode::InvalidLength,
             format!(
@@ -518,6 +530,8 @@ pub fn validate_password_policy(
     for id in PASSWORD_CLASS_IDS {
         let cfg = policy.classes.get(id);
         if !cfg.enabled && cfg.required {
+            #[cfg(feature = "conformance-trace")]
+            emit_invalid();
             return Err(PolicyValidationError::simple(
                 PolicyErrorCode::DisabledRequiredClass,
                 format!("Required class '{id:?}' cannot be disabled."),
@@ -526,6 +540,8 @@ pub fn validate_password_policy(
     }
 
     if policy.excluded.len() > CANONICAL_ASCII_COUNT {
+        #[cfg(feature = "conformance-trace")]
+        emit_invalid();
         return Err(PolicyValidationError::simple(
             PolicyErrorCode::InvalidExclusion,
             "Too many excluded characters.",
@@ -535,12 +551,16 @@ pub fn validate_password_policy(
     let mut excluded_set = HashSet::new();
     for &ch in &policy.excluded {
         if !is_visible_ascii(ch) {
+            #[cfg(feature = "conformance-trace")]
+            emit_invalid();
             return Err(PolicyValidationError::simple(
                 PolicyErrorCode::InvalidExclusion,
                 "Excluded characters must be visible non-space ASCII (0x21..=0x7E).",
             ));
         }
         if !excluded_set.insert(ch as u8) {
+            #[cfg(feature = "conformance-trace")]
+            emit_invalid();
             return Err(PolicyValidationError::simple(
                 PolicyErrorCode::DuplicateExclusion,
                 format!("Duplicate excluded character '{ch}'."),
@@ -599,6 +619,13 @@ pub fn validate_password_policy(
     );
 
     if !space.ge_2_pow_128() {
+        #[cfg(feature = "conformance-trace")]
+        crate::conformance_trace::emit(
+            crate::conformance_trace::RuntimeTransition::PasswordPolicyEvaluated {
+                valid: false,
+                bit_strength,
+            },
+        );
         let hint = match min_len {
             Some(len) => format!(" Increase length to at least {len} (or enable more characters)."),
             None => " Enable more characters because 128-bit strength cannot be reached within 128 characters.".to_string(),
@@ -617,6 +644,13 @@ pub fn validate_password_policy(
         });
     }
 
+    #[cfg(feature = "conformance-trace")]
+    crate::conformance_trace::emit(
+        crate::conformance_trace::RuntimeTransition::PasswordPolicyEvaluated {
+            valid: true,
+            bit_strength,
+        },
+    );
     Ok(ValidatedPasswordPolicy {
         policy: PasswordPolicy {
             length: policy.length,
@@ -636,13 +670,24 @@ pub fn validate_password_policy(
 /// Builds the full word before checking required classes; never patches characters.
 pub fn generate_password(policy: &PasswordPolicy) -> Result<Zeroizing<String>, ProtocolError> {
     use zeroize::Zeroize;
-    let mut bytes = generate_password_bytes(policy)?;
+    let validated =
+        validate_password_policy(policy).map_err(|e| ProtocolError::PasswordPolicy(e.message))?;
+    #[cfg(feature = "conformance-trace")]
+    let bit_strength = validated.bit_strength;
+    let mut bytes = generate_with_os_rng(&validated)?;
     let raw = std::mem::take(&mut *bytes);
     let s = String::from_utf8(raw).map_err(|e| {
         let mut invalid = e.into_bytes();
         invalid.zeroize();
         ProtocolError::PasswordGeneration("non-UTF-8 generated password".to_string())
     })?;
+    #[cfg(feature = "conformance-trace")]
+    crate::conformance_trace::emit(
+        crate::conformance_trace::RuntimeTransition::PasswordGenerated {
+            length: s.len(),
+            bit_strength,
+        },
+    );
     Ok(Zeroizing::new(s))
 }
 
@@ -652,7 +697,13 @@ pub fn generate_password_bytes(
 ) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
     let validated =
         validate_password_policy(policy).map_err(|e| ProtocolError::PasswordPolicy(e.message))?;
-    generate_with_source(&validated, |buf| {
+    generate_with_os_rng(&validated)
+}
+
+fn generate_with_os_rng(
+    validated: &ValidatedPasswordPolicy,
+) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
+    generate_with_source(validated, |buf| {
         OsRng
             .try_fill_bytes(buf)
             .map_err(|e| ProtocolError::PasswordGeneration(format!("CSPRNG failure: {e}")))

@@ -46,19 +46,62 @@ where
 
     /// Sends the initial 1-byte session demux frame (`[0,0,0,1, demux_byte]`).
     pub async fn send_demux(&mut self, kind: SessionKind) -> Result<(), ProtocolError> {
-        self.send_frame(&[kind.to_byte()]).await
+        let res = self.send_frame(&[kind.to_byte()]).await;
+        #[cfg(feature = "conformance-trace")]
+        if res.is_ok() {
+            let tag = match kind {
+                SessionKind::Pairing => localpass_core::conformance_trace::SessionKindTag::Pairing,
+                SessionKind::Session => localpass_core::conformance_trace::SessionKindTag::Session,
+                SessionKind::Save => localpass_core::conformance_trace::SessionKindTag::Save,
+            };
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::DemuxSent { kind: tag },
+            );
+        }
+        res
     }
 
     /// Reads and validates the initial 1-byte session demux frame.
     pub async fn recv_demux(&mut self) -> Result<SessionKind, ProtocolError> {
         let frame = self.recv_frame().await?;
         if frame.len() != 1 {
+            #[cfg(feature = "conformance-trace")]
+            localpass_core::conformance_trace::emit(
+                localpass_core::conformance_trace::RuntimeTransition::DemuxReceived { kind: None },
+            );
             let _ = self.stream.shutdown().await;
             return Err(ProtocolError::InvalidFrameLength(frame.len() as u32));
         }
         match SessionKind::from_byte(frame[0]) {
-            Ok(kind) => Ok(kind),
+            Ok(kind) => {
+                #[cfg(feature = "conformance-trace")]
+                {
+                    let tag = match kind {
+                        SessionKind::Pairing => {
+                            localpass_core::conformance_trace::SessionKindTag::Pairing
+                        }
+                        SessionKind::Session => {
+                            localpass_core::conformance_trace::SessionKindTag::Session
+                        }
+                        SessionKind::Save => {
+                            localpass_core::conformance_trace::SessionKindTag::Save
+                        }
+                    };
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::DemuxReceived {
+                            kind: Some(tag),
+                        },
+                    );
+                }
+                Ok(kind)
+            }
             Err(err) => {
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::DemuxReceived {
+                        kind: None,
+                    },
+                );
                 let _ = self.stream.shutdown().await;
                 Err(err)
             }
@@ -67,7 +110,12 @@ where
 
     /// Gracefully shuts down the underlying stream.
     pub async fn close(&mut self) -> Result<(), ProtocolError> {
-        self.stream.shutdown().await?;
+        let res = self.stream.shutdown().await;
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::TransportClosed,
+        );
+        res?;
         Ok(())
     }
 }

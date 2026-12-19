@@ -6,11 +6,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
-localpass-core = { path = "../localpass-core" }
-localpass-transport = { path = "../localpass-transport" }
-localpass-vault = { path = "../vault" }
-localpass-pc-helper = { path = "../pc-helper" }
-localpass-phone-sim = { path = "../phone-sim" }
+localpass-core = { path = "../localpass-core", features = ["conformance-trace"] }
+localpass-transport = { path = "../localpass-transport", features = ["conformance-trace"] }
+localpass-vault = { path = "../vault", features = ["conformance-trace"] }
+localpass-pc-helper = { path = "../pc-helper", features = ["conformance-trace"] }
+localpass-phone-sim = { path = "../phone-sim", features = ["conformance-trace"] }
 anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true

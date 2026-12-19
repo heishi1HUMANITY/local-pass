@@ -8,6 +8,7 @@ publish = false
 [features]
 default = []
 ts-export = ["dep:ts-rs"]
+conformance-trace = []
 
 [dependencies]
 thiserror.workspace = true

@@ -17,6 +17,10 @@ required-features = ["ts-export"]
 [features]
 default = []
 ts-export = ["dep:ts-rs", "localpass-core/ts-export"]
+conformance-trace = [
+    "localpass-core/conformance-trace",
+    "localpass-transport/conformance-trace",
+]
 
 [dependencies]
 tempfile.workspace = true

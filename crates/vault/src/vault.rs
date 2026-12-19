@@ -386,65 +386,78 @@ impl Vault {
 
     /// Unlocks the vault by unwrapping the DEK with `wrapper` and decrypting the index & entries.
     pub fn unlock(&mut self, wrapper: &dyn DeviceKeyWrapper) -> Result<(), VaultError> {
-        let dek = wrapper.unwrap_dek(&self.envelope.wrapped_dek)?;
-        let index_bytes = decrypt_vault_index(
-            &dek,
-            &self.envelope.index_nonce,
-            &self.envelope.encrypted_index,
-        )?;
-        let index: EncryptedVaultIndex =
-            decode_cbor_with_limits(index_bytes.as_slice(), VAULT_CBOR_LIMITS)?;
-        if index.v != VAULT_FORMAT_VERSION {
-            return Err(VaultError::InvalidVaultFormat(format!(
-                "unsupported index version {}",
-                index.v
-            )));
-        }
-
-        let mut decrypted = Vec::with_capacity(index.entries.len());
-        for stored in index.entries {
-            let payload_bytes = decrypt_entry_payload(
+        let res = (|| -> Result<(), VaultError> {
+            let dek = wrapper.unwrap_dek(&self.envelope.wrapped_dek)?;
+            let index_bytes = decrypt_vault_index(
                 &dek,
-                &stored.entry_id,
-                &stored.origin,
-                &stored.nonce,
-                &stored.encrypted_secret_payload,
+                &self.envelope.index_nonce,
+                &self.envelope.encrypted_index,
             )?;
-            let mut secret_payload: EntrySecretPayload =
-                decode_cbor_with_limits(payload_bytes.as_slice(), VAULT_CBOR_LIMITS)?;
-            let password_history = match secret_payload.password_history.take() {
-                Some(raw) => {
-                    let raw = Zeroizing::new(raw);
-                    PasswordHistory::decode(&raw)?
-                }
-                None => PasswordHistory::default(),
-            };
-            let entry = VaultEntry {
-                entry_id: stored.entry_id,
-                origin: stored.origin,
-                allow_subdomains: stored.allow_subdomains,
-                username: stored.username,
-                secret: std::mem::take(&mut secret_payload.secret),
-                totp_secret: secret_payload.totp_secret.take(),
-                password_history,
-                created_at: stored.created_at,
-                updated_at: stored.updated_at,
-            };
-            decrypted.push(entry);
-        }
+            let index: EncryptedVaultIndex =
+                decode_cbor_with_limits(index_bytes.as_slice(), VAULT_CBOR_LIMITS)?;
+            if index.v != VAULT_FORMAT_VERSION {
+                return Err(VaultError::InvalidVaultFormat(format!(
+                    "unsupported index version {}",
+                    index.v
+                )));
+            }
 
-        self.dek = Some(dek);
-        self.entries = decrypted;
-        Ok(())
+            let mut decrypted = Vec::with_capacity(index.entries.len());
+            for stored in index.entries {
+                let payload_bytes = decrypt_entry_payload(
+                    &dek,
+                    &stored.entry_id,
+                    &stored.origin,
+                    &stored.nonce,
+                    &stored.encrypted_secret_payload,
+                )?;
+                let mut secret_payload: EntrySecretPayload =
+                    decode_cbor_with_limits(payload_bytes.as_slice(), VAULT_CBOR_LIMITS)?;
+                let password_history = match secret_payload.password_history.take() {
+                    Some(raw) => {
+                        let raw = Zeroizing::new(raw);
+                        PasswordHistory::decode(&raw)?
+                    }
+                    None => PasswordHistory::default(),
+                };
+                let entry = VaultEntry {
+                    entry_id: stored.entry_id,
+                    origin: stored.origin,
+                    allow_subdomains: stored.allow_subdomains,
+                    username: stored.username,
+                    secret: std::mem::take(&mut secret_payload.secret),
+                    totp_secret: secret_payload.totp_secret.take(),
+                    password_history,
+                    created_at: stored.created_at,
+                    updated_at: stored.updated_at,
+                };
+                decrypted.push(entry);
+            }
+
+            self.dek = Some(dek);
+            self.entries = decrypted;
+            Ok(())
+        })();
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::VaultUnlocked { ok: res.is_ok() },
+        );
+        res
     }
 
     /// Locks the vault, zeroizing the in-memory DEK and all decrypted entries.
     pub fn lock(&mut self) {
+        #[cfg(feature = "conformance-trace")]
+        let was_unlocked = self.dek.is_some();
         for entry in &mut self.entries {
             entry.zeroize();
         }
         self.entries.clear();
         self.dek = None;
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::VaultLocked { was_unlocked },
+        );
     }
 
     /// Re-encrypts the vault index and persists it atomically to disk (if file-backed).
@@ -468,15 +481,56 @@ impl Vault {
     }
 
     fn commit_entries(&mut self, next_entries: Vec<VaultEntry>) -> Result<(), VaultError> {
-        let dek = self.dek.as_ref().ok_or(VaultError::Locked)?;
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::VaultWriteStarted,
+        );
+        let dek = match self.dek.as_ref() {
+            Some(dek) => dek,
+            None => {
+                #[cfg(feature = "conformance-trace")]
+                localpass_core::conformance_trace::emit(
+                    localpass_core::conformance_trace::RuntimeTransition::VaultWriteCommitted {
+                        ok: false,
+                        entry_count: self.entries.len(),
+                    },
+                );
+                return Err(VaultError::Locked);
+            }
+        };
         if let Some(path) = &self.path {
-            let (index_nonce, encrypted_index) = Self::encrypt_entries(dek, &next_entries)?;
+            let (index_nonce, encrypted_index) = match Self::encrypt_entries(dek, &next_entries) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    #[cfg(feature = "conformance-trace")]
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::VaultWriteCommitted {
+                            ok: false,
+                            entry_count: self.entries.len(),
+                        },
+                    );
+                    return Err(err);
+                }
+            };
             let candidate = VaultFileEnvelope {
                 v: self.envelope.v,
                 wrapped_dek: self.envelope.wrapped_dek.clone(),
                 index_nonce,
                 encrypted_index,
             };
+            #[cfg(feature = "conformance-trace")]
+            {
+                if let Err(err) = write_envelope_atomic(path, &candidate) {
+                    localpass_core::conformance_trace::emit(
+                        localpass_core::conformance_trace::RuntimeTransition::VaultWriteCommitted {
+                            ok: false,
+                            entry_count: self.entries.len(),
+                        },
+                    );
+                    return Err(err);
+                }
+            }
+            #[cfg(not(feature = "conformance-trace"))]
             write_envelope_atomic(path, &candidate)?;
             self.envelope = candidate;
         }
@@ -484,6 +538,13 @@ impl Vault {
             entry.zeroize();
         }
         self.entries = next_entries;
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::VaultWriteCommitted {
+                ok: true,
+                entry_count: self.entries.len(),
+            },
+        );
         Ok(())
     }
 
@@ -618,32 +679,48 @@ impl Vault {
 
     /// Imports entries from a restored `VaultSnapshot`, canonicalizing origins and persisting.
     pub fn restore_snapshot(&mut self, snapshot: VaultSnapshot) -> Result<(), VaultError> {
-        if !self.is_unlocked() {
-            return Err(VaultError::Locked);
-        }
-        let validator = OriginValidator::new(true);
-        let mut imported = Vec::with_capacity(snapshot.entries.len());
-        let mut ids = std::collections::HashSet::new();
-        for entry in &snapshot.entries {
-            if entry.entry_id.is_empty()
-                || entry.entry_id.chars().count() > 128
-                || entry.entry_id.chars().any(char::is_control)
-                || !ids.insert(&entry.entry_id)
-            {
-                return Err(VaultError::InvalidBackupFormat(
-                    "invalid or duplicate vault entry ID".into(),
-                ));
+        #[cfg(feature = "conformance-trace")]
+        let count = snapshot.entries.len();
+        let res = (|| -> Result<(), VaultError> {
+            if !self.is_unlocked() {
+                return Err(VaultError::Locked);
             }
-            if let Some(secret) = &entry.totp_secret {
-                crate::totp::decode_totp_secret(secret)?;
+            let validator = OriginValidator::new(true);
+            let mut imported = Vec::with_capacity(snapshot.entries.len());
+            let mut ids = std::collections::HashSet::new();
+            for entry in &snapshot.entries {
+                if entry.entry_id.is_empty()
+                    || entry.entry_id.chars().count() > 128
+                    || entry.entry_id.chars().any(char::is_control)
+                    || !ids.insert(&entry.entry_id)
+                {
+                    return Err(VaultError::InvalidBackupFormat(
+                        "invalid or duplicate vault entry ID".into(),
+                    ));
+                }
+                if let Some(secret) = &entry.totp_secret {
+                    crate::totp::decode_totp_secret(secret)?;
+                }
+                let canon = validator.canonicalize(&entry.origin)?;
+                let mut cloned = VaultEntry::from(entry);
+                cloned.origin = canon.canonical;
+                imported.push(cloned);
             }
-            let canon = validator.canonicalize(&entry.origin)?;
-            let mut cloned = VaultEntry::from(entry);
-            cloned.origin = canon.canonical;
-            imported.push(cloned);
-        }
-        self.commit_entries(imported)?;
-        Ok(())
+            self.commit_entries(imported)?;
+            Ok(())
+        })();
+        #[cfg(feature = "conformance-trace")]
+        localpass_core::conformance_trace::emit(
+            localpass_core::conformance_trace::RuntimeTransition::VaultSnapshotRestored {
+                ok: res.is_ok(),
+                entry_count: if res.is_ok() {
+                    count
+                } else {
+                    self.entries.len()
+                },
+            },
+        );
+        res
     }
 
     fn encrypt_entries(
