@@ -118,6 +118,8 @@ test("property: BackgroundController strictly enforces max_use_ttl_ms <= 5000 ac
         deliveredCount++;
         return { ok: true, filledFields: 2 };
       },
+      prepareFillTarget: async () => ({ ok: true, requestToken: `tok-${i}` }),
+      releaseFillTarget: async () => undefined,
       now: () => 1_700_000_000_000,
     });
 
@@ -158,6 +160,8 @@ test("property: BackgroundController single-flight mutex and received_at_ms skew
         deliveredCount += 1;
         return { ok: true, filledFields: 2 };
       },
+      prepareFillTarget: async () => ({ ok: true, requestToken: `tok-${i}` }),
+      releaseFillTarget: async () => undefined,
       now: () => baseNow,
     });
 

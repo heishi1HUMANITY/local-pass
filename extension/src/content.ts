@@ -1,19 +1,23 @@
-import { createNativeDomAccess, isTrulyVisible } from "./content/dom-safe.js";
+import { createNativeDomAccess, getDeepActiveElement, isTrulyVisible } from "./content/dom-safe.js";
 import { handleSaveContentMessage, initSaveContentListeners } from "./content-save.js";
 import {
-  findAssociatedUsernameInput,
   recordPasswordGesture,
   matchesPasswordGesture,
   type GestureProof,
   findPasswordInputs,
   injectCredentialsIntoDom,
+  isPendingFillTargetValid,
   prepareInlineFillTarget,
+  preparePopupFillTarget,
   resolveContentInjectOptions,
+  shouldInvalidatePendingFillOnFocus,
   type PendingContentFillState,
 } from "./content-core.js";
 import type {
   BackgroundResponse,
   InjectCredentialsMessage,
+  PrepareFillTargetMessage,
+  ReleaseFillTargetMessage,
 } from "./shared/protocol.js";
 import { clearTimer, scheduleUiTimeout, type TimerHandle } from "./shared/timers.js";
 
@@ -214,26 +218,26 @@ function createRequestToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function sendCancelFill(): void {
+function sendCancelFill(requestToken?: string): void {
   try {
     void chrome.runtime
-      .sendMessage({ type: "LOCALPASS_CANCEL_FILL" })
+      .sendMessage({
+        type: "LOCALPASS_CANCEL_FILL",
+        ...(requestToken ? { requestToken } : {}),
+      })
       ?.catch?.(() => undefined);
   } catch {
     // Ignore invalidated extension context during page teardown.
   }
 }
 
-const NON_FIELD_INPUT_TYPES = new Set([
-  "checkbox",
-  "radio",
-  "button",
-  "submit",
-  "reset",
-  "hidden",
-  "file",
-  "image",
-]);
+function checkPendingFillValidity(dom = createNativeDomAccess(document)): void {
+  if (!pendingFill || pendingFill.invalidated) return;
+  if (!isPendingFillTargetValid(document, pendingFill, dom)) {
+    pendingFill.invalidated = true;
+    sendCancelFill(pendingFill.token);
+  }
+}
 
 async function requestFill(
   btn: HTMLButtonElement,
@@ -241,10 +245,10 @@ async function requestFill(
 ): Promise<void> {
   if (state !== "active") return;
   const requestGeneration = generation;
-  if (pendingFill !== null) {
+  if (pendingFill !== null && !pendingFill.invalidated) {
     if (pendingFill.input === input) return;
     pendingFill.invalidated = true;
-    sendCancelFill();
+    sendCancelFill(pendingFill.token);
     showToast("Previous fill request cancelled.", "info");
     return;
   }
@@ -260,8 +264,16 @@ async function requestFill(
     return;
   }
 
+  let initialActiveElement: Element | null = null;
+  try {
+    initialActiveElement = getDeepActiveElement(document, dom);
+  } catch {
+    showToast("Target password field is no longer active.", "error");
+    return;
+  }
+
   const token = createRequestToken();
-  pendingFill = { token, input, invalidated: false };
+  pendingFill = { token, action: "login", input, initialActiveElement, invalidated: false };
   btn.dataset.loading = "true";
   showToast("Waiting for LocalPass approval on phone...", "info");
 
@@ -336,14 +348,7 @@ function syncPasswordTriggers(): void {
     }
   }
 
-  if (
-    pendingFill &&
-    !pendingFill.invalidated &&
-    (!currentSet.has(pendingFill.input) || !dom.connected(pendingFill.input))
-  ) {
-    pendingFill.invalidated = true;
-    sendCancelFill();
-  }
+  checkPendingFillValidity(dom);
 
   if (passwordInputs.length === 0) return;
   const shadow = ensureOverlay();
@@ -373,27 +378,18 @@ function handleFieldFocus(event: FocusEvent): void {
     const proof = gestureProof;
     gestureProof = null;
     const target = event.target;
-    if (target instanceof HTMLInputElement) {
-      const dom = createNativeDomAccess(document);
-      if (!dom) return;
+    const dom = createNativeDomAccess(document);
+    if (target instanceof HTMLInputElement && dom) {
       const targetType = dom.type(target).toLowerCase();
       if (targetType === "password") {
         if (matchesPasswordGesture(proof, target, event.isTrusted, documentHasFocus.call(document), performance.now())) {
           activePasswordInput = target;
         }
       }
-      if (
-        pendingFill &&
-        !pendingFill.invalidated &&
-        target !== pendingFill.input &&
-        !NON_FIELD_INPUT_TYPES.has(targetType)
-      ) {
-        const associatedUser = findAssociatedUsernameInput(pendingFill.input);
-        if (targetType === "password" || target !== associatedUser) {
-          pendingFill.invalidated = true;
-          sendCancelFill();
-        }
-      }
+    }
+    if (target instanceof Element && shouldInvalidatePendingFillOnFocus(pendingFill, target, document, dom)) {
+      pendingFill!.invalidated = true;
+      sendCancelFill(pendingFill!.token);
     }
     scheduleSync();
 }
@@ -401,7 +397,7 @@ function handleFieldFocus(event: FocusEvent): void {
 function cancelPendingFillOnUnload(): void {
   if (pendingFill && !pendingFill.invalidated) {
     pendingFill.invalidated = true;
-    sendCancelFill();
+    sendCancelFill(pendingFill.token);
   }
 }
 
@@ -414,19 +410,72 @@ function onAutofillMessage(message: unknown, sender: chrome.runtime.MessageSende
   if (!isBackgroundSender(sender) || state !== "active") return false;
   const saveResult = window.location.protocol === "https:" ? handleSaveContentMessage(message) : null;
   if (saveResult) { sendResponse(saveResult); return false; }
-  if (
-    !message ||
-    typeof message !== "object" ||
-    (message as { type?: unknown }).type !== "LOCALPASS_INJECT_CREDENTIALS"
-  ) {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+  const msgType = (message as { type?: unknown }).type;
+
+  if (msgType === "LOCALPASS_RELEASE_FILL_TARGET") {
+    const releaseMsg = message as ReleaseFillTargetMessage;
+    if (typeof releaseMsg.requestToken === "string" && pendingFill?.token === releaseMsg.requestToken) {
+      pendingFill.invalidated = true;
+      pendingFill = null;
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msgType === "LOCALPASS_PREPARE_FILL_TARGET") {
+    const prepMsg = message as PrepareFillTargetMessage;
+    if (prepMsg.action !== "login" && prepMsg.action !== "totp") {
+      sendResponse({ ok: false, errorCode: "INVALID_REQUEST", error: "Invalid fill action." });
+      return false;
+    }
+    if (typeof prepMsg.expectedOrigin !== "string") {
+      sendResponse({ ok: false, errorCode: "ORIGIN_MISMATCH", error: "Missing expected origin." });
+      return false;
+    }
+    const prepared = preparePopupFillTarget({
+      doc: document,
+      currentOrigin: window.location.origin,
+      expectedOrigin: prepMsg.expectedOrigin,
+      action: prepMsg.action,
+      activePasswordInput,
+      dom: createNativeDomAccess(document),
+    });
+    if (!prepared.ok) {
+      sendResponse(prepared);
+      return false;
+    }
+    if (pendingFill) {
+      pendingFill.invalidated = true;
+    }
+    const token = createRequestToken();
+    pendingFill = {
+      token,
+      action: prepMsg.action,
+      input: prepared.input,
+      initialActiveElement: prepared.initialActiveElement,
+      invalidated: false,
+    };
+    sendResponse({ ok: true, requestToken: token });
+    return false;
+  }
+
+  if (msgType !== "LOCALPASS_INJECT_CREDENTIALS") {
     return false;
   }
 
   const injectMsg = message as InjectCredentialsMessage;
+  if (pendingFill && pendingFill.token === injectMsg.requestToken && !pendingFill.invalidated) {
+    if (!isPendingFillTargetValid(document, pendingFill, createNativeDomAccess(document))) {
+      pendingFill.invalidated = true;
+    }
+  }
   const injectOpts = resolveContentInjectOptions({
     requestToken: injectMsg.requestToken,
+    action: injectMsg.action,
     pendingFill,
-    activePasswordInput,
   });
   let ack;
   try {
@@ -434,11 +483,12 @@ function onAutofillMessage(message: unknown, sender: chrome.runtime.MessageSende
       doc: document,
       currentOrigin: window.location.origin,
       message: injectMsg,
-      preferredPasswordInput: injectOpts.preferredPasswordInput,
+      preferredTargetInput: injectOpts.preferredTargetInput,
+      initialActiveElement: injectOpts.initialActiveElement,
       strictTargetBinding: injectOpts.strictTargetBinding,
     });
   } finally {
-    if (injectOpts.clearPendingFill) {
+    if (injectOpts.clearPendingFill && pendingFill?.token === injectMsg.requestToken) {
       pendingFill = null;
     }
   }
@@ -463,11 +513,14 @@ function activateAutofill(): void {
   window.addEventListener("resize", scheduleSync, true);
   chrome.runtime.onMessage.addListener(onAutofillMessage);
   observer = new MutationObserver((mutations) => {
-    if (mutations.some((mutation) => mutation.target !== overlayHost)) scheduleSync();
+    if (mutations.some((mutation) => mutation.target !== overlayHost)) {
+      checkPendingFillValidity();
+      scheduleSync();
+    }
   });
   const target = document.documentElement ?? document.body;
   if (target) observer.observe(target, { childList: true, subtree: true, attributes: true,
-    attributeFilter: ["type", "style", "class", "disabled", "readonly"] });
+    attributeFilter: ["type", "style", "class", "disabled", "readonly", "hidden", "inert", "autocomplete", "name", "id", "placeholder", "role"] });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", scheduleSync, { once: true });
   else scheduleSync();
 }

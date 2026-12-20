@@ -5,9 +5,21 @@ import {
 } from "./shared/runtime-observer.js";
 import {
   MAX_USE_TTL_MS,
+  type FillAction,
   type InjectCredentialsAck,
   type InjectCredentialsMessage,
 } from "./shared/protocol.js";
+
+export const NON_FIELD_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "hidden",
+  "file",
+  "image",
+]);
 
 export interface InputSetterContext {
   EventCtor: typeof Event;
@@ -31,7 +43,7 @@ export function matchesPasswordGesture(proof: GestureProof, target: HTMLInputEle
 function isFillableInput(el: HTMLInputElement, dom: DomAccessAdapter): boolean {
   try {
     return !dom.disabled(el) && !dom.readOnly(el) && isTrulyVisible(el, dom) &&
-      !["hidden", "submit", "button", "reset", "checkbox", "radio", "file", "image"].includes(dom.type(el).toLowerCase());
+      !NON_FIELD_INPUT_TYPES.has(dom.type(el).toLowerCase());
   } catch { return false; }
 }
 
@@ -118,7 +130,7 @@ function findUsernameInScope(
   return null;
 }
 
-export function findOtpInput(doc: Document, dom: DomAccessAdapter): HTMLInputElement | null {
+export function findOtpCandidates(doc: Document, dom: DomAccessAdapter): HTMLInputElement[] {
   const inputs = dom.queryInputs(doc).filter((input) =>
     isFillableInput(input, dom) && ["text", "tel", "number"].includes(dom.type(input).toLowerCase()) &&
     dom.attribute(input, "role")?.toLowerCase() !== "searchbox"
@@ -126,15 +138,40 @@ export function findOtpInput(doc: Document, dom: DomAccessAdapter): HTMLInputEle
   const autocomplete = inputs.filter((input) =>
     dom.attribute(input, "autocomplete")?.toLowerCase().split(/\s+/).includes("one-time-code")
   );
-  if (autocomplete.length > 0) return autocomplete.length === 1 ? autocomplete[0] ?? null : null;
-  const candidates = inputs.filter((input) => {
+  if (autocomplete.length > 0) return autocomplete;
+  return inputs.filter((input) => {
     const identity = ["name", "id", "placeholder"].map((attr) => dom.attribute(input, attr) ?? "").join(" ");
     const tokens = (dom.attribute(input, "autocomplete") ?? "").toLowerCase().trim();
     return !dom.closest(input, 'header, [role="search"]') &&
       !/postal|zip|promo|coupon|discount|country|referral|search/i.test(identity) &&
       (tokens === "" || tokens === "off" || tokens === "on") && /otp|code|2fa/i.test(identity);
   });
+}
+
+export function findOtpInput(doc: Document, dom: DomAccessAdapter): HTMLInputElement | null {
+  const candidates = findOtpCandidates(doc, dom);
   return candidates.length === 1 ? candidates[0] ?? null : null;
+}
+
+function isEligibleFocusField(el: Element, doc: Document, dom: DomAccessAdapter): boolean {
+  try {
+    const isInput = dom.matches(el, "input") || dom.queryInputs(doc).includes(el as HTMLInputElement);
+    if (!isInput) return false;
+    return !NON_FIELD_INPUT_TYPES.has(dom.type(el as HTMLInputElement).toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function safeGetDeepActiveElement(
+  doc: Document,
+  dom: DomAccessAdapter
+): { ok: true; element: Element | null } | { ok: false } {
+  try {
+    return { ok: true, element: getDeepActiveElement(doc, dom) };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /**
@@ -153,6 +190,8 @@ export interface InjectParams {
   currentOrigin: string;
   message: InjectCredentialsMessage;
   preferredPasswordInput?: HTMLInputElement | null;
+  preferredTargetInput?: HTMLInputElement | null;
+  initialActiveElement?: Element | null;
   strictTargetBinding?: boolean;
   now?: () => number;
   ctx?: InputSetterContext;
@@ -207,12 +246,22 @@ export function injectCredentialsIntoDom(
       };
     }
 
-    if (params.strictTargetBinding === true && params.preferredPasswordInput == null) {
+    const strictBinding =
+      params.strictTargetBinding ?? (typeof message.requestToken === "string");
+    const boundTarget =
+      params.preferredTargetInput !== undefined
+        ? params.preferredTargetInput
+        : (params.preferredPasswordInput ?? null);
+
+    if (strictBinding && boundTarget == null) {
       params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
       return {
         ok: false,
         filledFields: 0,
-        error: "Bound password input is no longer active.",
+        error:
+          message.action === "totp"
+            ? "Bound OTP input is no longer active."
+            : "Bound password input is no longer active.",
       };
     }
 
@@ -222,29 +271,77 @@ export function injectCredentialsIntoDom(
       return { ok: false, filledFields: 0, error: "Native DOM access unavailable." };
     }
     if (message.action === "totp") {
-      const input = findOtpInput(params.doc, dom);
-      if (!input || !/^\d{6}$/.test(message.secret)) {
+      if (!/^\d{6}$/.test(message.secret)) {
         params.onTransition?.({ kind: "content_inject_rejected", reason: "otp", originTag });
         return { ok: false, filledFields: 0, error: "No unambiguous OTP input or valid code." };
       }
-      setNativeInputValue(input, message.secret, dom);
+      const liveOtp = findOtpInput(params.doc, dom);
+      if (boundTarget != null) {
+        const active = safeGetDeepActiveElement(params.doc, dom);
+        if (!active.ok) {
+          params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
+          return {
+            ok: false,
+            filledFields: 0,
+            error: "Unable to verify active focus target before OTP injection.",
+          };
+        }
+        const focusedOtherField =
+          active.element != null &&
+          active.element !== boundTarget &&
+          active.element !== params.initialActiveElement &&
+          isEligibleFocusField(active.element, params.doc, dom);
+        if (!dom.connected(boundTarget) || liveOtp !== boundTarget || focusedOtherField) {
+          params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
+          return {
+            ok: false,
+            filledFields: 0,
+            error: "Bound OTP input changed or is no longer fillable.",
+          };
+        }
+        setNativeInputValue(boundTarget, message.secret, dom);
+        params.onTransition?.({ kind: "content_inject_delivered", filledFields: 1, originTag });
+        return { ok: true, filledFields: 1 };
+      }
+      if (!liveOtp) {
+        params.onTransition?.({ kind: "content_inject_rejected", reason: "otp", originTag });
+        return { ok: false, filledFields: 0, error: "No unambiguous OTP input or valid code." };
+      }
+      setNativeInputValue(liveOtp, message.secret, dom);
       params.onTransition?.({ kind: "content_inject_delivered", filledFields: 1, originTag });
       return { ok: true, filledFields: 1 };
     }
 
     const passwordInputs = findPasswordInputs(params.doc, dom);
     let targetPassword: HTMLInputElement | null = null;
-    if (params.preferredPasswordInput != null) {
-      const bound = params.preferredPasswordInput;
-      const activeEl = getDeepActiveElement(params.doc, dom);
+    if (boundTarget != null) {
+      const bound = boundTarget;
+      const active = safeGetDeepActiveElement(params.doc, dom);
+      if (!active.ok) {
+        params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
+        return {
+          ok: false,
+          filledFields: 0,
+          error: "Unable to verify active focus target before password injection.",
+        };
+      }
+      const activeEl = active.element;
       const focusedOtherPassword =
         activeEl != null &&
         activeEl !== bound &&
         passwordInputs.includes(activeEl as HTMLInputElement);
+      const focusedOtherField =
+        params.initialActiveElement !== undefined &&
+        activeEl != null &&
+        activeEl !== bound &&
+        activeEl !== params.initialActiveElement &&
+        isEligibleFocusField(activeEl, params.doc, dom) &&
+        activeEl !== findAssociatedUsernameInput(bound, dom);
       if (
         !dom.connected(bound) ||
         !passwordInputs.includes(bound) ||
-        focusedOtherPassword
+        focusedOtherPassword ||
+        focusedOtherField
       ) {
         params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
         return {
@@ -285,7 +382,12 @@ export function injectCredentialsIntoDom(
     }
 
     const currentPasswords = findPasswordInputs(params.doc, dom);
-    const activeElement = getDeepActiveElement(params.doc, dom);
+    const activeAfterUsername = safeGetDeepActiveElement(params.doc, dom);
+    if (!activeAfterUsername.ok) {
+      params.onTransition?.({ kind: "content_inject_rejected", reason: "field", originTag });
+      return { ok: false, filledFields, error: "Password input changed before injection." };
+    }
+    const activeElement = activeAfterUsername.element;
     if (!dom.connected(targetPassword) || !currentPasswords.includes(targetPassword) ||
         (activeElement != null && activeElement !== targetPassword &&
          currentPasswords.includes(activeElement as HTMLInputElement))) {
@@ -305,8 +407,219 @@ export function injectCredentialsIntoDom(
 
 export interface PendingContentFillState {
   readonly token: string;
+  readonly action: FillAction;
   readonly input: HTMLInputElement;
+  readonly initialActiveElement?: Element | null;
   invalidated: boolean;
+}
+
+export type PreparePopupTargetResult =
+  | {
+      ok: true;
+      input: HTMLInputElement;
+      initialActiveElement: Element | null;
+    }
+  | {
+      ok: false;
+      errorCode: string;
+      error: string;
+    };
+
+export function preparePopupFillTarget(params: {
+  doc: Document;
+  currentOrigin: string;
+  expectedOrigin: string;
+  action: FillAction;
+  activePasswordInput?: HTMLInputElement | null;
+  dom?: DomAccessAdapter | null;
+}): PreparePopupTargetResult {
+  if (
+    !params.currentOrigin ||
+    params.currentOrigin === "null" ||
+    params.currentOrigin !== params.expectedOrigin
+  ) {
+    return {
+      ok: false,
+      errorCode: "ORIGIN_MISMATCH",
+      error: "Frame origin mismatch while binding fill target.",
+    };
+  }
+
+  const dom = params.dom !== undefined ? params.dom : createNativeDomAccess(params.doc);
+  if (!dom) {
+    return {
+      ok: false,
+      errorCode: "DOM_UNAVAILABLE",
+      error: "Native DOM access unavailable.",
+    };
+  }
+
+  const active = safeGetDeepActiveElement(params.doc, dom);
+  if (!active.ok) {
+    return {
+      ok: false,
+      errorCode: "TARGET_UNAVAILABLE",
+      error: "Unable to verify active focus target.",
+    };
+  }
+
+  if (params.action === "totp") {
+    const otpCandidates = findOtpCandidates(params.doc, dom);
+    if (otpCandidates.length === 0) {
+      return {
+        ok: false,
+        errorCode: "NO_TARGET_FIELD",
+        error: "No fillable OTP input found on this page.",
+      };
+    }
+    if (otpCandidates.length > 1) {
+      return {
+        ok: false,
+        errorCode: "AMBIGUOUS_TARGET",
+        error: "Multiple OTP inputs found on this page.",
+      };
+    }
+    const targetOtp = otpCandidates[0]!;
+    if (!dom.connected(targetOtp)) {
+      return {
+        ok: false,
+        errorCode: "NO_TARGET_FIELD",
+        error: "No fillable OTP input found on this page.",
+      };
+    }
+    return {
+      ok: true,
+      input: targetOtp,
+      initialActiveElement: active.element,
+    };
+  }
+
+  const passwordInputs = findPasswordInputs(params.doc, dom);
+  const preferred = params.activePasswordInput ?? null;
+  if (preferred != null) {
+    const focusedOtherPassword =
+      active.element != null &&
+      active.element !== preferred &&
+      passwordInputs.includes(active.element as HTMLInputElement);
+    if (!dom.connected(preferred) || !passwordInputs.includes(preferred) || focusedOtherPassword) {
+      return {
+        ok: false,
+        errorCode: "TARGET_CHANGED",
+        error: "Bound password input changed or is no longer fillable.",
+      };
+    }
+    return {
+      ok: true,
+      input: preferred,
+      initialActiveElement: active.element,
+    };
+  }
+  if (passwordInputs.length === 1) {
+    return {
+      ok: true,
+      input: passwordInputs[0]!,
+      initialActiveElement: active.element,
+    };
+  }
+  if (passwordInputs.length > 1) {
+    return {
+      ok: false,
+      errorCode: "AMBIGUOUS_TARGET",
+      error: "Multiple password inputs found; click LocalPass on the target field.",
+    };
+  }
+  return {
+    ok: false,
+    errorCode: "NO_TARGET_FIELD",
+    error: "No fillable password input found on this page.",
+  };
+}
+
+export function shouldInvalidatePendingFillOnFocus(
+  pending: PendingContentFillState | null,
+  target: Element | null,
+  doc: Document,
+  dom = createNativeDomAccess(doc)
+): boolean {
+  if (!pending || pending.invalidated || !target || target === pending.input || !dom) {
+    return false;
+  }
+  if (!isEligibleFocusField(target, doc, dom)) {
+    return false;
+  }
+  try {
+    const targetType = dom.type(target as HTMLInputElement).toLowerCase();
+    if (pending.action === "totp") {
+      return true;
+    }
+    if (targetType === "password") {
+      return true;
+    }
+    const associatedUser = findAssociatedUsernameInput(pending.input, dom);
+    return target !== associatedUser;
+  } catch {
+    return true;
+  }
+}
+
+export function isPendingFillTargetValid(
+  doc: Document,
+  pending: PendingContentFillState | null,
+  dom = createNativeDomAccess(doc)
+): boolean {
+  if (!pending || pending.invalidated || !dom) {
+    return false;
+  }
+  try {
+    if (!dom.connected(pending.input)) {
+      return false;
+    }
+    const active = safeGetDeepActiveElement(doc, dom);
+    if (!active.ok) {
+      return false;
+    }
+    const activeEl = active.element;
+    if (pending.action === "totp") {
+      if (findOtpInput(doc, dom) !== pending.input) {
+        return false;
+      }
+      if (
+        activeEl != null &&
+        activeEl !== pending.input &&
+        activeEl !== pending.initialActiveElement &&
+        isEligibleFocusField(activeEl, doc, dom)
+      ) {
+        return false;
+      }
+      return true;
+    }
+
+    const passwordInputs = findPasswordInputs(doc, dom);
+    if (!passwordInputs.includes(pending.input)) {
+      return false;
+    }
+    if (
+      activeEl != null &&
+      activeEl !== pending.input &&
+      passwordInputs.includes(activeEl as HTMLInputElement)
+    ) {
+      return false;
+    }
+    if (
+      activeEl != null &&
+      activeEl !== pending.input &&
+      activeEl !== pending.initialActiveElement &&
+      isEligibleFocusField(activeEl, doc, dom)
+    ) {
+      const associatedUser = findAssociatedUsernameInput(pending.input, dom);
+      if (activeEl !== associatedUser) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function prepareInlineFillTarget(
@@ -316,14 +629,18 @@ export function prepareInlineFillTarget(
   dom = createNativeDomAccess(doc)
 ): boolean {
   if (!dom) return false;
-  if (getDeepActiveElement(doc, dom) !== input) {
+  const before = safeGetDeepActiveElement(doc, dom);
+  if (!before.ok) return false;
+  if (before.element !== input) {
     focusInput(input);
   }
   const passwordInputs = findPasswordInputs(doc, dom);
   if (!dom.connected(input) || !passwordInputs.includes(input)) {
     return false;
   }
-  const activeEl = getDeepActiveElement(doc, dom);
+  const after = safeGetDeepActiveElement(doc, dom);
+  if (!after.ok) return false;
+  const activeEl = after.element;
   if (
     activeEl != null &&
     activeEl !== input &&
@@ -336,27 +653,27 @@ export function prepareInlineFillTarget(
 
 export function resolveContentInjectOptions(params: {
   requestToken?: string;
+  action?: FillAction;
   pendingFill: PendingContentFillState | null;
-  activePasswordInput: HTMLInputElement | null;
 }): {
+  preferredTargetInput: HTMLInputElement | null;
   preferredPasswordInput: HTMLInputElement | null;
-  strictTargetBinding: boolean;
+  initialActiveElement?: Element | null;
+  strictTargetBinding: true;
   clearPendingFill: boolean;
 } {
-  if (typeof params.requestToken === "string") {
-    const matched =
-      params.pendingFill !== null &&
-      params.pendingFill.token === params.requestToken &&
-      !params.pendingFill.invalidated;
-    return {
-      preferredPasswordInput: matched ? params.pendingFill!.input : null,
-      strictTargetBinding: true,
-      clearPendingFill: params.pendingFill?.token === params.requestToken,
-    };
-  }
+  const hasToken = typeof params.requestToken === "string" && params.requestToken.length > 0;
+  const tokenMatches =
+    hasToken && params.pendingFill !== null && params.pendingFill.token === params.requestToken;
+  const actionMatches =
+    params.action === undefined || params.pendingFill?.action === params.action;
+  const matched = tokenMatches && !params.pendingFill!.invalidated && actionMatches;
+  const target = matched ? params.pendingFill!.input : null;
   return {
-    preferredPasswordInput: params.activePasswordInput,
-    strictTargetBinding: false,
-    clearPendingFill: false,
+    preferredTargetInput: target,
+    preferredPasswordInput: target,
+    ...(matched ? { initialActiveElement: params.pendingFill!.initialActiveElement } : {}),
+    strictTargetBinding: true as const,
+    clearPendingFill: tokenMatches,
   };
 }

@@ -2,7 +2,12 @@ import { mockDom } from "./dom-adapter.js";
 import assert from "node:assert/strict";
 import { BackgroundController, type TabInfo } from "../src/background-core.js";
 import { SaveBroker } from "../src/background-save.js";
-import { injectCredentialsIntoDom as nativeInjectCredentialsIntoDom } from "../src/content-core.js";
+import {
+  injectCredentialsIntoDom as nativeInjectCredentialsIntoDom,
+  preparePopupFillTarget,
+  resolveContentInjectOptions,
+  type PendingContentFillState,
+} from "../src/content-core.js";
 
 const injectCredentialsIntoDom: typeof nativeInjectCredentialsIntoDom = (params) => nativeInjectCredentialsIntoDom({ ...params, dom: mockDom(params.doc, params.ctx) });
 import { permitsGesture, resolveSaveSubmission } from "../src/content-save-policy.js";
@@ -101,6 +106,22 @@ function createDomForFill() {
       form: sharedForm,
       ownerDocument: doc,
       getAttribute: () => null,
+      getBoundingClientRect: () => ({ width: 120, height: 24 }),
+      matches: () => false,
+      closest: () => null,
+      dispatchEvent: () => true,
+    },
+    {
+      tagName: "INPUT",
+      type: "text",
+      value: "",
+      disabled: false,
+      readOnly: false,
+      hidden: false,
+      parentElement: null,
+      form: sharedForm,
+      ownerDocument: doc,
+      getAttribute: (name) => (name === "autocomplete" ? "one-time-code" : null),
       getBoundingClientRect: () => ({ width: 120, height: 24 }),
       matches: () => false,
       closest: () => null,
@@ -234,6 +255,8 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 async function executeProtocolScenario(
@@ -277,6 +300,8 @@ async function executeProtocolScenario(
     },
     queryActiveTab: async () => ({ id: 1, url: pendingTopUrl }),
     getTab: async (tabId) => ({ id: tabId, url: pendingTopUrl }),
+    prepareFillTarget: async () => ({ ok: true, requestToken: "proto-tok" }),
+    releaseFillTarget: async () => undefined,
     sendTabMessage: async (_tabId, msg) =>
       injectCredentialsIntoDom({
         doc,
@@ -468,6 +493,8 @@ async function executeAutofillScenario(
     getTabResolve: ((tab: TabInfo | null) => void) | null;
   } = { nativeResolve: null, getTabResolve: null };
   let inFlightFill: Promise<{ ok: boolean; errorCode?: string }> | null = null;
+  let pendingFill: PendingContentFillState | null = null;
+  let tokenSeq = 1;
 
   const controller = new BackgroundController({
     sendNativeMessage: async <T>(_host: string, msg: NativeCommand): Promise<NativeResponse<T>> => {
@@ -483,15 +510,55 @@ async function executeAutofillScenario(
       new Promise<TabInfo | null>((resolve) => {
         pending.getTabResolve = (tab) => resolve(tab ? { ...tab, id: tabId } : null);
       }),
-    sendTabMessage: async (_tabId, msg: InjectCredentialsMessage): Promise<InjectCredentialsAck> =>
-      injectCredentialsIntoDom({
+    prepareFillTarget: async (_tabId, msg) => {
+      const prepared = preparePopupFillTarget({
         doc,
         currentOrigin: currentFrameOrigin,
-        message: msg,
-        now: () => clock,
-        ctx: { EventCtor },
-        onTransition: collector.observer,
-      }),
+        expectedOrigin: msg.expectedOrigin,
+        action: msg.action,
+        dom: mockDom(doc, { EventCtor }),
+      });
+      if (!prepared.ok) return prepared;
+      const requestToken = `af-tok-${tokenSeq++}`;
+      pendingFill = {
+        token: requestToken,
+        action: msg.action,
+        input: prepared.input,
+        initialActiveElement: prepared.initialActiveElement,
+        invalidated: false,
+      };
+      return { ok: true, requestToken };
+    },
+    releaseFillTarget: async (_tabId, msg) => {
+      if (pendingFill?.token === msg.requestToken) {
+        pendingFill.invalidated = true;
+        pendingFill = null;
+      }
+    },
+    sendTabMessage: async (_tabId, msg: InjectCredentialsMessage): Promise<InjectCredentialsAck> => {
+      const injectOpts = resolveContentInjectOptions({
+        requestToken: msg.requestToken,
+        action: msg.action,
+        pendingFill,
+      });
+      try {
+        return injectCredentialsIntoDom({
+          doc,
+          currentOrigin: currentFrameOrigin,
+          message: msg,
+          preferredTargetInput: injectOpts.preferredTargetInput,
+          initialActiveElement: injectOpts.initialActiveElement,
+          strictTargetBinding: injectOpts.strictTargetBinding,
+          now: () => clock,
+          ctx: { EventCtor },
+          onTransition: collector.observer,
+        });
+      } finally {
+        if (injectOpts.clearPendingFill && pendingFill?.token === msg.requestToken) {
+          pendingFill = null;
+        }
+      }
+    },
     now: () => clock,
     fillTimeoutMs: 5000,
     onTransition: collector.observer,

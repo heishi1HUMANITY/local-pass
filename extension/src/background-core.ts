@@ -31,6 +31,9 @@ import {
   NATIVE_HOST_NAME,
   type NativeCommand,
   type NativeResponse,
+  type PrepareFillTargetAck,
+  type PrepareFillTargetMessage,
+  type ReleaseFillTargetMessage,
   type RemoveDeviceData,
   type StartPairData,
   type StatusData,
@@ -87,6 +90,16 @@ export interface BackgroundDeps {
   getTab: (tabId: number) => Promise<TabInfo | null>;
   getWindow?: (windowId: number) => Promise<WindowInfo | null>;
   getFrame?: (tabId: number, frameId: number) => Promise<FrameInfo | null | undefined>;
+  prepareFillTarget: (
+    tabId: number,
+    message: PrepareFillTargetMessage,
+    options: { frameId: number; documentId?: string }
+  ) => Promise<PrepareFillTargetAck | undefined>;
+  releaseFillTarget: (
+    tabId: number,
+    message: ReleaseFillTargetMessage,
+    options: { frameId: number; documentId?: string }
+  ) => Promise<void>;
   sendTabMessage: (
     tabId: number,
     message: InjectCredentialsMessage,
@@ -110,6 +123,9 @@ interface ActiveFillRequest {
   targetWindowId: number | undefined;
   targetFrameId: number;
   targetDocumentId: string | undefined;
+  requestToken: string | undefined;
+  readonly earlyCancelledTokens: Set<string>;
+  injectAcknowledged: boolean;
   origin: string | null;
   allowDevLocalhost: boolean;
   readonly startedAtMs: number;
@@ -320,6 +336,9 @@ export class BackgroundController {
       targetWindowId: params.targetWindowId,
       targetFrameId: params.targetFrameId,
       targetDocumentId: params.targetDocumentId,
+      requestToken: undefined,
+      earlyCancelledTokens: new Set<string>(),
+      injectAcknowledged: false,
       origin: null,
       allowDevLocalhost: false,
       startedAtMs,
@@ -417,6 +436,17 @@ export class BackgroundController {
             errorCode: "FORBIDDEN_SENDER",
             error: "Cannot cancel another frame's fill request.",
           };
+        }
+        if (typeof message.requestToken === "string" && message.requestToken.length > 0) {
+          if (active.requestToken === undefined) {
+            if (active.phase === "preflight" && message.requestToken.length <= MAX_REQUEST_TOKEN_LEN) {
+              active.earlyCancelledTokens.add(message.requestToken);
+            }
+            return { ok: true, data: { cancelled: false } };
+          }
+          if (active.requestToken !== message.requestToken) {
+            return { ok: true, data: { cancelled: false } };
+          }
         }
         const cancelled = this.cancelActiveFill("Fill request cancelled by page.", "CANCELLED");
         return { ok: true, data: { cancelled } };
@@ -647,6 +677,7 @@ export class BackgroundController {
       targetFrameId,
       targetDocumentId: sender.documentId,
     });
+    req.requestToken = requestToken;
     req.isHttpCandidate = /^http:/i.test(topLevelUrl.trim()) ||
       /^http:/i.test((sender.origin || sender.url || "").trim());
     this.activeFill = req;
@@ -758,6 +789,14 @@ export class BackgroundController {
     action: FillAction,
     phoneId?: string
   ): Promise<BackgroundResponse<{ filledFields: number; origin: string }>> {
+    if (action !== "login" && action !== "totp") {
+      return {
+        ok: false,
+        errorCode: "INVALID_REQUEST",
+        error: "Invalid fill action.",
+      };
+    }
+
     if (this.activeFill !== null) {
       return {
         ok: false,
@@ -773,6 +812,7 @@ export class BackgroundController {
       targetDocumentId: undefined,
     });
     this.activeFill = req;
+    let boundPopupToken: string | null = null;
 
     try {
       const tab = await this.deps.queryActiveTab();
@@ -861,6 +901,87 @@ export class BackgroundController {
         }
       }
 
+      const frameTargetOpts = {
+        frameId: 0,
+        ...(req.targetDocumentId ? { documentId: req.targetDocumentId } : {}),
+      };
+
+      if (originCheck.origin.startsWith("http://") && this.deps.checkTabReceiver) {
+        let available = false;
+        try {
+          available = await this.deps.checkTabReceiver(tab.id, frameTargetOpts);
+        } catch {
+          available = false;
+        }
+        if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+        if (!available) {
+          return {
+            ok: false,
+            errorCode: "NO_RECEIVER",
+            error: "Reload the localhost page and retry.",
+          };
+        }
+      }
+
+      let prepAck: PrepareFillTargetAck | undefined;
+      try {
+        prepAck = await this.deps.prepareFillTarget(
+          tab.id,
+          {
+            type: "LOCALPASS_PREPARE_FILL_TARGET",
+            action,
+            expectedOrigin: originCheck.origin,
+          },
+          frameTargetOpts
+        );
+      } catch (err) {
+        if (!this.isRequestStillActive(req)) return this.cancelledResponse(req);
+        return {
+          ok: false,
+          errorCode: "NO_RECEIVER",
+          error:
+            err instanceof Error
+              ? err.message
+              : "Could not reach target frame to bind fill target.",
+        };
+      }
+
+      const prepToken =
+        prepAck &&
+        prepAck.ok &&
+        typeof prepAck.requestToken === "string" &&
+        prepAck.requestToken.length > 0 &&
+        prepAck.requestToken.length <= MAX_REQUEST_TOKEN_LEN
+          ? prepAck.requestToken
+          : null;
+
+      if (prepToken !== null) {
+        boundPopupToken = prepToken;
+        req.requestToken = prepToken;
+      }
+
+      if (!this.isRequestStillActive(req)) {
+        return this.cancelledResponse(req);
+      }
+
+      if (!prepAck || !prepAck.ok || prepToken === null) {
+        const code = prepAck?.errorCode || (prepAck?.ok ? "INVALID_REQUEST" : "NO_TARGET_FIELD");
+        return {
+          ok: false,
+          errorCode: code,
+          error:
+            prepAck?.error ??
+            (action === "totp"
+              ? "No fillable OTP input found on this page."
+              : "No fillable password input found on this page."),
+        };
+      }
+
+      if (req.earlyCancelledTokens.has(prepToken)) {
+        this.cancelActiveFill("Fill request cancelled by page.", "CANCELLED");
+        return this.cancelledResponse(req);
+      }
+
       return await this.executeFill(req, {
         targetTabId: tab.id,
         targetFrameId: 0,
@@ -868,12 +989,26 @@ export class BackgroundController {
         topLevelOrigin: originCheck.origin,
         action,
         phoneId,
+        requestToken: prepToken,
+        localhostReceiverVerified: true,
       });
     } finally {
       req.deadlineTimer?.cancel();
       req.deadlineTimer = null;
       if (this.activeFill === req) {
         this.activeFill = null;
+      }
+      if (boundPopupToken !== null && !req.injectAcknowledged && req.targetTabId !== null) {
+        void this.deps
+          .releaseFillTarget(
+            req.targetTabId,
+            { type: "LOCALPASS_RELEASE_FILL_TARGET", requestToken: boundPopupToken },
+            {
+              frameId: req.targetFrameId,
+              ...(req.targetDocumentId ? { documentId: req.targetDocumentId } : {}),
+            }
+          )
+          .catch(() => undefined);
       }
     }
   }
@@ -888,9 +1023,10 @@ export class BackgroundController {
       action: FillAction;
       phoneId?: string;
       requestToken?: string;
+      localhostReceiverVerified?: boolean;
     }
   ): Promise<BackgroundResponse<{ filledFields: number; origin: string }>> {
-    if (params.origin.startsWith("http://") && this.deps.checkTabReceiver) {
+    if (!params.localhostReceiverVerified && params.origin.startsWith("http://") && this.deps.checkTabReceiver) {
       let available = false;
       try {
         available = await this.deps.checkTabReceiver(params.targetTabId, {
@@ -1335,6 +1471,9 @@ export class BackgroundController {
             ...(req.targetDocumentId ? { documentId: req.targetDocumentId } : {}),
           }
         );
+        if (ack !== undefined) {
+          req.injectAcknowledged = true;
+        }
         if (!ack || !ack.ok) {
           this.deps.onTransition?.({
             kind: "bg_fill_inject_failed",

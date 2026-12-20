@@ -35,7 +35,7 @@ export interface ActiveTabOriginInfo {
 /** Messages sent from content script or popup to the background service worker. */
 export type BackgroundRequest =
   | { type: "LOCALPASS_REQUEST_FILL"; action?: FillAction; phoneId?: string; requestToken?: string }
-  | { type: "LOCALPASS_CANCEL_FILL" }
+  | { type: "LOCALPASS_CANCEL_FILL"; requestToken?: string }
   | { type: "LOCALPASS_ADMIT_LOCALHOST" }
   | { type: "LOCALPASS_FILL_ACTIVE_TAB"; action?: FillAction; phoneId?: string }
   | { type: "LOCALPASS_GET_STATUS" }
@@ -54,6 +54,26 @@ export interface BackgroundResponse<T = unknown> {
   data?: T;
   error?: string;
   errorCode?: string;
+}
+
+/** Pre-approval target-resolution message sent from background to the active frame before popup fill. */
+export interface PrepareFillTargetMessage {
+  type: "LOCALPASS_PREPARE_FILL_TARGET";
+  action: FillAction;
+  expectedOrigin: string;
+}
+
+export interface PrepareFillTargetAck {
+  ok: boolean;
+  requestToken?: string;
+  errorCode?: string;
+  error?: string;
+}
+
+/** Deterministic cleanup message sent from background to content when a bound popup fill aborts before injection. */
+export interface ReleaseFillTargetMessage {
+  type: "LOCALPASS_RELEASE_FILL_TARGET";
+  requestToken: string;
 }
 
 /** Message delivered strictly to the validated target tabId/frameId for DOM injection. */

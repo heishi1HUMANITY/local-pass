@@ -3,10 +3,22 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BackgroundController, type TabInfo } from "../src/background-core.js";
 import { SaveBroker } from "../src/background-save.js";
-import { injectCredentialsIntoDom as nativeInjectCredentialsIntoDom } from "../src/content-core.js";
+import {
+  injectCredentialsIntoDom as nativeInjectCredentialsIntoDom,
+  preparePopupFillTarget,
+  resolveContentInjectOptions,
+  type PendingContentFillState,
+} from "../src/content-core.js";
 import { extractCanonicalOrigin } from "../src/shared/origin.js";
 import { createDefaultPasswordPolicy } from "../src/shared/password-generator.js";
-import type { InjectCredentialsMessage, NativeCommand, NativeResponse } from "../src/shared/protocol.js";
+import type {
+  InjectCredentialsMessage,
+  NativeCommand,
+  NativeResponse,
+  PrepareFillTargetAck,
+  PrepareFillTargetMessage,
+  ReleaseFillTargetMessage,
+} from "../src/shared/protocol.js";
 import {
   type CanonicalTrace,
   runTraceChecker,
@@ -29,6 +41,7 @@ class MockDomInput {
   disabled = false;
   readOnly = false;
   hidden = false;
+  isConnected = true;
   parentElement = null;
   form: { elements: MockDomInput[] } | null = null;
   ownerDocument: MockDomDocument;
@@ -80,6 +93,26 @@ class MockDomDocument {
     return input;
   }
 
+  replaceInput(oldInput: MockDomInput, newInput: MockDomInput): void {
+    oldInput.isConnected = false;
+    const idx = this.inputs.indexOf(oldInput);
+    if (idx >= 0) {
+      this.inputs[idx] = newInput;
+    } else {
+      this.inputs.push(newInput);
+    }
+    newInput.form = this.sharedForm;
+    newInput.isConnected = true;
+  }
+
+  removeInput(target: MockDomInput): void {
+    target.isConnected = false;
+    const idx = this.inputs.indexOf(target);
+    if (idx >= 0) {
+      this.inputs.splice(idx, 1);
+    }
+  }
+
   querySelectorAll(selector: string): MockDomInput[] {
     return selector === "input" ? this.inputs : [];
   }
@@ -91,6 +124,10 @@ function createAutofillHarness(opts: {
   nativeDecision?: "APPROVED" | "DENIED" | "EXPIRED" | "CANCELLED";
   nativeTtlMs?: number;
   allowDevLocalhost?: boolean;
+  prepareFillTarget?: (
+    msg: PrepareFillTargetMessage
+  ) => PrepareFillTargetAck | Promise<PrepareFillTargetAck | undefined>;
+  releaseFillTarget?: (msg: ReleaseFillTargetMessage) => void | Promise<void>;
   onInject?: (msg: InjectCredentialsMessage) => { ok: boolean; filledFields: number; error?: string };
   now?: () => number;
   collector?: ExtensionTraceCollector;
@@ -99,7 +136,9 @@ function createAutofillHarness(opts: {
 }) {
   const initialUrl = opts.initialUrl ?? "https://bank.example/login";
   let allowDevLocalhost = opts.allowDevLocalhost ?? false;
+  let tokenSeq = 1;
   const delivered: InjectCredentialsMessage[] = [];
+  const releasedTokens: ReleaseFillTargetMessage[] = [];
   const collector = opts.collector ?? new ExtensionTraceCollector();
 
   const controller = new BackgroundController({
@@ -125,13 +164,14 @@ function createAutofillHarness(opts: {
           error: `Fill ${status.toLowerCase()}`,
         };
       }
+      const isTotp = msg.cmd === "fill" && msg.action === "totp";
       return {
         ok: true,
         cmd: "fill",
         data: {
           status: "APPROVED",
-          username: "acct-user",
-          secret: "synthetic-fill-value",
+          username: isTotp ? "" : "acct-user",
+          secret: isTotp ? "123456" : "synthetic-fill-value",
           max_use_ttl_ms: opts.nativeTtlMs ?? 4000,
           origin: msg.cmd === "fill" ? msg.origin : "https://bank.example",
         } as unknown as T,
@@ -143,17 +183,29 @@ function createAutofillHarness(opts: {
       const nextUrl = opts.getTabUrl ? opts.getTabUrl() : initialUrl;
       return nextUrl === null ? null : { id: tabId, url: nextUrl };
     },
+    prepareFillTarget: async (_tabId, msg) => {
+      if (opts.prepareFillTarget) {
+        return await opts.prepareFillTarget(msg);
+      }
+      return { ok: true, requestToken: `cf-tok-${tokenSeq++}` };
+    },
+    releaseFillTarget: async (_tabId, msg) => {
+      releasedTokens.push(msg);
+      if (opts.releaseFillTarget) {
+        await opts.releaseFillTarget(msg);
+      }
+    },
     sendTabMessage: async (_tabId, msg) => {
       delivered.push({ ...msg });
       if (opts.onInject) return opts.onInject(msg);
-      return { ok: true, filledFields: 2 };
+      return { ok: true, filledFields: msg.action === "totp" ? 1 : 2 };
     },
     now: opts.now ?? (() => 1000),
     fillTimeoutMs: opts.fillTimeoutMs,
     onTransition: collector.observer,
   });
 
-  return { controller, delivered, collector };
+  return { controller, delivered, releasedTokens, collector };
 }
 
 function assertTraceValidates(trace: CanonicalTrace): void {
@@ -175,15 +227,43 @@ test("FEAT-02 pilot: approval and DOM injection emits valid LocalPassAutofill tr
   const passInput = doc.addInput("password");
   const collector = new ExtensionTraceCollector();
 
+  let pendingFill: PendingContentFillState | null = null;
   const { controller, delivered } = createAutofillHarness({
     now: () => clock,
     collector,
+    prepareFillTarget: (msg) => {
+      const prepared = preparePopupFillTarget({
+        doc: doc as unknown as Document,
+        currentOrigin: "https://bank.example",
+        expectedOrigin: msg.expectedOrigin,
+        action: msg.action,
+        dom: mockDom(doc as unknown as Document),
+      });
+      assert.equal(prepared.ok, true);
+      if (!prepared.ok) return prepared;
+      pendingFill = {
+        token: "cf-approval-tok",
+        action: msg.action,
+        input: prepared.input,
+        initialActiveElement: prepared.initialActiveElement,
+        invalidated: false,
+      };
+      return { ok: true, requestToken: "cf-approval-tok" };
+    },
     onInject: (msg) => {
       clock += 500;
+      const injectOpts = resolveContentInjectOptions({
+        requestToken: msg.requestToken,
+        action: msg.action,
+        pendingFill,
+      });
       return injectCredentialsIntoDom({
         doc: doc as unknown as Document,
         currentOrigin: "https://bank.example",
         message: msg,
+        preferredTargetInput: injectOpts.preferredTargetInput,
+        initialActiveElement: injectOpts.initialActiveElement,
+        strictTargetBinding: injectOpts.strictTargetBinding,
         now: () => clock,
         ctx: { EventCtor: doc.defaultView.Event as unknown as typeof Event },
         onTransition: collector.observer,
@@ -335,28 +415,57 @@ test("FEAT-02 pilot: timeout, cancellation, target changes, and TTL expiry emit 
   await assertTransitionsClean(frameTransitions, ["synthetic-fill-value"]);
   assertTraceValidates(projectAutofillTrace("ext-autofill-frame-change-01", frameTransitions));
 
-  // 6. Field change before delivery (preferred password field became disabled)
+  // 6. Field change before delivery (popup-bound password field disabled during approval)
   const docField = new MockDomDocument();
   const fieldInput = docField.addInput("password");
-  fieldInput.disabled = true;
   const fieldCollector = new ExtensionTraceCollector();
+  let boundFieldPending: PendingContentFillState | null = null;
   const fieldHarness = createAutofillHarness({
     collector: fieldCollector,
-    onInject: (msg) =>
-      injectCredentialsIntoDom({
+    prepareFillTarget: (msg) => {
+      const prepared = preparePopupFillTarget({
+        doc: docField as unknown as Document,
+        currentOrigin: "https://bank.example",
+        expectedOrigin: msg.expectedOrigin,
+        action: msg.action,
+        dom: mockDom(docField as unknown as Document),
+      });
+      assert.equal(prepared.ok, true);
+      if (!prepared.ok) return prepared;
+      boundFieldPending = {
+        token: "field-pilot-tok",
+        action: msg.action,
+        input: prepared.input,
+        initialActiveElement: prepared.initialActiveElement,
+        invalidated: false,
+      };
+      return { ok: true, requestToken: "field-pilot-tok" };
+    },
+    onInject: (msg) => {
+      fieldInput.disabled = true;
+      const injectOpts = resolveContentInjectOptions({
+        requestToken: msg.requestToken,
+        action: msg.action,
+        pendingFill: boundFieldPending,
+      });
+      return injectCredentialsIntoDom({
         doc: docField as unknown as Document,
         currentOrigin: "https://bank.example",
         message: msg,
-        preferredPasswordInput: fieldInput as unknown as HTMLInputElement,
+        preferredTargetInput: injectOpts.preferredTargetInput,
+        initialActiveElement: injectOpts.initialActiveElement,
+        strictTargetBinding: injectOpts.strictTargetBinding,
         now: () => 1100,
         onTransition: fieldCollector.observer,
-      }),
+      });
+    },
   });
   const fieldRes = await fieldHarness.controller.handleMessage(
     { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
     { isPopupContext: true }
   );
   assert.equal(fieldRes.ok, false);
+  assert.equal(fieldInput.value, "");
   const fieldTransitions = fieldCollector.take();
   assert.ok(fieldTransitions.some((e) => e.kind === "content_inject_rejected" && e.reason === "field"));
   assert.ok(fieldTransitions.some((e) => e.kind === "bg_fill_inject_failed"));
@@ -963,4 +1072,311 @@ test("negative conformance: mutated live coordinator violations are rejected by 
   const crossOriginResult = runTraceChecker(crossOriginTrace);
   assert.equal(crossOriginResult.ok, false, "Expected TLC to reject admitted cross-origin iframe request");
   assert.equal(crossOriginResult.phase, "tlc");
+});
+
+test("FEAT-02 strict target binding: popup login/TOTP, inline login SPA replacement, and negative mutated TOTP emit valid/rejected LocalPassAutofill traces", async () => {
+  // 1. Popup login bound via preparePopupFillTarget -> SPA replacement -> zero writes -> TLC valid
+  {
+    const doc = new MockDomDocument();
+    const user = doc.addInput("text", { autocomplete: "username" });
+    const oldPw = doc.addInput("password");
+    const newPw = new MockDomInput(doc, "password");
+    const collector = new ExtensionTraceCollector();
+    let pendingFill: PendingContentFillState | null = null;
+    const harness = createAutofillHarness({
+      collector,
+      prepareFillTarget: (msg) => {
+        const prepared = preparePopupFillTarget({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          expectedOrigin: msg.expectedOrigin,
+          action: msg.action,
+          dom: mockDom(doc as unknown as Document),
+        });
+        assert.equal(prepared.ok, true);
+        if (!prepared.ok) return prepared;
+        pendingFill = {
+          token: "cf-popup-login-spa",
+          action: msg.action,
+          input: prepared.input,
+          initialActiveElement: prepared.initialActiveElement,
+          invalidated: false,
+        };
+        return { ok: true, requestToken: "cf-popup-login-spa" };
+      },
+      onInject: (msg) => {
+        doc.replaceInput(oldPw, newPw);
+        const opts = resolveContentInjectOptions({
+          requestToken: msg.requestToken,
+          action: msg.action,
+          pendingFill,
+        });
+        return injectCredentialsIntoDom({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          message: msg,
+          preferredTargetInput: opts.preferredTargetInput,
+          initialActiveElement: opts.initialActiveElement,
+          strictTargetBinding: opts.strictTargetBinding,
+          now: () => 1100,
+          ctx: { EventCtor: doc.defaultView.Event as unknown as typeof Event },
+          onTransition: collector.observer,
+        });
+      },
+    });
+    const res = await harness.controller.handleMessage(
+      { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+      { isPopupContext: true }
+    );
+    assert.equal(res.ok, false);
+    assert.equal(oldPw.value, "");
+    assert.equal(newPw.value, "");
+    assert.equal(user.value, "");
+    const transitions = collector.take();
+    assert.ok(transitions.some((e) => e.kind === "content_inject_rejected" && e.reason === "field"));
+    await assertTransitionsClean(transitions, ["synthetic-fill-value", "acct-user", "cf-popup-login-spa"]);
+    assertTraceValidates(projectAutofillTrace("ext-popup-login-spa-replace-01", transitions));
+  }
+
+  // 2. Popup TOTP bound via preparePopupFillTarget -> stable delivery -> TLC valid
+  {
+    const doc = new MockDomDocument();
+    const lure = doc.addInput("text");
+    const otp = doc.addInput("text", { autocomplete: "one-time-code" });
+    doc.activeElement = lure;
+    const collector = new ExtensionTraceCollector();
+    let pendingFill: PendingContentFillState | null = null;
+    const harness = createAutofillHarness({
+      collector,
+      prepareFillTarget: (msg) => {
+        const prepared = preparePopupFillTarget({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          expectedOrigin: msg.expectedOrigin,
+          action: msg.action,
+          dom: mockDom(doc as unknown as Document),
+        });
+        assert.equal(prepared.ok, true);
+        if (!prepared.ok) return prepared;
+        pendingFill = {
+          token: "cf-popup-totp-ok",
+          action: msg.action,
+          input: prepared.input,
+          initialActiveElement: prepared.initialActiveElement,
+          invalidated: false,
+        };
+        return { ok: true, requestToken: "cf-popup-totp-ok" };
+      },
+      onInject: (msg) => {
+        const opts = resolveContentInjectOptions({
+          requestToken: msg.requestToken,
+          action: msg.action,
+          pendingFill,
+        });
+        return injectCredentialsIntoDom({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          message: msg,
+          preferredTargetInput: opts.preferredTargetInput,
+          initialActiveElement: opts.initialActiveElement,
+          strictTargetBinding: opts.strictTargetBinding,
+          now: () => 1100,
+          ctx: { EventCtor: doc.defaultView.Event as unknown as typeof Event },
+          onTransition: collector.observer,
+        });
+      },
+    });
+    const res = await harness.controller.handleMessage(
+      { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "totp" },
+      { isPopupContext: true }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(otp.value, "123456");
+    assert.equal(lure.value, "");
+    const transitions = collector.take();
+    assert.ok(transitions.some((e) => e.kind === "bg_fill_delivered"));
+    await assertTransitionsClean(transitions, ["123456", "cf-popup-totp-ok"]);
+    assertTraceValidates(projectAutofillTrace("ext-popup-totp-bound-ok-01", transitions));
+  }
+
+  // 3. Popup TOTP bound via preparePopupFillTarget -> SPA replacement + focus shift -> zero writes -> TLC valid
+  {
+    const doc = new MockDomDocument();
+    const lure = doc.addInput("text");
+    const oldOtp = doc.addInput("text", { autocomplete: "one-time-code" });
+    const newOtp = new MockDomInput(doc, "text", { autocomplete: "one-time-code" });
+    const collector = new ExtensionTraceCollector();
+    let pendingFill: PendingContentFillState | null = null;
+    const harness = createAutofillHarness({
+      collector,
+      prepareFillTarget: (msg) => {
+        const prepared = preparePopupFillTarget({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          expectedOrigin: msg.expectedOrigin,
+          action: msg.action,
+          dom: mockDom(doc as unknown as Document),
+        });
+        assert.equal(prepared.ok, true);
+        if (!prepared.ok) return prepared;
+        pendingFill = {
+          token: "cf-popup-totp-spa",
+          action: msg.action,
+          input: prepared.input,
+          initialActiveElement: prepared.initialActiveElement,
+          invalidated: false,
+        };
+        return { ok: true, requestToken: "cf-popup-totp-spa" };
+      },
+      onInject: (msg) => {
+        doc.replaceInput(oldOtp, newOtp);
+        doc.activeElement = lure;
+        const opts = resolveContentInjectOptions({
+          requestToken: msg.requestToken,
+          action: msg.action,
+          pendingFill,
+        });
+        return injectCredentialsIntoDom({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          message: msg,
+          preferredTargetInput: opts.preferredTargetInput,
+          initialActiveElement: opts.initialActiveElement,
+          strictTargetBinding: opts.strictTargetBinding,
+          now: () => 1100,
+          ctx: { EventCtor: doc.defaultView.Event as unknown as typeof Event },
+          onTransition: collector.observer,
+        });
+      },
+    });
+    const res = await harness.controller.handleMessage(
+      { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "totp" },
+      { isPopupContext: true }
+    );
+    assert.equal(res.ok, false);
+    assert.equal(oldOtp.value, "");
+    assert.equal(newOtp.value, "");
+    assert.equal(lure.value, "");
+    const transitions = collector.take();
+    assert.ok(transitions.some((e) => e.kind === "content_inject_rejected" && e.reason === "field"));
+    await assertTransitionsClean(transitions, ["123456", "cf-popup-totp-spa"]);
+    assertTraceValidates(projectAutofillTrace("ext-popup-totp-spa-replace-01", transitions));
+  }
+
+  // 4. Inline login (LOCALPASS_REQUEST_FILL with requestToken) -> SPA replacement -> zero writes -> TLC valid
+  {
+    const doc = new MockDomDocument();
+    const user = doc.addInput("text", { autocomplete: "username" });
+    const oldPw = doc.addInput("password");
+    const newPw = new MockDomInput(doc, "password");
+    const collector = new ExtensionTraceCollector();
+    const pendingFill: PendingContentFillState = {
+      token: "cf-inline-login-spa",
+      action: "login",
+      input: oldPw as unknown as HTMLInputElement,
+      initialActiveElement: oldPw as unknown as Element,
+      invalidated: false,
+    };
+    const harness = createAutofillHarness({
+      collector,
+      onInject: (msg) => {
+        doc.replaceInput(oldPw, newPw);
+        const opts = resolveContentInjectOptions({
+          requestToken: msg.requestToken,
+          action: msg.action,
+          pendingFill,
+        });
+        return injectCredentialsIntoDom({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          message: msg,
+          preferredTargetInput: opts.preferredTargetInput,
+          initialActiveElement: opts.initialActiveElement,
+          strictTargetBinding: opts.strictTargetBinding,
+          now: () => 1100,
+          ctx: { EventCtor: doc.defaultView.Event as unknown as typeof Event },
+          onTransition: collector.observer,
+        });
+      },
+    });
+    const res = await harness.controller.handleMessage(
+      { type: "LOCALPASS_REQUEST_FILL", action: "login", requestToken: "cf-inline-login-spa" },
+      {
+        isPopupContext: false,
+        tab: { id: 101, url: "https://bank.example/login", active: true, windowId: 1 },
+        frameId: 0,
+        origin: "https://bank.example",
+      }
+    );
+    assert.equal(res.ok, false);
+    assert.equal(oldPw.value, "");
+    assert.equal(newPw.value, "");
+    assert.equal(user.value, "");
+    const transitions = collector.take();
+    assert.ok(transitions.some((e) => e.kind === "content_inject_rejected" && e.reason === "field"));
+    await assertTransitionsClean(transitions, ["synthetic-fill-value", "acct-user", "cf-inline-login-spa"]);
+    assertTraceValidates(projectAutofillTrace("ext-inline-login-spa-replace-01", transitions));
+  }
+
+  // 5. Negative conformance: mutated popup TOTP ChangeField -> bg_fill_delivered rejected by real TLC
+  {
+    const doc = new MockDomDocument();
+    const oldOtp = doc.addInput("text", { autocomplete: "one-time-code" });
+    const newOtp = new MockDomInput(doc, "text", { autocomplete: "one-time-code" });
+    const collector = new ExtensionTraceCollector({
+      mutator: (ev) =>
+        ev.kind === "bg_fill_inject_failed"
+          ? { kind: "bg_fill_delivered", reqId: ev.reqId, filledFields: 1 }
+          : ev,
+    });
+    let pendingFill: PendingContentFillState | null = null;
+    const harness = createAutofillHarness({
+      collector,
+      prepareFillTarget: (msg) => {
+        const prepared = preparePopupFillTarget({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          expectedOrigin: msg.expectedOrigin,
+          action: msg.action,
+          dom: mockDom(doc as unknown as Document),
+        });
+        assert.equal(prepared.ok, true);
+        if (!prepared.ok) return prepared;
+        pendingFill = {
+          token: "cf-neg-totp",
+          action: msg.action,
+          input: prepared.input,
+          initialActiveElement: prepared.initialActiveElement,
+          invalidated: false,
+        };
+        return { ok: true, requestToken: "cf-neg-totp" };
+      },
+      onInject: (msg) => {
+        doc.replaceInput(oldOtp, newOtp);
+        const opts = resolveContentInjectOptions({
+          requestToken: msg.requestToken,
+          action: msg.action,
+          pendingFill,
+        });
+        return injectCredentialsIntoDom({
+          doc: doc as unknown as Document,
+          currentOrigin: "https://bank.example",
+          message: msg,
+          preferredTargetInput: opts.preferredTargetInput,
+          initialActiveElement: opts.initialActiveElement,
+          strictTargetBinding: opts.strictTargetBinding,
+          now: () => 1100,
+          onTransition: collector.observer,
+        });
+      },
+    });
+    await harness.controller.handleMessage(
+      { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "totp" },
+      { isPopupContext: true }
+    );
+    const trace = projectAutofillTrace("ext-neg-popup-totp-field-delivered-01", collector.take());
+    const result = runTraceChecker(trace);
+    assert.equal(result.ok, false, "Expected TLC to reject DeliverCredential after popup TOTP ChangeField");
+    assert.equal(result.phase, "tlc");
+  }
 });

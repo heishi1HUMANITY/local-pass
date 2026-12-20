@@ -8,25 +8,51 @@ import type {
   InjectCredentialsMessage,
   NativeCommand,
   NativeResponse,
+  PrepareFillTargetAck,
+  PrepareFillTargetMessage,
+  ReleaseFillTargetMessage,
 } from "../src/shared/protocol.js";
 
 function createHarness(overrides?: {
   activeTab?: TabInfo | null;
   getTab?: (tabId: number) => Promise<TabInfo | null>;
+  getFrame?: (tabId: number, frameId: number) => Promise<{ url?: string; documentId?: string } | null | undefined>;
   sendNativeMessage?: (
     hostName: string,
     msg: NativeCommand
   ) => Promise<NativeResponse<unknown>>;
+  prepareFillTarget?: (
+    tabId: number,
+    msg: PrepareFillTargetMessage,
+    options: { frameId: number; documentId?: string }
+  ) => Promise<PrepareFillTargetAck | undefined>;
+  releaseFillTarget?: (
+    tabId: number,
+    msg: ReleaseFillTargetMessage,
+    options: { frameId: number; documentId?: string }
+  ) => Promise<void>;
   sendTabMessage?: (
     tabId: number,
     msg: InjectCredentialsMessage,
     options: { frameId: number }
   ) => Promise<InjectCredentialsAck | undefined>;
   now?: () => number;
+  fillTimeoutMs?: number;
   checkTabReceiver?: (tabId: number, options: { frameId: number; documentId?: string }) => Promise<boolean>;
 }) {
   let allowDevLocalhost = false;
+  let tokenSeq = 1;
   const nativeCalls: NativeCommand[] = [];
+  const preparedTargets: Array<{
+    tabId: number;
+    msg: PrepareFillTargetMessage;
+    options: { frameId: number; documentId?: string };
+  }> = [];
+  const releasedTokens: Array<{
+    tabId: number;
+    msg: ReleaseFillTargetMessage;
+    options: { frameId: number; documentId?: string };
+  }> = [];
   const deliveredMessages: Array<{
     tabId: number;
     frameId: number;
@@ -66,6 +92,20 @@ function createHarness(overrides?: {
       if (overrides?.getTab) return overrides.getTab(tabId);
       return { id: tabId, url: "https://example.com/login" };
     },
+    ...(overrides?.getFrame ? { getFrame: overrides.getFrame } : {}),
+    prepareFillTarget: async (tabId, msg, options) => {
+      preparedTargets.push({ tabId, msg, options });
+      if (overrides?.prepareFillTarget) {
+        return overrides.prepareFillTarget(tabId, msg, options);
+      }
+      return { ok: true, requestToken: `popup-tok-${tokenSeq++}` };
+    },
+    releaseFillTarget: async (tabId, msg, options) => {
+      releasedTokens.push({ tabId, msg, options });
+      if (overrides?.releaseFillTarget) {
+        await overrides.releaseFillTarget(tabId, msg, options);
+      }
+    },
     sendTabMessage: async (tabId, msg, options) => {
       deliveredMessages.push({
         tabId,
@@ -79,10 +119,11 @@ function createHarness(overrides?: {
       return { ok: true, filledFields: 2 };
     },
     now: overrides?.now ?? (() => 1_700_000_000_000),
+    ...(overrides?.fillTimeoutMs !== undefined ? { fillTimeoutMs: overrides.fillTimeoutMs } : {}),
     checkTabReceiver: overrides?.checkTabReceiver,
   });
 
-  return { controller, nativeCalls, deliveredMessages };
+  return { controller, nativeCalls, preparedTargets, releasedTokens, deliveredMessages };
 }
 
 test("manifest.json restricts permissions and localhost hosts", () => {
@@ -313,6 +354,8 @@ test("enforces single-flight mutex across concurrent content/popup fills and rel
     getTab: async (tabId) => ({ id: tabId, url: "https://example.com/login", active: true, windowId: 1 }),
     getWindow: async (windowId) => ({ id: windowId, focused: true }),
     getFrame: async () => ({ url: "https://example.com/login", documentId: "doc-1" }),
+    prepareFillTarget: async () => ({ ok: true, requestToken: "popup-tok" }),
+    releaseFillTarget: async () => undefined,
     sendTabMessage: async () => {
       delivered += 1;
       return { ok: true, filledFields: 2 };
@@ -409,6 +452,8 @@ test("rejects inactive tab, unfocused window, moved window, and frame/documentId
       getTab: async () => tc.tabAfter ?? { id: 10, url: "https://example.com", active: true, windowId: 2 },
       getWindow: async (id) => ({ id, focused: tc.focused ?? true }),
       getFrame: async () => tc.frameAfter !== undefined ? tc.frameAfter : { url: "https://example.com", documentId: "doc-1" },
+      prepareFillTarget: async () => ({ ok: true, requestToken: "popup-tok" }),
+      releaseFillTarget: async () => undefined,
       sendTabMessage: async () => {
         sent += 1;
         if (tc.sendTabThrows) throw new Error("Frame navigated");
@@ -461,6 +506,8 @@ test("cancellation discards and scrubs late native response without blocking nex
     },
     queryActiveTab: async () => ({ id: 10, url: "https://example.com", active: true, windowId: 1 }),
     getTab: async (tabId) => ({ id: tabId, url: "https://example.com", active: true, windowId: 1 }),
+    prepareFillTarget: async () => ({ ok: true, requestToken: "popup-tok" }),
+    releaseFillTarget: async () => undefined,
     sendTabMessage: async () => {
       delivered += 1;
       return { ok: true, filledFields: 2 };
@@ -524,6 +571,8 @@ test("ignores unrelated child subframe navigation and tab title noise, but cance
       }),
     queryActiveTab: async () => ({ id: 10, url: "https://example.com", active: true, windowId: 1 }),
     getTab: async (tabId) => ({ id: tabId, url: "https://example.com", active: true, windowId: 1 }),
+    prepareFillTarget: async () => ({ ok: true, requestToken: "popup-tok" }),
+    releaseFillTarget: async () => undefined,
     sendTabMessage: async () => ({ ok: true, filledFields: 2 }),
     now: () => 1_700_000_000_000,
   });
@@ -568,6 +617,8 @@ test("validates helper received_at_ms against TTL, Windows skew tolerance, and O
       })) as unknown as <T>(h: string, m: NativeCommand) => Promise<NativeResponse<T>>,
       queryActiveTab: async () => ({ id: 1, url: "https://example.com", active: true, windowId: 1 }),
       getTab: async () => ({ id: 1, url: "https://example.com", active: true, windowId: 1 }),
+      prepareFillTarget: async () => ({ ok: true, requestToken: "popup-tok" }),
+      releaseFillTarget: async () => undefined,
       sendTabMessage: async (_tabId, msg) => {
         assert.ok(msg.issuedAtMs <= baseNow);
         return { ok: true, filledFields: 2 };
@@ -604,6 +655,8 @@ test("onWindowFocusChanged(-1) cancels active fill even when targetWindowId is u
       }),
     queryActiveTab: async () => ({ id: 10, url: "https://example.com", active: true }),
     getTab: async (tabId) => ({ id: tabId, url: "https://example.com", active: true }),
+    prepareFillTarget: async () => ({ ok: true, requestToken: "popup-tok" }),
+    releaseFillTarget: async () => undefined,
     sendTabMessage: async () => ({ ok: true, filledFields: 2 }),
     now: () => 1_700_000_000_000,
   });
@@ -734,6 +787,8 @@ test("localhost cancellation does not abort an unrelated HTTPS preflight", async
       data: { status: "APPROVED", username: "user", secret: "secret", max_use_ttl_ms: 4000, origin: "https://example.com" } as T, error: null }),
     queryActiveTab: () => tabPromise,
     getTab: async (id) => ({ id, url: "https://example.com/login" }),
+    prepareFillTarget: async () => ({ ok: true, requestToken: "popup-tok" }),
+    releaseFillTarget: async () => undefined,
     sendTabMessage: async () => ({ ok: true, filledFields: 1 }),
     now: () => 1_700_000_000_000,
   });
@@ -816,6 +871,8 @@ test("BackgroundController rejects unauthorized senders across every privileged 
     },
     queryActiveTab: async () => ({ id: 42, url: "https://example.com/login" }),
     getTab: async (tabId: number) => ({ id: tabId, url: "https://example.com/login" }),
+    prepareFillTarget: async () => ({ ok: true, requestToken: "popup-tok" }),
+    releaseFillTarget: async () => undefined,
     sendTabMessage: async () => ({ ok: true, filledFields: 1 }),
   });
 
@@ -896,5 +953,288 @@ test("BackgroundController rejects unauthorized senders across every privileged 
   assert.equal(unknown.ok, false);
   assert.equal(unknown.errorCode, "UNKNOWN_MESSAGE");
   assert.equal(nativeCalls.length, 0, "unauthorized dispatch must never reach native messaging");
+});
+
+test("popup login and TOTP bind target via prepareFillTarget before phone approval and attach requestToken without release on ack", async () => {
+  for (const action of ["login", "totp"] as const) {
+    const order: string[] = [];
+    const { controller, nativeCalls, preparedTargets, releasedTokens, deliveredMessages } = createHarness({
+      activeTab: { id: 42, url: "https://example.com/login", active: true, windowId: 1 },
+      getFrame: async () => ({ url: "https://example.com/login", documentId: "doc-42" }),
+      prepareFillTarget: async () => {
+        order.push("prepare");
+        return { ok: true, requestToken: `bound-${action}-token` };
+      },
+      sendNativeMessage: async (_host: string, msg: NativeCommand) => {
+        order.push(`native:${msg.cmd}`);
+        if (msg.cmd === "status") {
+          return { ok: true, cmd: "status", data: { allow_dev_localhost: false }, error: null };
+        }
+        return {
+          ok: true,
+          cmd: "fill",
+          data: {
+            status: "APPROVED",
+            username: action === "login" ? "alice" : "",
+            secret: action === "login" ? "s3cr3t-pass" : "123456",
+            max_use_ttl_ms: 4000,
+            origin: "https://example.com",
+          },
+          error: null,
+        };
+      },
+      sendTabMessage: async () => {
+        order.push("inject");
+        return { ok: true, filledFields: action === "login" ? 2 : 1 };
+      },
+    });
+
+    const res = await controller.handleMessage(
+      { type: "LOCALPASS_FILL_ACTIVE_TAB", action },
+      { isPopupContext: true }
+    );
+    assert.equal(res.ok, true, action);
+    assert.deepEqual(order, ["prepare", "native:fill", "inject"], action);
+    assert.equal(preparedTargets.length, 1, action);
+    assert.deepEqual(preparedTargets[0]?.msg, {
+      type: "LOCALPASS_PREPARE_FILL_TARGET",
+      action,
+      expectedOrigin: "https://example.com",
+    });
+    assert.deepEqual(preparedTargets[0]?.options, { frameId: 0, documentId: "doc-42" });
+    assert.equal(nativeCalls.filter((c) => c.cmd === "fill").length, 1, action);
+    assert.equal(deliveredMessages.length, 1, action);
+    assert.equal(deliveredMessages[0]?.msgRef.requestToken, `bound-${action}-token`, action);
+    assert.equal(releasedTokens.length, 0, `${action}: acknowledged delivery should not send releaseFillTarget`);
+  }
+});
+
+test("popup pre-approval failures fail closed with zero native fill calls", async () => {
+  const cases: Array<{
+    name: string;
+    prepareImpl: () => Promise<PrepareFillTargetAck | undefined>;
+    expectedCode: string;
+    expectRelease: boolean;
+  }> = [
+    {
+      name: "no target field",
+      prepareImpl: async () => ({ ok: false, errorCode: "NO_TARGET_FIELD", error: "none" }),
+      expectedCode: "NO_TARGET_FIELD",
+      expectRelease: false,
+    },
+    {
+      name: "ambiguous target",
+      prepareImpl: async () => ({ ok: false, errorCode: "AMBIGUOUS_TARGET", error: "many" }),
+      expectedCode: "AMBIGUOUS_TARGET",
+      expectRelease: false,
+    },
+    {
+      name: "origin mismatch",
+      prepareImpl: async () => ({ ok: false, errorCode: "ORIGIN_MISMATCH", error: "mismatch" }),
+      expectedCode: "ORIGIN_MISMATCH",
+      expectRelease: false,
+    },
+    {
+      name: "prepare throws",
+      prepareImpl: async () => {
+        throw new Error("no content script");
+      },
+      expectedCode: "NO_RECEIVER",
+      expectRelease: false,
+    },
+    {
+      name: "missing token on ok ack",
+      prepareImpl: async () => ({ ok: true }),
+      expectedCode: "INVALID_REQUEST",
+      expectRelease: false,
+    },
+    {
+      name: "empty token on ok ack",
+      prepareImpl: async () => ({ ok: true, requestToken: "" }),
+      expectedCode: "INVALID_REQUEST",
+      expectRelease: false,
+    },
+    {
+      name: "oversized token on ok ack",
+      prepareImpl: async () => ({ ok: true, requestToken: "a".repeat(129) }),
+      expectedCode: "INVALID_REQUEST",
+      expectRelease: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const { controller, nativeCalls, releasedTokens, deliveredMessages } = createHarness({
+      prepareFillTarget: tc.prepareImpl,
+    });
+    const res = await controller.handleMessage(
+      { type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" },
+      { isPopupContext: true }
+    );
+    assert.equal(res.ok, false, tc.name);
+    assert.equal(res.errorCode, tc.expectedCode, tc.name);
+    assert.equal(nativeCalls.filter((c) => c.cmd === "fill").length, 0, tc.name);
+    assert.equal(deliveredMessages.length, 0, tc.name);
+    assert.equal(releasedTokens.length > 0, tc.expectRelease, tc.name);
+    assert.equal(controller.getActiveFillId(), 0, tc.name);
+  }
+});
+
+test("popup fill deterministically releases bound token on abort paths and handles token-scoped / early cancels", async () => {
+  // 1. Phone DENIED
+  {
+    const { controller, releasedTokens, deliveredMessages } = createHarness({
+      getFrame: async () => ({ url: "https://example.com/login", documentId: "doc-deny" }),
+      prepareFillTarget: async () => ({ ok: true, requestToken: "tok-deny" }),
+      sendNativeMessage: async (_h, msg) => ({
+        ok: true,
+        cmd: msg.cmd,
+        data: { status: "DENIED", origin: "https://example.com" },
+        error: "denied",
+      }),
+    });
+    const res = await controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "totp" }, { isPopupContext: true });
+    assert.equal(res.ok, false);
+    assert.equal(deliveredMessages.length, 0);
+    assert.deepEqual(releasedTokens, [
+      { tabId: 42, msg: { type: "LOCALPASS_RELEASE_FILL_TARGET", requestToken: "tok-deny" }, options: { frameId: 0, documentId: "doc-deny" } },
+    ]);
+  }
+
+  // 2. Native disconnect
+  {
+    const { controller, releasedTokens } = createHarness({
+      prepareFillTarget: async () => ({ ok: true, requestToken: "tok-disc" }),
+      sendNativeMessage: async () => { throw new Error("helper crashed"); },
+    });
+    const res = await controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" }, { isPopupContext: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "NATIVE_DISCONNECTED");
+    assert.equal(releasedTokens.length, 1);
+    assert.equal(releasedTokens[0]?.msg.requestToken, "tok-disc");
+  }
+
+  // 3. Timeout via expireActiveFillIfDue
+  {
+    let clock = 1000;
+    let resolveNative!: (res: NativeResponse<unknown>) => void;
+    const { controller, releasedTokens } = createHarness({
+      now: () => clock,
+      fillTimeoutMs: 5000,
+      prepareFillTarget: async () => ({ ok: true, requestToken: "tok-timeout" }),
+      sendNativeMessage: () => new Promise((resolve) => { resolveNative = resolve; }),
+    });
+    const p = controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" }, { isPopupContext: true });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    clock += 6000;
+    assert.equal(controller.expireActiveFillIfDue(), true);
+    const res = await p;
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "EXPIRED");
+    assert.equal(releasedTokens.length, 1);
+    assert.equal(releasedTokens[0]?.msg.requestToken, "tok-timeout");
+    resolveNative({ ok: true, cmd: "fill", data: { status: "DENIED" }, error: null });
+  }
+
+  // 4. Token-scoped cancel: mismatched token ignored, matching token cancels and releases
+  {
+    let resolveNative!: (res: NativeResponse<unknown>) => void;
+    const { controller, releasedTokens } = createHarness({
+      prepareFillTarget: async () => ({ ok: true, requestToken: "tok-active" }),
+      sendNativeMessage: () => new Promise((resolve) => { resolveNative = resolve; }),
+    });
+    const p = controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" }, { isPopupContext: true });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    const stale = await controller.handleMessage(
+      { type: "LOCALPASS_CANCEL_FILL", requestToken: "tok-stale" },
+      { isPopupContext: false, tab: { id: 42, url: "https://example.com/login" }, frameId: 0 }
+    );
+    assert.equal(stale.ok, true);
+    assert.deepEqual(stale.data, { cancelled: false });
+    assert.notEqual(controller.getActiveFillId(), 0);
+
+    const matching = await controller.handleMessage(
+      { type: "LOCALPASS_CANCEL_FILL", requestToken: "tok-active" },
+      { isPopupContext: false, tab: { id: 42, url: "https://example.com/login" }, frameId: 0 }
+    );
+    assert.equal(matching.ok, true);
+    assert.deepEqual(matching.data, { cancelled: true });
+    const res = await p;
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "CANCELLED");
+    assert.equal(releasedTokens.length, 1);
+    assert.equal(releasedTokens[0]?.msg.requestToken, "tok-active");
+    resolveNative({ ok: true, cmd: "fill", data: { status: "DENIED" }, error: null });
+  }
+
+  // 5. Early cancel racing during prepareFillTarget aborts before native fill and releases bound token
+  {
+    let resolvePrep!: (ack: PrepareFillTargetAck) => void;
+    const { controller, nativeCalls, releasedTokens, deliveredMessages } = createHarness({
+      prepareFillTarget: () => new Promise((resolve) => { resolvePrep = resolve; }),
+    });
+    const p = controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "totp" }, { isPopupContext: true });
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    const earlyCancel = await controller.handleMessage(
+      { type: "LOCALPASS_CANCEL_FILL", requestToken: "tok-early" },
+      { isPopupContext: false, tab: { id: 42, url: "https://example.com/login" }, frameId: 0 }
+    );
+    assert.equal(earlyCancel.ok, true);
+    resolvePrep({ ok: true, requestToken: "tok-early" });
+    const res = await p;
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "CANCELLED");
+    assert.equal(nativeCalls.filter((c) => c.cmd === "fill").length, 0);
+    assert.equal(deliveredMessages.length, 0);
+    assert.equal(releasedTokens.length, 1);
+    assert.equal(releasedTokens[0]?.msg.requestToken, "tok-early");
+  }
+
+  // 6. Mid-approval window blur & popup cancel
+  {
+    let resolveNative!: (res: NativeResponse<unknown>) => void;
+    const { controller, releasedTokens } = createHarness({
+      prepareFillTarget: async () => ({ ok: true, requestToken: "tok-blur" }),
+      sendNativeMessage: () => new Promise((resolve) => { resolveNative = resolve; }),
+    });
+    const p = controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" }, { isPopupContext: true });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    controller.onWindowFocusChanged(-1);
+    assert.equal((await p).errorCode, "TARGET_CHANGED");
+    assert.equal(releasedTokens.length, 1);
+    assert.equal(releasedTokens[0]?.msg.requestToken, "tok-blur");
+    resolveNative({ ok: true, cmd: "fill", data: { status: "DENIED" }, error: null });
+  }
+
+  // 7. Cancel while prepareFillTarget is in flight still releases returned token
+  {
+    let resolvePrep!: (ack: PrepareFillTargetAck) => void;
+    const { controller, nativeCalls, releasedTokens } = createHarness({
+      prepareFillTarget: () => new Promise((resolve) => { resolvePrep = resolve; }),
+    });
+    const p = controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" }, { isPopupContext: true });
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    await controller.handleMessage({ type: "LOCALPASS_CANCEL_FILL" }, { isPopupContext: true });
+    resolvePrep({ ok: true, requestToken: "tok-late-prep" });
+    const res = await p;
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "CANCELLED");
+    assert.equal(nativeCalls.filter((c) => c.cmd === "fill").length, 0);
+    assert.equal(releasedTokens.length, 1);
+    assert.equal(releasedTokens[0]?.msg.requestToken, "tok-late-prep");
+  }
+
+  // 8. Mid-approval tab navigation / close aborts and releases bound token
+  {
+    const { controller, releasedTokens, deliveredMessages } = createHarness({
+      prepareFillTarget: async () => ({ ok: true, requestToken: "tok-nav" }),
+      getTab: async () => ({ id: 42, url: "https://evil.example/phish" }),
+    });
+    const res = await controller.handleMessage({ type: "LOCALPASS_FILL_ACTIVE_TAB", action: "login" }, { isPopupContext: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "ORIGIN_MISMATCH");
+    assert.equal(deliveredMessages.length, 0);
+    assert.equal(releasedTokens.length, 1);
+    assert.equal(releasedTokens[0]?.msg.requestToken, "tok-nav");
+  }
 });
 
