@@ -14,6 +14,9 @@ import type {
   InjectCredentialsMessage,
   NativeCommand,
   NativeResponse,
+  PrepareFillTargetAck,
+  PrepareFillTargetMessage,
+  ReleaseFillTargetMessage,
 } from "./shared/protocol.js";
 
 const controller = new BackgroundController({
@@ -75,6 +78,34 @@ const controller = new BackgroundController({
         (response as { ready?: unknown }).ready === true;
     } catch { return false; }
   },
+
+  prepareFillTarget: (
+    tabId: number,
+    message: PrepareFillTargetMessage,
+    options: { frameId: number; documentId?: string }
+  ) =>
+    new Promise<PrepareFillTargetAck | undefined>((resolve, reject) => {
+      chrome.tabs.sendMessage(tabId, message, options, (response) => {
+        const lastError = chrome.runtime.lastError;
+        if (lastError) {
+          reject(new Error(lastError.message ?? "Failed to bind target frame"));
+          return;
+        }
+        resolve(response as PrepareFillTargetAck | undefined);
+      });
+    }),
+
+  releaseFillTarget: (
+    tabId: number,
+    message: ReleaseFillTargetMessage,
+    options: { frameId: number; documentId?: string }
+  ) =>
+    new Promise<void>((resolve) => {
+      chrome.tabs.sendMessage(tabId, message, options, () => {
+        void chrome.runtime.lastError;
+        resolve();
+      });
+    }),
 
   sendTabMessage: (
     tabId: number,
