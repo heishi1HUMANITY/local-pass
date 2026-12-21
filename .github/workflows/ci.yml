@@ -238,7 +238,7 @@ jobs:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
       - name: Build host localpass-core-ffi shared library for UniFFI bindings & JVM unit tests
         if: github.event_name != 'pull_request' || needs.guardrails.outputs.android == 'true'
@@ -325,7 +325,7 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
           log-accepted-android-sdk-licenses: false
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: Build host localpass-core-ffi shared library for Android conformance tests
         run: cargo build --locked -p localpass-core-ffi
       - name: Download pinned TLA+ Tools (TLC v1.7.4)
