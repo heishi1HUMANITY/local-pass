@@ -351,3 +351,149 @@ export const localPassPasswordSaveAdmissionAdapter = {
     });
   },
 };
+
+export const localPassSaveReceiptAdapter = {
+  model: "LocalPassSaveReceipt",
+  invariants: [
+    "TypeOK",
+    "NoSendWithoutPersistedReceipt",
+    "NoSendAfterDeadline",
+    "AtMostOnePasswordTransmission",
+    "SecretZeroizedAfterHandoffOrDeadline",
+    "PendingPhoneAlwaysRecoverable",
+    "NoMemoryStorageSplitBrain",
+  ],
+  buildTraceCheckSpec(trace, moduleId) {
+    const steps = trace.events.map((ev, idx) => {
+      const params = ev.params ?? {};
+      const clauses = [];
+      let desc = `${ev.action} (${ev.decision})`;
+
+      switch (ev.action) {
+        case "Prepare":
+          clauses.push("Prepare");
+          clauses.push(`armState' = "armed"`);
+          desc = "Prepare must arm a new save session with available storage";
+          break;
+        case "BeginPersist":
+          clauses.push("BeginPersist");
+          clauses.push(`armState' = "persisting"`);
+          desc = "BeginPersist must stage receipt persistence before handoff";
+          break;
+        case "DeadlineTick":
+          clauses.push("DeadlineTick");
+          clauses.push("deadlineExpired' = TRUE");
+          desc = "DeadlineTick must expire deadline and zeroize secret";
+          break;
+        case "PersistInitialSuccess":
+          clauses.push("PersistInitialSuccess");
+          clauses.push(`storedReceipt' = "UNKNOWN"`);
+          desc = "PersistInitialSuccess must verify UNKNOWN receipt in storage";
+          break;
+        case "PersistInitialFail":
+          clauses.push("PersistInitialFail");
+          clauses.push(`armState' = "closed"`);
+          desc = "PersistInitialFail must abort without sending and cancel quote";
+          break;
+        case "AbortPersistOnDeadline":
+          clauses.push("AbortPersistOnDeadline");
+          clauses.push(`armState' = "closed"`);
+          desc = "AbortPersistOnDeadline must clean up staged receipt without sending";
+          break;
+        case "SendPassword":
+          if (ev.decision === "allow" || ev.decision === "accept" || ev.decision === "complete") {
+            clauses.push("SendPassword");
+            clauses.push(`armState' = "handoff"`);
+            desc = "SendPassword requires persisted UNKNOWN receipt within deadline";
+          } else {
+            clauses.push(`~(armState = "persisted" /\\ ~deadlineExpired /\\ storedReceipt = "UNKNOWN")`);
+            clauses.push("UNCHANGED vars");
+            desc = "SendPassword must be rejected without persisted receipt or after deadline";
+          }
+          break;
+        case "ReceiveInitialAck": {
+          const persistOk = params.persistOk !== undefined ? Boolean(params.persistOk) : true;
+          clauses.push(`ReceiveInitialAck(${tlaBool(persistOk)})`);
+          clauses.push(`memReceipt' = "PENDING"`);
+          desc = `ReceiveInitialAck(persistOk=${persistOk}) must retain PENDING in memory`;
+          break;
+        }
+        case "LoseInitialAck":
+          clauses.push("LoseInitialAck");
+          clauses.push(`armState' = "closed"`);
+          desc = "LoseInitialAck must keep unconfirmed UNKNOWN handle for recovery";
+          break;
+        case "PhoneResolve": {
+          const st = params.status ?? "DONE";
+          clauses.push(`PhoneResolve(${tlaStr(st)})`);
+          desc = `PhoneResolve(${st}) transitions phone state`;
+          break;
+        }
+        case "QueryStatus": {
+          const reachable = params.reachable !== undefined ? Boolean(params.reachable) : true;
+          const persistOk = params.persistOk !== undefined ? Boolean(params.persistOk) : true;
+          clauses.push(`QueryStatus(${tlaBool(reachable)}, ${tlaBool(persistOk)})`);
+          desc = `QueryStatus(reachable=${reachable}, persistOk=${persistOk})`;
+          break;
+        }
+        case "CancelOperation": {
+          const reachable = params.reachable !== undefined ? Boolean(params.reachable) : true;
+          const persistOk = params.persistOk !== undefined ? Boolean(params.persistOk) : true;
+          clauses.push(`CancelOperation(${tlaBool(reachable)}, ${tlaBool(persistOk)})`);
+          desc = `CancelOperation(reachable=${reachable}, persistOk=${persistOk})`;
+          break;
+        }
+        case "DismissReceipt": {
+          const removeOk = params.removeOk !== undefined ? Boolean(params.removeOk) : true;
+          if (ev.decision === "allow" || ev.decision === "accept" || ev.decision === "complete") {
+            clauses.push(`DismissReceipt(${tlaBool(removeOk)})`);
+            clauses.push(`memReceipt' = "none"`);
+            clauses.push(`storedReceipt' = "none"`);
+            desc = "DismissReceipt may only clear terminal or confirmed-UNKNOWN receipts";
+          } else {
+            clauses.push(`~(memReceipt \\in {"DONE", "NOT_SAVED"} \\/ (memReceipt = "UNKNOWN" /\\ memConfirmedUnknown))`);
+            clauses.push("UNCHANGED vars");
+            desc = "DismissReceipt must reject PENDING or unconfirmed UNKNOWN receipts";
+          }
+          break;
+        }
+        case "WorkerRestart":
+          clauses.push("WorkerRestart");
+          clauses.push("hydrated' = FALSE");
+          desc = "WorkerRestart clears in-memory state while preserving session storage";
+          break;
+        case "Hydrate":
+          clauses.push("Hydrate");
+          clauses.push("hydrated' = TRUE");
+          desc = "Hydrate restores receipt from session storage";
+          break;
+        default:
+          throw new Error(`Unknown LocalPassSaveReceipt action "${ev.action}".`);
+      }
+
+      if (typeof ev.expectedState?.armState === "string") {
+        clauses.push(`armState' = ${tlaStr(ev.expectedState.armState)}`);
+      }
+      if (typeof ev.expectedState?.memReceipt === "string") {
+        clauses.push(`memReceipt' = ${tlaStr(ev.expectedState.memReceipt)}`);
+      }
+      if (typeof ev.expectedState?.storedReceipt === "string") {
+        clauses.push(`storedReceipt' = ${tlaStr(ev.expectedState.storedReceipt)}`);
+      }
+
+      const body = [`traceIdx = ${idx}`, ...clauses, `traceIdx' = ${idx + 1}`]
+        .map((line) => `    /\\ ${line}`)
+        .join("\n");
+      return { block: `Step_${idx} ==\n${body}`, desc };
+    });
+
+    return buildWrapperSpec({
+      model: this.model,
+      moduleId,
+      invariants: this.invariants,
+      initClauses: ["Init", "storageAvail = TRUE"],
+      steps,
+    });
+  },
+};
+

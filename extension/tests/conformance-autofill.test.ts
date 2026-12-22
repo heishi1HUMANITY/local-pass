@@ -639,6 +639,7 @@ test("FEAT-08/09: SaveBroker and content-save emit clean live transitions and va
   const tab = { id: 3, active: true, windowId: 8, url: originUrl };
   const frame = { documentId: "doc-1", url: originUrl };
 
+  const sessionStore = new Map<string, unknown>();
   Object.defineProperty(globalThis, "chrome", {
     value: {
       runtime: {
@@ -648,6 +649,15 @@ test("FEAT-08/09: SaveBroker and content-save emit clean live transitions and va
         connectNative: () => new MockSaveNativePort(),
       },
       permissions: { contains: async () => true },
+      storage: {
+        session: {
+          get: async (key: string) => (sessionStore.has(key) ? { [key]: structuredClone(sessionStore.get(key)) } : {}),
+          set: async (items: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(items)) sessionStore.set(k, structuredClone(v));
+          },
+          remove: async (key: string) => { sessionStore.delete(key); },
+        },
+      },
       tabs: {
         query: async () => [tab],
         get: async () => tab,
@@ -676,7 +686,7 @@ test("FEAT-08/09: SaveBroker and content-save emit clean live transitions and va
   const broker = new SaveBroker({ onTransition: collector.observer });
 
   try {
-    // FEAT-08 save prepare -> candidate -> status -> dismiss
+    // FEAT-08 save prepare -> candidate -> status -> dismiss blocked while PENDING -> cancel -> dismiss
     const prepared = (await broker.handle(
       { type: "LOCALPASS_SAVE_PREPARE", phoneId: "phone", mode: "create", account: "" },
       popup
@@ -699,6 +709,10 @@ test("FEAT-08/09: SaveBroker and content-save emit clean live transitions and va
 
     const statusRes = (await broker.handle({ type: "LOCALPASS_SAVE_STATUS" }, popup)) as { ok: boolean };
     assert.equal(statusRes.ok, true);
+    const pendingDismissRes = (await broker.handle({ type: "LOCALPASS_SAVE_DISMISS" }, popup)) as { ok: boolean };
+    assert.equal(pendingDismissRes.ok, false, "PENDING receipt must not be dismissed");
+    const cancelRes = (await broker.handle({ type: "LOCALPASS_SAVE_CANCEL" }, popup)) as { ok: boolean };
+    assert.equal(cancelRes.ok, true);
     const dismissRes = (await broker.handle({ type: "LOCALPASS_SAVE_DISMISS" }, popup)) as { ok: boolean };
     assert.equal(dismissRes.ok, true);
 

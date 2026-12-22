@@ -60,6 +60,7 @@ function setupEnv(options?: {
     documentId: "doc-gen-1",
     url: options?.frameUrl ?? tab.url,
   };
+  const sessionStore = new Map<string, unknown>();
   const api = {
     runtime: {
       id: "extension",
@@ -69,6 +70,15 @@ function setupEnv(options?: {
     },
     permissions: {
       contains: async () => options?.hasPermission ?? true,
+    },
+    storage: {
+      session: {
+        get: async (key: string) => (sessionStore.has(key) ? { [key]: structuredClone(sessionStore.get(key)) } : {}),
+        set: async (items: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(items)) sessionStore.set(k, structuredClone(v));
+        },
+        remove: async (key: string) => { sessionStore.delete(key); },
+      },
     },
     tabs: {
       query: async () => [tab],

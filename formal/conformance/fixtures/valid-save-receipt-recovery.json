@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "valid-save-receipt-recovery-001",
+  "model": "LocalPassSaveReceipt",
+  "feature": "save-receipt",
+  "metadata": {
+    "description": "Verified pre-send UNKNOWN receipt survives ack loss and worker restart, recovers PENDING via QueryStatus, and blocks dismissal until DONE",
+    "expected": "PASS"
+  },
+  "events": [
+    { "step": 0, "action": "Prepare", "decision": "allow", "logicalTime": 1 },
+    { "step": 1, "action": "BeginPersist", "decision": "allow", "logicalTime": 2 },
+    { "step": 2, "action": "PersistInitialSuccess", "decision": "allow", "logicalTime": 3 },
+    { "step": 3, "action": "SendPassword", "decision": "allow", "logicalTime": 4 },
+    { "step": 4, "action": "LoseInitialAck", "decision": "timeout", "logicalTime": 5 },
+    { "step": 5, "action": "WorkerRestart", "decision": "allow", "logicalTime": 6 },
+    { "step": 6, "action": "Hydrate", "decision": "allow", "logicalTime": 7 },
+    { "step": 7, "action": "QueryStatus", "decision": "allow", "logicalTime": 8, "params": { "reachable": true, "persistOk": true } },
+    { "step": 8, "action": "DismissReceipt", "decision": "reject", "logicalTime": 9, "params": { "removeOk": true } },
+    { "step": 9, "action": "PhoneResolve", "decision": "complete", "logicalTime": 10, "params": { "status": "DONE" } },
+    { "step": 10, "action": "QueryStatus", "decision": "allow", "logicalTime": 11, "params": { "reachable": true, "persistOk": true } },
+    { "step": 11, "action": "DismissReceipt", "decision": "allow", "logicalTime": 12, "params": { "removeOk": true } }
+  ]
+}

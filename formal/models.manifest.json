@@ -102,6 +102,18 @@
       ]
     },
     {
+      "name": "LocalPassSaveReceipt",
+      "deadlock": true,
+      "faults": [
+        { "fault": "sendWithoutPersist", "expect": "NoSendWithoutPersistedReceipt" },
+        { "fault": "sendAfterDeadline", "expect": "NoSendAfterDeadline" },
+        { "fault": "dismissPending", "expect": "PendingPhoneAlwaysRecoverable" },
+        { "fault": "dismissUnconfirmedUnknown", "expect": "PendingPhoneAlwaysRecoverable" },
+        { "fault": "downgradePendingOnOffline", "expect": "PendingPhoneAlwaysRecoverable" },
+        { "fault": "clearMemOnRemoveFail", "expect": "NoMemoryStorageSplitBrain" }
+      ]
+    },
+    {
       "name": "LocalPassPasswordGenerationFlow",
       "deadlock": true,
       "routes": ["pc", "editor", "browser"],

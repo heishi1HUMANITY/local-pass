@@ -188,6 +188,7 @@ function installMockChromeForSave(options: {
   const tab = { id: 3, active: true, windowId: 8, url: originUrl };
   const frame = { documentId: "doc-1", url: originUrl };
 
+  const sessionStore = new Map<string, unknown>();
   const api = {
     runtime: {
       id: "extension",
@@ -201,6 +202,15 @@ function installMockChromeForSave(options: {
     },
     permissions: {
       contains: async () => options.getPermission(),
+    },
+    storage: {
+      session: {
+        get: async (key: string) => (sessionStore.has(key) ? { [key]: structuredClone(sessionStore.get(key)) } : {}),
+        set: async (items: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(items)) sessionStore.set(k, structuredClone(v));
+        },
+        remove: async (key: string) => { sessionStore.delete(key); },
+      },
     },
     tabs: {
       query: async () => [tab],
