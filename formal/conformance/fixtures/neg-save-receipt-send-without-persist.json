@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-save-receipt-send-without-persist-001",
+  "model": "LocalPassSaveReceipt",
+  "feature": "save-receipt",
+  "metadata": {
+    "description": "Transmitting save_password before initial receipt persistence is verified must be rejected",
+    "expected": "FAIL"
+  },
+  "events": [
+    { "step": 0, "action": "Prepare", "decision": "allow", "logicalTime": 1 },
+    { "step": 1, "action": "SendPassword", "decision": "allow", "logicalTime": 2 }
+  ]
+}

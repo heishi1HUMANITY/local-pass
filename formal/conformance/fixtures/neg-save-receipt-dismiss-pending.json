@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "1.0.0",
+  "traceId": "neg-save-receipt-dismiss-pending-001",
+  "model": "LocalPassSaveReceipt",
+  "feature": "save-receipt",
+  "metadata": {
+    "description": "Explicit dismissal of a PENDING receipt must be rejected",
+    "expected": "FAIL"
+  },
+  "events": [
+    { "step": 0, "action": "Prepare", "decision": "allow", "logicalTime": 1 },
+    { "step": 1, "action": "BeginPersist", "decision": "allow", "logicalTime": 2 },
+    { "step": 2, "action": "PersistInitialSuccess", "decision": "allow", "logicalTime": 3 },
+    { "step": 3, "action": "SendPassword", "decision": "allow", "logicalTime": 4 },
+    { "step": 4, "action": "ReceiveInitialAck", "decision": "accept", "logicalTime": 5, "params": { "persistOk": true } },
+    { "step": 5, "action": "DismissReceipt", "decision": "allow", "logicalTime": 6, "params": { "removeOk": true } }
+  ]
+}

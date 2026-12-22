@@ -13,6 +13,7 @@ import {
   localPassPasswordSaveAdapter,
   localPassPasswordSaveAdmissionAdapter,
   localPassPasswordSaveIngressAdapter,
+  localPassSaveReceiptAdapter,
 } from "./localpass-password-save.mjs";
 import {
   localPassBackupAdapter,
@@ -26,6 +27,7 @@ const ADAPTERS = new Map([
   [localPassPasswordSaveAdapter.model, localPassPasswordSaveAdapter],
   [localPassPasswordSaveIngressAdapter.model, localPassPasswordSaveIngressAdapter],
   [localPassPasswordSaveAdmissionAdapter.model, localPassPasswordSaveAdmissionAdapter],
+  [localPassSaveReceiptAdapter.model, localPassSaveReceiptAdapter],
   [localPassPasswordGenerationFlowAdapter.model, localPassPasswordGenerationFlowAdapter],
   [localPassPasswordGenerationWriteAdapter.model, localPassPasswordGenerationWriteAdapter],
   [localPassPasswordGenerationSaveAdapter.model, localPassPasswordGenerationSaveAdapter],

@@ -58,6 +58,7 @@ test("background webNavigation optional permission enable, denial, and revocatio
     onReferenceFragmentUpdated: new Signal<(details: chrome.webNavigation.WebNavigationTransitionCallbackDetails) => void>(),
   };
 
+  const sessionStore = new Map<string, unknown>();
   const chromeMock: Record<string, unknown> = {
     runtime: {
       id: "ext-wiring",
@@ -76,6 +77,15 @@ test("background webNavigation optional permission enable, denial, and revocatio
       contains: async () => hasWebNav,
       onAdded: onPermAdded,
       onRemoved: onPermRemoved,
+    },
+    storage: {
+      session: {
+        get: async (key: string) => (sessionStore.has(key) ? { [key]: structuredClone(sessionStore.get(key)) } : {}),
+        set: async (items: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(items)) sessionStore.set(k, structuredClone(v));
+        },
+        remove: async (key: string) => { sessionStore.delete(key); },
+      },
     },
     tabs: {
       query: async () => [tab],

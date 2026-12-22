@@ -931,6 +931,9 @@ async function updateSaveView(): Promise<void> {
   try {
     const result = await sendSave({ type: "LOCALPASS_SAVE_VIEW" });
     const state = result.data;
+    const activeOrPending = state?.status === "READY" || state?.status === "FILLED" || state?.status === "PENDING";
+    saveDismiss.disabled = activeOrPending;
+    genDismissBtn.disabled = activeOrPending;
     if (state?.status === "READY" && state.expiresAt) {
       saveWasReady = true;
       setSaveFeedback(`Ready for one submission: ${formatCountdown(state.expiresAt - Date.now())}`);
@@ -943,6 +946,7 @@ async function updateSaveView(): Promise<void> {
       setSaveFeedback("Partially filled. Clear password fields on the page before retrying.");
     } else if (state?.status === "PENDING") {
       saveWasReady = false;
+      savePrepare.disabled = true;
       setSaveFeedback(UI_STRINGS.pendingPhoneReview);
     } else if (state?.status === "DONE") {
       saveWasReady = false;
@@ -1023,7 +1027,9 @@ saveCancel.addEventListener("click", (event) => {
 
 saveStatus.addEventListener("click", (event) => {
   if (!event.isTrusted) return;
-  void sendSave({ type: "LOCALPASS_SAVE_STATUS" }).then((result) => {
+  void (async () => {
+    const result = await sendSave({ type: "LOCALPASS_SAVE_STATUS" });
+    await updateSaveView();
     const status = result.data?.status ?? "UNKNOWN";
     setSaveFeedback(
       status === "DONE"
@@ -1036,15 +1042,17 @@ saveStatus.addEventListener("click", (event) => {
               ? "Ready for one submission."
               : "Status unknown. Check the password at the service."
     );
-  });
+  })();
 });
 
 saveDismiss.addEventListener("click", (event) => {
   if (!event.isTrusted) return;
-  void sendSave({ type: "LOCALPASS_SAVE_DISMISS" }).then((result) => {
-    setSaveFeedback(result.ok ? "Result dismissed." : "Save is still active.");
-    void updateSavePermission();
-  });
+  void (async () => {
+    const result = await sendSave({ type: "LOCALPASS_SAVE_DISMISS" });
+    await updateSavePermission();
+    await updateSaveView();
+    setSaveFeedback(result.ok ? "Result dismissed." : (result.error ?? "Save is still active."));
+  })();
 });
 
 for (const el of [
@@ -1104,19 +1112,23 @@ genCancelBtn.addEventListener("click", (event) => {
 
 genStatusBtn.addEventListener("click", (event) => {
   if (!event.isTrusted) return;
-  void sendSave({ type: "LOCALPASS_SAVE_STATUS" }).then((result) => {
+  void (async () => {
+    const result = await sendSave({ type: "LOCALPASS_SAVE_STATUS" });
+    await updateSaveView();
     const status = result.data?.status ?? "UNKNOWN";
     const msg = formatGenStatusText(status, result.data?.expiresAt);
     setGenFeedback(msg?.text ?? "Save status unknown. Check status or the password at the service.", msg?.kind ?? "err");
-  });
+  })();
 });
 
 genDismissBtn.addEventListener("click", (event) => {
   if (!event.isTrusted) return;
-  void sendSave({ type: "LOCALPASS_SAVE_DISMISS" }).then((result) => {
-    setGenFeedback(result.ok ? null : "Save is still active.", result.ok ? "ok" : "err");
-    void updateSavePermission();
-  });
+  void (async () => {
+    const result = await sendSave({ type: "LOCALPASS_SAVE_DISMISS" });
+    await updateSavePermission();
+    await updateSaveView();
+    setGenFeedback(result.ok ? null : (result.error ?? "Save is still active."), result.ok ? "ok" : "err");
+  })();
 });
 
 async function init(): Promise<void> {

@@ -27,9 +27,19 @@ import {
 type Reply = { ok: boolean; cmd?: string; data?: Record<string, unknown> | null; error?: string | null };
 type Arm = { tabId: number; windowId: number; documentId: string; origin: string; phoneId: string; mode: SaveMode;
   account: string; operationId: string; expiresAt: number; port: chrome.runtime.Port; timer: TimerHandle | null;
-  handoff: boolean; receiving: boolean; expectedDestination: string | null;
+  persisting: boolean; handoff: boolean; receiving: boolean; expectedDestination: string | null;
   navigationUrl: string | null; navigationTimer: TimerHandle | null; isGeneration: boolean };
-type Receipt = { phoneId: string; operationId: string; status: SaveStatus; cancelRequested: boolean };
+type Receipt = {
+  phoneId: string;
+  operationId: string;
+  status: SaveStatus;
+  persistedStatus: SaveStatus | null;
+  confirmedUnknown: boolean;
+  cancelRequested: boolean;
+};
+type ControlResult =
+  | { readonly reachable: true; readonly status: SaveStatus }
+  | { readonly reachable: false; readonly status: "UNKNOWN" };
 export type PersistedReceipt = { readonly phoneId: string; readonly operationId: string; readonly status: SaveStatus };
 
 export const SAVE_CANCEL_ACK_TIMEOUT_MS = 2000;
@@ -105,6 +115,8 @@ function parsePersistedReceipt(raw: unknown): Receipt | null {
       phoneId: validated.phoneId,
       operationId: validated.operationId,
       status: validated.status,
+      persistedStatus: validated.status,
+      confirmedUnknown: false,
       cancelRequested: false,
     };
   } catch {
@@ -248,14 +260,18 @@ export class SaveBroker {
     epoch: number,
     op: (sessionArea: SessionStorageArea) => Promise<void>
   ): Promise<void> {
-    const next = this.storageQueue.then(async () => {
-      if (this.receiptEpoch !== epoch) return;
+    const run = this.storageQueue.then(async () => {
+      if (this.receiptEpoch !== epoch) {
+        throw new Error("Save receipt write superseded.");
+      }
       const sessionArea = this.getSessionStorage();
-      if (!sessionArea) return;
+      if (!sessionArea) {
+        throw new Error("Session storage unavailable.");
+      }
       await op(sessionArea);
-    }).catch(() => undefined);
-    this.storageQueue = next;
-    return next;
+    });
+    this.storageQueue = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   private ensureReceiptHydrated(): Promise<void> {
@@ -263,7 +279,6 @@ export class SaveBroker {
     if (this.receiptHydrationPromise) return this.receiptHydrationPromise;
     const sessionArea = this.getSessionStorage();
     if (!sessionArea) {
-      this.receiptHydrated = true;
       return Promise.resolve();
     }
     const startEpoch = this.receiptEpoch;
@@ -284,7 +299,7 @@ export class SaveBroker {
         if (parsed) {
           this.receipt = parsed;
         } else if (this.receiptEpoch === startEpoch) {
-          void this.enqueueStorageWrite(startEpoch, (s) => s.remove(SAVE_RECEIPT_STORAGE_KEY));
+          void this.enqueueStorageWrite(startEpoch, (s) => s.remove(SAVE_RECEIPT_STORAGE_KEY)).catch(() => undefined);
         }
         this.receiptHydrated = true;
       } catch {
@@ -296,38 +311,64 @@ export class SaveBroker {
     return hydration;
   }
 
-  private persistReceipt(epoch: number, receipt: Receipt): Promise<void> {
+  private persistReceipt(epoch: number, receipt: Receipt, verify = false): Promise<void> {
     const persisted = serializePersistedReceipt({
       phoneId: receipt.phoneId,
       operationId: receipt.operationId,
       status: receipt.status,
     });
-    return this.enqueueStorageWrite(epoch, (s) => s.set({ [SAVE_RECEIPT_STORAGE_KEY]: persisted }));
+    return this.enqueueStorageWrite(epoch, async (s) => {
+      await s.set({ [SAVE_RECEIPT_STORAGE_KEY]: persisted });
+      if (!verify) return;
+      const stored = await s.get(SAVE_RECEIPT_STORAGE_KEY);
+      const readBack = parsePersistedReceipt(stored?.[SAVE_RECEIPT_STORAGE_KEY]);
+      if (
+        !readBack ||
+        readBack.phoneId !== persisted.phoneId ||
+        readBack.operationId !== persisted.operationId ||
+        readBack.status !== persisted.status
+      ) {
+        throw new Error("Persisted save receipt verification failed.");
+      }
+    });
   }
 
-  private setReceipt(receipt: Receipt): Promise<void> {
-    const epoch = ++this.receiptEpoch;
-    this.receiptHydrated = true;
-    this.receipt = receipt;
-    return this.persistReceipt(epoch, receipt);
+  private removeStagedReceipt(stagedEpoch: number): Promise<void> {
+    if (this.receiptEpoch !== stagedEpoch) return Promise.resolve();
+    const cleanupEpoch = ++this.receiptEpoch;
+    return this.enqueueStorageWrite(cleanupEpoch, (s) => s.remove(SAVE_RECEIPT_STORAGE_KEY)).catch(() => undefined);
   }
 
-  private updateReceiptStatus(receipt: Receipt, nextStatus: SaveStatus): Promise<void> {
-    if (this.receipt !== receipt) return Promise.resolve();
+  private async updateReceiptStatus(receipt: Receipt, nextStatus: SaveStatus): Promise<boolean> {
+    if (this.receipt !== receipt) return false;
     if (isTerminalSaveStatus(receipt.status) && !isTerminalSaveStatus(nextStatus)) {
-      return Promise.resolve();
+      return false;
     }
-    if (receipt.status === nextStatus) return Promise.resolve();
+    if (receipt.status === nextStatus && receipt.persistedStatus === nextStatus) {
+      return true;
+    }
     receipt.status = nextStatus;
     const epoch = ++this.receiptEpoch;
-    return this.persistReceipt(epoch, receipt);
+    try {
+      await this.persistReceipt(epoch, receipt, false);
+      if (this.receipt === receipt && this.receiptEpoch === epoch) {
+        receipt.persistedStatus = nextStatus;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  private clearReceipt(): Promise<void> {
+  private async clearReceipt(): Promise<void> {
+    const prev = this.receipt;
+    if (!prev) return;
     const epoch = ++this.receiptEpoch;
     this.receiptHydrated = true;
-    this.receipt = null;
-    return this.enqueueStorageWrite(epoch, (s) => s.remove(SAVE_RECEIPT_STORAGE_KEY));
+    await this.enqueueStorageWrite(epoch, (s) => s.remove(SAVE_RECEIPT_STORAGE_KEY));
+    if (this.receipt === prev && this.receiptEpoch === epoch) {
+      this.receipt = null;
+    }
   }
 
   async handle(message: SaveMessage, sender: chrome.runtime.MessageSender): Promise<object> {
@@ -377,9 +418,41 @@ export class SaveBroker {
     message: SaveMessage,
     _verifiedPopup: VerifiedPopupSender
   ): Promise<object> {
+    const sessionArea = this.getSessionStorage();
+    if (!this.receiptHydrated && sessionArea) {
+      await this.ensureReceiptHydrated();
+    }
+    if (message.type === "LOCALPASS_SAVE_CANCEL") {
+      await this.invalidate(true);
+      return { ok: true };
+    }
     if (!this.receiptHydrated) {
-      if (this.getSessionStorage()) await this.ensureReceiptHydrated();
-      else this.receiptHydrated = true;
+      if (message.type === "LOCALPASS_SAVE_PREPARE") {
+        this.onTransition?.({ kind: "save_quote_result", accepted: false, mode: message.mode, originTag: "origin-redacted", isGeneration: false });
+        return { ok: false, error: "Save unavailable." };
+      }
+      if (message.type === "LOCALPASS_GEN_PREPARE_AND_FILL") {
+        return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save unavailable." };
+      }
+      if (message.type === "LOCALPASS_SAVE_VIEW") {
+        if (this.arm && !this.arm.handoff) {
+          if (this.genBinding?.operationId === this.arm.operationId && this.genBinding.state === "FILLED") {
+            return { ok: true, data: { status: "FILLED", expiresAt: this.arm.expiresAt, operationId: this.arm.operationId } };
+          }
+          return { ok: true, data: { status: "READY", expiresAt: this.arm.expiresAt } };
+        }
+        if (this.getSessionStorage()) return { ok: true, data: { status: "UNKNOWN" } };
+        if (this.genOutcome === "PARTIALLY_FILLED") return { ok: true, data: { status: "PARTIALLY_FILLED" } };
+        return { ok: true, data: { status: "UNAVAILABLE" } };
+      }
+      if (message.type === "LOCALPASS_SAVE_DISMISS") {
+        if (this.arm || this.openingToken) return { ok: false, error: "Save still active." };
+        if (this.getSessionStorage()) return { ok: false, error: "Save status unavailable." };
+        this.genOutcome = null;
+        this.onTransition?.({ kind: "save_dismissed" });
+        return { ok: true };
+      }
+      return this.status(_verifiedPopup);
     }
     if (message.type === "LOCALPASS_SAVE_PREPARE") return this.prepare(message.phoneId, message.mode, message.account, _verifiedPopup);
     if (message.type === "LOCALPASS_GEN_PREPARE_AND_FILL") return this.prepareAndFill(message, _verifiedPopup);
@@ -394,19 +467,90 @@ export class SaveBroker {
       if (this.genOutcome === "PARTIALLY_FILLED") return { ok: true, data: { status: "PARTIALLY_FILLED" } };
       return { ok: true, data: { status: "UNAVAILABLE" } };
     }
-    if (message.type === "LOCALPASS_SAVE_CANCEL") { await this.invalidate(true); return { ok: true }; }
-    if (message.type === "LOCALPASS_SAVE_DISMISS") {
-      if (this.arm || this.openingToken) return { ok: false, error: "Save still active." };
-      await this.clearReceipt();
+    if (message.type === "LOCALPASS_SAVE_DISMISS") return this.dismiss();
+    return this.status(_verifiedPopup);
+  }
+
+  private async dismiss(): Promise<object> {
+    if (this.arm || this.openingToken) return { ok: false, error: "Save still active." };
+    const receipt = this.receipt;
+    if (!receipt) {
       this.genOutcome = null;
       this.onTransition?.({ kind: "save_dismissed" });
       return { ok: true };
     }
-    return this.status(_verifiedPopup);
+    if (isTerminalSaveStatus(receipt.status)) {
+      try {
+        await this.clearReceipt();
+      } catch {
+        return { ok: false, error: "Could not clear save receipt." };
+      }
+      this.genOutcome = null;
+      this.onTransition?.({ kind: "save_dismissed" });
+      return { ok: true };
+    }
+    if (receipt.status === "PENDING") {
+      return { ok: false, error: "Save is waiting for phone review. Check status or cancel first." };
+    }
+    if (receipt.confirmedUnknown) {
+      try {
+        await this.clearReceipt();
+      } catch {
+        return { ok: false, error: "Could not clear save receipt." };
+      }
+      this.genOutcome = null;
+      this.onTransition?.({ kind: "save_dismissed" });
+      return { ok: true };
+    }
+    const probe = await this.control("save_status", receipt.phoneId, receipt.operationId);
+    if (this.arm || this.openingToken || this.receipt !== receipt) {
+      return { ok: false, error: "Save is still active." };
+    }
+    if (!probe.reachable) {
+      return { ok: false, error: "Could not verify save status with phone. Check status when phone is reachable." };
+    }
+    if (probe.status === "PENDING") {
+      receipt.confirmedUnknown = false;
+      await this.updateReceiptStatus(receipt, "PENDING");
+      return { ok: false, error: "Save is waiting for phone review. Check status or cancel first." };
+    }
+    if (isTerminalSaveStatus(probe.status)) {
+      receipt.confirmedUnknown = false;
+      await this.updateReceiptStatus(receipt, probe.status);
+      return {
+        ok: false,
+        data: { status: receipt.status },
+        error: receipt.status === "DONE"
+          ? "Saved after phone approval. Dismiss again to clear."
+          : "Not saved. Check the password at the service, then dismiss again to clear.",
+      };
+    }
+    const latestStatus: SaveStatus = this.receipt.status;
+    if (latestStatus === "PENDING") {
+      return { ok: false, error: "Save is waiting for phone review. Check status or cancel first." };
+    }
+    if (isTerminalSaveStatus(latestStatus)) {
+      return {
+        ok: false,
+        data: { status: latestStatus },
+        error: latestStatus === "DONE"
+          ? "Saved after phone approval. Dismiss again to clear."
+          : "Not saved. Check the password at the service, then dismiss again to clear.",
+      };
+    }
+    receipt.confirmedUnknown = true;
+    try {
+      await this.clearReceipt();
+    } catch {
+      return { ok: false, error: "Could not clear save receipt." };
+    }
+    this.genOutcome = null;
+    this.onTransition?.({ kind: "save_dismissed" });
+    return { ok: true };
   }
 
   private async prepare(phoneId: string, mode: SaveMode, account: string, _verifiedPopup: VerifiedPopupSender): Promise<object> {
-    if (this.arm || this.openingToken || this.receipt || this.genBinding || typeof phoneId !== "string" || !phoneId || typeof account !== "string" || (mode !== "create" && mode !== "replace") ||
+    if (!this.getSessionStorage() || this.arm || this.openingToken || this.receipt || this.genBinding || typeof phoneId !== "string" || !phoneId || typeof account !== "string" || (mode !== "create" && mode !== "replace") ||
         (mode === "replace" ? !validAccount(account) : account !== "")) {
       this.onTransition?.({ kind: "save_quote_result", accepted: false, mode, originTag: "origin-redacted", isGeneration: false });
       return { ok: false, error: "Save unavailable." };
@@ -487,7 +631,7 @@ export class SaveBroker {
         return { ok: false, error: "Page changed." };
       }
       const arm: Arm = { tabId: tab.id, windowId: tab.windowId, documentId: frame.documentId, origin, phoneId, mode, account,
-        operationId: data.operation_id, expiresAt: Date.now() + data.ttl_ms, port, timer: null, handoff: false,
+        operationId: data.operation_id, expiresAt: Date.now() + data.ttl_ms, port, timer: null, persisting: false, handoff: false,
         receiving: false, expectedDestination: null, navigationUrl: null, navigationTimer: null, isGeneration: false };
       this.opening = null;
       this.openingQuoteReady = false;
@@ -524,6 +668,9 @@ export class SaveBroker {
     message: GenPrepareAndFillMessage,
     _verifiedPopup: VerifiedPopupSender
   ): Promise<object> {
+    if (!this.getSessionStorage()) {
+      return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save unavailable." };
+    }
     if (this.arm || this.openingToken || this.receipt || this.genBinding) {
       return { ok: false, errorCode: "INVALID_CONTEXT", error: "Save or generation is already active." };
     }
@@ -619,7 +766,7 @@ export class SaveBroker {
       const arm: Arm = {
         tabId: tab.id, windowId: tab.windowId, documentId: frame.documentId, origin,
         phoneId: message.phoneId, mode: message.mode, account: message.account,
-        operationId: data.operation_id, expiresAt, port, timer: null, handoff: false,
+        operationId: data.operation_id, expiresAt, port, timer: null, persisting: false, handoff: false,
         receiving: false, expectedDestination: null, navigationUrl: null, navigationTimer: null,
         isGeneration: true,
       };
@@ -833,6 +980,7 @@ export class SaveBroker {
         !validPassword(secret) || typeof message.destination !== "string" ||
         canonicalHttpsOrigin(message.destination) !== arm.origin ||
         !Number.isSafeInteger(message.deadlineMs) || message.deadlineMs <= Date.now() || message.deadlineMs > Date.now() + 5000) {
+      secret = "";
       this.onTransition?.({ kind: "save_candidate_result", accepted: false, reason: "invalid_or_expired" });
       if (arm) await this.invalidate(true);
       return { ok: false, error: "Save unavailable." };
@@ -853,7 +1001,8 @@ export class SaveBroker {
     arm.expectedDestination = destination;
     arm.navigationTimer?.cancel();
     arm.navigationTimer = null;
-    const secretExpiry = scheduleDeadline(() => { secret = ""; }, message.deadlineMs);
+    const effectiveDeadlineMs = Math.min(arm.expiresAt, message.deadlineMs);
+    const secretExpiry = scheduleDeadline(() => { secret = ""; }, effectiveDeadlineMs);
     const [tab, frame] = await Promise.all([
       chrome.tabs.get(arm.tabId).catch(() => null),
       chrome.webNavigation.getFrame({ tabId: arm.tabId, frameId: 0 }).catch(() => null),
@@ -861,16 +1010,90 @@ export class SaveBroker {
     const focused = tab ? (await chrome.windows.get(tab.windowId).catch(() => null))?.focused === true : false;
     if (this.arm !== arm || !tab?.active || !focused || canonicalHttpsOrigin(tab.url) !== arm.origin ||
         frame?.documentId !== arm.documentId || canonicalHttpsOrigin(frame.url) !== arm.origin ||
-        Date.now() >= message.deadlineMs || !secret) {
+        Date.now() >= effectiveDeadlineMs || !secret || !this.getSessionStorage()) {
       secret = "";
       secretExpiry.cancel();
       this.onTransition?.({ kind: "save_candidate_result", accepted: false, reason: "context_changed_or_expired" });
       if (this.arm === arm) await this.invalidate(true);
       return { ok: false, error: "Save unavailable." };
     }
+    arm.persisting = true;
+    const receipt: Receipt = {
+      phoneId: arm.phoneId,
+      operationId: arm.operationId,
+      status: "UNKNOWN",
+      persistedStatus: null,
+      confirmedUnknown: false,
+      cancelRequested: false,
+    };
+    this.receiptHydrated = true;
+    const initialEpoch = ++this.receiptEpoch;
+    const persistPromise = this.persistReceipt(initialEpoch, receipt, true);
+    let timedOut = false;
+    let persistSucceeded = false;
+    let cancelPersistTimer: () => void = () => undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          cancelPersistTimer();
+          resolve();
+        };
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          cancelPersistTimer();
+          reject(err);
+        };
+        const timer = scheduleDeadline(() => {
+          timedOut = true;
+          finishReject(new Error("Save receipt persistence timed out."));
+        }, effectiveDeadlineMs);
+        cancelPersistTimer = () => {
+          timer.cancel();
+        };
+        void persistPromise.then(finishResolve, finishReject);
+      });
+      persistSucceeded = true;
+    } catch {
+      persistSucceeded = false;
+    } finally {
+      cancelPersistTimer();
+    }
+    if (!persistSucceeded) {
+      secret = "";
+      secretExpiry.cancel();
+      arm.persisting = false;
+      if (timedOut) {
+        void this.removeStagedReceipt(initialEpoch);
+      } else {
+        await this.removeStagedReceipt(initialEpoch);
+      }
+      this.onTransition?.({
+        kind: "save_candidate_result",
+        accepted: false,
+        reason: timedOut ? "receipt_persist_timeout" : "receipt_persist_failed",
+      });
+      if (this.arm === arm) await this.invalidate(true);
+      return { ok: false, error: "Save unavailable." };
+    }
+    if (this.arm !== arm || this.receiptEpoch !== initialEpoch ||
+        Date.now() >= message.deadlineMs || Date.now() >= arm.expiresAt || !secret) {
+      secret = "";
+      secretExpiry.cancel();
+      arm.persisting = false;
+      await this.removeStagedReceipt(initialEpoch);
+      this.onTransition?.({ kind: "save_candidate_result", accepted: false, reason: "context_changed_or_expired" });
+      if (this.arm === arm) await this.invalidate(true);
+      return { ok: false, error: "Save unavailable." };
+    }
+    arm.persisting = false;
     arm.handoff = true;
-    const receipt: Receipt = { phoneId: arm.phoneId, operationId: arm.operationId, status: "UNKNOWN", cancelRequested: false };
-    const persistInitial = this.setReceipt(receipt);
+    receipt.persistedStatus = "UNKNOWN";
+    this.receipt = receipt;
+    let reply: Reply;
     try {
       const request = { cmd: "save_password", origin: arm.origin, top_level_origin: arm.origin,
         mode: arm.mode, username: message.username, new_password: secret, deadline_ms: message.deadlineMs };
@@ -878,21 +1101,26 @@ export class SaveBroker {
       request.new_password = "";
       secret = "";
       secretExpiry.cancel();
-      const reply = await response;
+      reply = await response;
       if (!reply.ok || !validStatus(reply.data?.status) || reply.data?.operation_id !== arm.operationId) throw new Error();
-      await persistInitial;
-      await this.updateReceiptStatus(receipt, reply.data.status);
-      this.onTransition?.({ kind: "save_candidate_result", accepted: true, status: receipt.status });
-      if (this.arm === arm) void this.closeArm(arm, false);
-      return { ok: true, data: { status: receipt.status } };
     } catch {
       secret = "";
       secretExpiry.cancel();
+      if (this.receipt === receipt && receipt.status === "UNKNOWN") {
+        receipt.confirmedUnknown = false;
+      }
       this.onTransition?.({ kind: "save_candidate_result", accepted: false, status: "UNKNOWN", reason: "transport_error" });
       if (this.arm === arm) void this.closeArm(arm, false);
-      await persistInitial;
       return { ok: false, error: "Save status unknown." };
     }
+    const replyStatus = reply.data!.status as SaveStatus;
+    await this.updateReceiptStatus(receipt, replyStatus);
+    if (this.receipt === receipt && replyStatus === "PENDING") {
+      receipt.confirmedUnknown = false;
+    }
+    this.onTransition?.({ kind: "save_candidate_result", accepted: true, status: receipt.status });
+    if (this.arm === arm) void this.closeArm(arm, false);
+    return { ok: true, data: { status: receipt.status } };
   }
 
   beforeNavigate(tabId: number, url: string): void {
@@ -934,7 +1162,7 @@ export class SaveBroker {
     if (this.genBinding?.tabId === tabId && this.genBinding.state === "READY") { void this.invalidate(true); return; }
     const arm = this.arm;
     if (!arm || arm.tabId !== tabId || documentId === arm.documentId) return;
-    if (!(arm.handoff && arm.expectedDestination === url)) void this.invalidate(true);
+    if (!((arm.persisting || arm.handoff) && arm.expectedDestination === url)) void this.invalidate(true);
   }
 
   invalidateTab(tabId: number): void {
@@ -1002,16 +1230,28 @@ export class SaveBroker {
     const receipt = this.receipt;
     if (requestCancel && receipt && (receipt.status === "PENDING" || receipt.status === "UNKNOWN") && !receipt.cancelRequested) {
       receipt.cancelRequested = true;
-      const status = await this.control("save_cancel", receipt.phoneId, receipt.operationId);
+      const res = await this.control("save_cancel", receipt.phoneId, receipt.operationId);
       if (this.receipt !== receipt) return;
-      if (status === "NOT_SAVED" || status === "DONE") await this.updateReceiptStatus(receipt, status);
-      else receipt.cancelRequested = false;
+      if (res.reachable && (res.status === "NOT_SAVED" || res.status === "DONE")) {
+        receipt.confirmedUnknown = false;
+        await this.updateReceiptStatus(receipt, res.status);
+      } else if (res.reachable && res.status === "UNKNOWN") {
+        receipt.cancelRequested = false;
+        if (!hadArm && this.arm === null) {
+          await this.updateReceiptStatus(receipt, "UNKNOWN");
+          if (this.receipt === receipt && receipt.status === "UNKNOWN") {
+            receipt.confirmedUnknown = true;
+          }
+        }
+      } else {
+        receipt.cancelRequested = false;
+      }
       this.onTransition?.({
         kind: "save_invalidated",
         requestCancel,
         hadArm,
         hadReceipt: true,
-        status,
+        status: res.reachable ? res.status : receipt.status,
       });
       return;
     }
@@ -1023,13 +1263,15 @@ export class SaveBroker {
       ...(receipt ? { status: receipt.status } : {}),
     });
   }
-  private async control(cmd: "save_cancel" | "save_status", phoneId: string, operationId: string): Promise<SaveStatus> {
+  private async control(cmd: "save_cancel" | "save_status", phoneId: string, operationId: string): Promise<ControlResult> {
     let port: chrome.runtime.Port;
-    try { port = chrome.runtime.connectNative(NATIVE_HOST_NAME); } catch { return "UNKNOWN"; }
+    try { port = chrome.runtime.connectNative(NATIVE_HOST_NAME); } catch { return { reachable: false, status: "UNKNOWN" }; }
     try {
       const reply = await exchange(port, { cmd, phone_id: phoneId, operation_id: operationId });
-      return reply.ok && validStatus(reply.data?.status) ? reply.data.status : "UNKNOWN";
-    } catch { return "UNKNOWN"; } finally { try { port.disconnect(); } catch { /* closed */ } }
+      return reply.ok && validStatus(reply.data?.status)
+        ? { reachable: true, status: reply.data.status }
+        : { reachable: false, status: "UNKNOWN" };
+    } catch { return { reachable: false, status: "UNKNOWN" }; } finally { try { port.disconnect(); } catch { /* closed */ } }
   }
   private async status(_verifiedPopup: VerifiedPopupSender): Promise<object> {
     const arm = this.arm;
@@ -1050,13 +1292,28 @@ export class SaveBroker {
       this.onTransition?.({ kind: "save_status_queried", status: "UNKNOWN" });
       return { ok: true, data: { status: "UNKNOWN" } };
     }
-    if (receipt.status === "DONE" || receipt.status === "NOT_SAVED") {
+    if (isTerminalSaveStatus(receipt.status)) {
+      if (receipt.persistedStatus !== receipt.status) {
+        await this.updateReceiptStatus(receipt, receipt.status);
+      }
       this.onTransition?.({ kind: "save_status_queried", status: receipt.status });
       return { ok: true, data: { status: receipt.status } };
     }
-    const status = await this.control("save_status", receipt.phoneId, receipt.operationId);
-    await this.updateReceiptStatus(receipt, status);
-    const resolved = this.receipt === receipt ? receipt.status : status;
+    const handoffInFlight = this.arm !== null;
+    const res = await this.control("save_status", receipt.phoneId, receipt.operationId);
+    if (!res.reachable) {
+      this.onTransition?.({ kind: "save_status_queried", status: "UNKNOWN" });
+      return { ok: true, data: { status: "UNKNOWN" } };
+    }
+    await this.updateReceiptStatus(receipt, res.status);
+    if (this.receipt === receipt) {
+      if (res.status === "UNKNOWN" && !handoffInFlight && this.arm === null && receipt.status === "UNKNOWN") {
+        receipt.confirmedUnknown = true;
+      } else if (res.status !== "UNKNOWN") {
+        receipt.confirmedUnknown = false;
+      }
+    }
+    const resolved = this.receipt === receipt ? receipt.status : res.status;
     this.onTransition?.({ kind: "save_status_queried", status: resolved });
     return { ok: true, data: { status: resolved } };
   }
