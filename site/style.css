@@ -461,11 +461,21 @@ summary:focus-visible {
   .faq-inner {
     width: calc(100% - 36px);
   }
+  .header {
+    position: static;
+  }
   .header-inner {
     min-height: 62px;
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding: 10px 0;
   }
   .header nav {
-    display: none;
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    order: 3;
+    gap: 12px 16px;
   }
   .header-actions {
     gap: 8px;
