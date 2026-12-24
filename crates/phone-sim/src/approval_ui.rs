@@ -269,7 +269,7 @@ async fn handle_http_conn(
         |value: Option<&str>| value.is_some_and(|value| ct_eq(value.as_bytes(), csrf.as_bytes()));
 
     match (method, path) {
-        ("GET", "/") => {
+        ("GET", "/" | "/?") => {
             let pending = queue.list().await;
             let html = render_html(&pending, csrf);
             write_http(
@@ -279,6 +279,11 @@ async fn handle_http_conn(
                 html.as_bytes(),
             )
             .await?;
+        }
+        ("GET", "/pending-version") => {
+            let ids: Vec<String> = queue.list().await.into_iter().map(|item| item.id).collect();
+            let json = serde_json::json!({ "ids": ids }).to_string();
+            write_http(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
         }
         ("GET", "/api/pending") => {
             let pending = queue.list().await;
@@ -440,11 +445,8 @@ fn html_escape(s: &str) -> String {
 }
 
 fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
-    let refresh = if pending.iter().any(|item| !item.accounts.is_empty()) {
-        ""
-    } else {
-        r#"<meta http-equiv="refresh" content="2" />"#
-    };
+    let pending_ids: Vec<&str> = pending.iter().map(|item| item.id.as_str()).collect();
+    let pending_ids_json = serde_json::to_string(&pending_ids).unwrap_or_else(|_| "[]".to_string());
     let mut cards = String::new();
     if pending.is_empty() {
         cards.push_str(
@@ -513,12 +515,18 @@ fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-{refresh}
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>LocalPass Phone Approval Gate</title>
 <style>
   body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }}
   .container {{ max-width: 560px; margin: 0 auto; }}
-  h1 {{ font-size: 1.4rem; margin-bottom: 16px; }}
+  h1 {{ font-size: 1.4rem; margin-bottom: 12px; }}
+  .toolbar {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }}
+  .inline-form {{ margin: 0; }}
+  .toolbar-btn {{ padding: 8px 14px; border: 1px solid #475569; border-radius: 8px; background: #334155; color: #f8fafc; font-weight: 600; cursor: pointer; font-size: 0.9rem; }}
+  .toolbar-btn:hover {{ background: #475569; }}
+  .toolbar-btn:focus-visible, .btn:focus-visible {{ outline: 2px solid #38bdf8; outline-offset: 2px; }}
+  .status {{ color: #cbd5e1; font-size: 0.9rem; min-height: 1.4em; margin-bottom: 12px; }}
   .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; margin-bottom: 16px; }}
   .warn {{ background: #7f1d1d; border: 1px solid #ef4444; color: #fecaca; padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; }}
   .row {{ margin: 6px 0; word-break: break-all; }}
@@ -531,12 +539,214 @@ fn render_html(pending: &[PendingApprovalView], csrf: &str) -> String {
 </style>
 </head>
 <body>
-<div class="container">
+<main class="container" id="approval-root" data-pending-ids="{pending_ids_attr}">
   <h1>LocalPass Phone Approval Gate</h1>
+  <div class="toolbar">
+    <form method="GET" action="/" class="inline-form">
+      <button type="submit" class="toolbar-btn">Refresh</button>
+    </form>
+    <button type="button" id="auto-check-toggle" class="toolbar-btn" aria-pressed="false">Pause auto-check</button>
+  </div>
+  <div id="poll-status" class="status" role="status" aria-live="polite" aria-atomic="true"></div>
   {cards}
-</div>
+</main>
+<script>
+(() => {{
+  const root = document.getElementById("approval-root");
+  const toggleBtn = document.getElementById("auto-check-toggle");
+  const statusEl = document.getElementById("poll-status");
+  if (!root || !toggleBtn || !statusEl) return;
+
+  const parseIds = (raw) => {{
+    try {{
+      const parsed = JSON.parse(raw || "[]");
+      return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string") : [];
+    }} catch (_) {{
+      return [];
+    }}
+  }};
+
+  const initialIds = parseIds(root.dataset.pendingIds);
+  const initialKey = JSON.stringify(initialIds);
+  let lastAnnouncedKey = initialKey;
+  let paused = false;
+  let timerId = null;
+
+  const scheduleNext = () => {{
+    if (paused) return;
+    timerId = window.setTimeout(pollOnce, 2000);
+  }};
+
+  const pollOnce = async () => {{
+    if (paused) return;
+    try {{
+      const resp = await fetch("/pending-version", {{
+        cache: "no-store",
+        headers: {{ Accept: "application/json" }},
+      }});
+      if (!resp.ok) {{
+        scheduleNext();
+        return;
+      }}
+      const data = await resp.json();
+      const nextIds = Array.isArray(data && data.ids)
+        ? data.ids.filter((id) => typeof id === "string")
+        : [];
+      const nextKey = JSON.stringify(nextIds);
+      if (nextKey !== initialKey) {{
+        if (initialIds.length === 0 || nextIds.length === 0) {{
+          window.location.reload();
+          return;
+        }}
+        if (nextKey !== lastAnnouncedKey) {{
+          lastAnnouncedKey = nextKey;
+          statusEl.textContent =
+            "Pending approvals updated (" +
+            nextIds.length +
+            " pending). Activate Refresh to view the latest requests.";
+        }}
+      }}
+    }} catch (_) {{
+      // Ignore transient network errors; manual Refresh remains available.
+    }}
+    scheduleNext();
+  }};
+
+  toggleBtn.addEventListener("click", () => {{
+    paused = !paused;
+    toggleBtn.setAttribute("aria-pressed", paused ? "true" : "false");
+    toggleBtn.textContent = paused ? "Resume auto-check" : "Pause auto-check";
+    if (paused) {{
+      if (timerId !== null) {{
+        window.clearTimeout(timerId);
+        timerId = null;
+      }}
+      statusEl.textContent = "Auto-check paused. Use Refresh to check for new requests.";
+    }} else {{
+      statusEl.textContent = "Auto-check resumed.";
+      pollOnce();
+    }}
+  }});
+
+  scheduleNext();
+}})();
+</script>
 </body>
 </html>"#,
+        pending_ids_attr = html_escape(&pending_ids_json),
         cards = cards
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pending_view(id: &str, accounts: Vec<AccountChoice>) -> PendingApprovalView {
+        PendingApprovalView {
+            id: id.to_string(),
+            pc_name: "Workstation".to_string(),
+            origin: "https://example.com".to_string(),
+            top_level_origin: "https://example.com".to_string(),
+            action: "login".to_string(),
+            idn_warning: false,
+            raw_host: "example.com".to_string(),
+            username: Some("alice@example.com".to_string()),
+            accounts,
+        }
+    }
+
+    #[test]
+    fn render_html_empty_state_has_no_meta_refresh_and_has_refresh_controls() {
+        let html = render_html(&[], "test-csrf-token");
+        assert!(!html.contains(r#"http-equiv="refresh""#));
+        assert!(!html.contains("http-equiv='refresh'"));
+        assert!(html.contains(r#"<form method="GET" action="/" class="inline-form">"#));
+        assert!(html.contains(">Refresh</button>"));
+        assert!(html.contains(r#"id="auto-check-toggle""#));
+        assert!(html.contains(r#"aria-live="polite""#));
+        assert!(html.contains(r#"data-pending-ids="[]""#));
+    }
+
+    #[test]
+    fn render_html_pending_states_have_no_meta_refresh_and_embed_pending_ids() {
+        let single_account = vec![sample_pending_view("req-single-1", vec![])];
+        let single_html = render_html(&single_account, "test-csrf-token");
+        assert!(!single_html.contains(r#"http-equiv="refresh""#));
+        assert!(single_html.contains(">Refresh</button>"));
+        assert!(single_html.contains(r#"id="auto-check-toggle""#));
+        assert!(single_html.contains(r#"aria-live="polite""#));
+        assert!(single_html.contains(r#"data-pending-ids="[&quot;req-single-1&quot;]""#));
+
+        let multi_account = vec![sample_pending_view(
+            "req-multi-2",
+            vec![
+                AccountChoice {
+                    id: "acc-1".to_string(),
+                    username: "alice".to_string(),
+                },
+                AccountChoice {
+                    id: "acc-2".to_string(),
+                    username: "bob".to_string(),
+                },
+            ],
+        )];
+        let multi_html = render_html(&multi_account, "test-csrf-token");
+        assert!(!multi_html.contains(r#"http-equiv="refresh""#));
+        assert!(multi_html.contains(">Refresh</button>"));
+        assert!(multi_html.contains(r#"data-pending-ids="[&quot;req-multi-2&quot;]""#));
+    }
+
+    #[tokio::test]
+    async fn pending_version_endpoint_returns_current_pending_ids() {
+        let queue = ApprovalQueue::new();
+        let addr = start_approval_ui_server("127.0.0.1:0".parse().unwrap(), queue.clone())
+            .await
+            .unwrap();
+
+        let fetch_body = |path: &str| {
+            let path = path.to_string();
+            async move {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                let req =
+                    format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let full = String::from_utf8_lossy(&buf).to_string();
+                let (head, body) = full.split_once("\r\n\r\n").unwrap_or(("", ""));
+                (head.to_string(), body.to_string())
+            }
+        };
+
+        let (head, body) = fetch_body("/pending-version").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        assert!(head.contains("Cache-Control: no-store"));
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed, serde_json::json!({ "ids": [] }));
+
+        let (id1, _rx1) = queue
+            .enqueue(PendingApprovalInput {
+                pc_name: "PC-1".to_string(),
+                origin: "https://example.com".to_string(),
+                top_level_origin: "https://example.com".to_string(),
+                action: "login".to_string(),
+                idn_warning: false,
+                raw_host: "example.com".to_string(),
+                username: Some("alice".to_string()),
+                accounts: vec![],
+            })
+            .await;
+
+        let (head, body) = fetch_body("/pending-version").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed, serde_json::json!({ "ids": [id1] }));
+
+        // Also verify GET /? works for non-JS manual Refresh form submission.
+        let (refresh_head, refresh_body) = fetch_body("/?").await;
+        assert!(refresh_head.starts_with("HTTP/1.1 200 OK"));
+        assert!(!refresh_body.contains(r#"http-equiv="refresh""#));
+        assert!(refresh_body.contains("PC-1"));
+    }
 }
