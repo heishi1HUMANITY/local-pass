@@ -179,7 +179,7 @@
       <section id="tab-devices" class="tab-pane hidden">
         <div class="card">
           <div class="row-between">
-            <h2 data-i18n="pairedPhones">Paired Phones</h2>
+            <h2 id="devices-heading" tabindex="-1" data-i18n="pairedPhones">Paired Phones</h2>
             <button id="pair-btn" class="btn btn-primary btn-sm" type="button" data-i18n="pairNewPhone">Pair New Phone</button>
           </div>
 
@@ -243,7 +243,7 @@
   </div>
 
   <!-- Unified Nothing-Themed Selection Popup -->
-  <div id="picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <dialog id="picker-modal" class="modal-dialog" aria-labelledby="picker-title">
     <div class="modal-sheet">
       <div class="row-between">
         <h3 id="picker-title">Select</h3>
@@ -252,10 +252,10 @@
       <div id="picker-options" class="modal-options"></div>
       <button id="picker-cancel" type="button" class="btn btn-secondary">Cancel</button>
     </div>
-  </div>
+  </dialog>
 
   <!-- Unified Nothing-Themed Delete Confirmation Modal -->
-  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <dialog id="confirm-modal" class="modal-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-desc">
     <div class="modal-sheet">
       <h3 id="confirm-title">Remove device?</h3>
       <p id="confirm-desc" class="sub"></p>
@@ -265,7 +265,7 @@
         <button id="confirm-ok" type="button" class="btn btn-danger flex-1">Remove</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <script type="module" src="popup.js"></script>
 </body>

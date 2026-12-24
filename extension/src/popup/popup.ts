@@ -18,6 +18,12 @@ import type {
   WaitPairData,
 } from "../shared/protocol.js";
 import { clearTimer, startUiInterval, type TimerHandle } from "../shared/timers.js";
+import {
+  createConfirmModalController,
+  createPickerModalController,
+  restoreFocus,
+  type PickerOption,
+} from "./modal-dialog.js";
 
 function sendBg<T>(req: BackgroundRequest): Promise<BackgroundResponse<T>> {
   return new Promise((resolve) => {
@@ -226,13 +232,13 @@ const genPolicyToggle = document.getElementById("gen-policy-toggle") as HTMLButt
 const genPolicyChevron = document.getElementById("gen-policy-chevron") as HTMLSpanElement;
 const genPolicyDrawer = document.getElementById("gen-policy-drawer") as HTMLDivElement;
 
-const pickerModal = document.getElementById("picker-modal") as HTMLDivElement;
+const pickerModal = document.getElementById("picker-modal") as HTMLDialogElement;
 const pickerTitle = document.getElementById("picker-title") as HTMLHeadingElement;
 const pickerOptionsEl = document.getElementById("picker-options") as HTMLDivElement;
 const pickerCancel = document.getElementById("picker-cancel") as HTMLButtonElement;
 const pickerCloseX = document.getElementById("picker-close-x") as HTMLButtonElement;
 
-const confirmModal = document.getElementById("confirm-modal") as HTMLDivElement;
+const confirmModal = document.getElementById("confirm-modal") as HTMLDialogElement;
 const confirmTitle = document.getElementById("confirm-title") as HTMLHeadingElement;
 const confirmDesc = document.getElementById("confirm-desc") as HTMLParagraphElement;
 const confirmTarget = document.getElementById("confirm-target") as HTMLDivElement;
@@ -253,7 +259,6 @@ let selectedSavePhoneId = "";
 let selectedGenPhoneId = "";
 let selectedSaveMode: SaveMode = "create";
 let selectedGenMode: SaveMode = "create";
-let pendingConfirmAction: (() => Promise<void>) | null = null;
 
 function setActiveTab(tab: "fill" | "save" | "generate" | "devices"): void {
   const panes: Record<string, HTMLElement | null> = {
@@ -279,79 +284,39 @@ for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".nav-
   });
 }
 
+const showPickerDialog = createPickerModalController({
+  dialog: pickerModal,
+  titleEl: pickerTitle,
+  optionsEl: pickerOptionsEl,
+  cancelBtn: pickerCancel,
+  closeXBtn: pickerCloseX,
+});
+
+const showConfirmDialog = createConfirmModalController({
+  dialog: confirmModal,
+  titleEl: confirmTitle,
+  descEl: confirmDesc,
+  targetEl: confirmTarget,
+  cancelBtn: confirmCancel,
+  okBtn: confirmOk,
+});
+
 function openPickerModal(
   title: string,
-  options: Array<{ value: string; label: string }>,
-  currentValue: string,
-  onSelect: (val: string) => void
-): void {
-  pickerTitle.textContent = title;
-  pickerCancel.textContent = UI_STRINGS.cancel;
-  pickerOptionsEl.replaceChildren();
-  for (const opt of options) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    const active = opt.value === currentValue;
-    btn.className = active ? "modal-option-btn active" : "modal-option-btn";
-
-    const labelSpan = document.createElement("span");
-    labelSpan.textContent = opt.label;
-    btn.appendChild(labelSpan);
-
-    if (active) {
-      const check = document.createElement("span");
-      check.className = "modal-option-check";
-      check.textContent = "✓";
-      btn.appendChild(check);
-    }
-    btn.addEventListener("click", () => {
-      pickerModal.classList.add("hidden");
-      onSelect(opt.value);
-    });
-    pickerOptionsEl.appendChild(btn);
-  }
-  pickerModal.classList.remove("hidden");
+  options: PickerOption[],
+  currentValue: string
+): Promise<string | null> {
+  return showPickerDialog(title, options, currentValue, UI_STRINGS.cancel);
 }
-
-pickerCancel.addEventListener("click", () => pickerModal.classList.add("hidden"));
-pickerCloseX.addEventListener("click", () => pickerModal.classList.add("hidden"));
-pickerModal.addEventListener("click", (ev) => {
-  if (ev.target === pickerModal) pickerModal.classList.add("hidden");
-});
 
 function openConfirmModal(
   title: string,
   desc: string,
   targetText: string,
-  okLabel: string,
-  onConfirm: () => Promise<void>
-): void {
-  confirmTitle.textContent = title;
-  confirmDesc.textContent = desc;
-  confirmTarget.textContent = targetText;
-  confirmCancel.textContent = UI_STRINGS.cancel;
-  confirmOk.textContent = okLabel;
-  pendingConfirmAction = onConfirm;
-  confirmModal.classList.remove("hidden");
+  okLabel: string
+): Promise<boolean> {
+  return showConfirmDialog(title, desc, targetText, okLabel, UI_STRINGS.cancel);
 }
-
-confirmCancel.addEventListener("click", () => {
-  pendingConfirmAction = null;
-  confirmModal.classList.add("hidden");
-});
-confirmModal.addEventListener("click", (ev) => {
-  if (ev.target === confirmModal) {
-    pendingConfirmAction = null;
-    confirmModal.classList.add("hidden");
-  }
-});
-confirmOk.addEventListener("click", (event) => {
-  if (!event.isTrusted) return;
-  const action = pendingConfirmAction;
-  pendingConfirmAction = null;
-  confirmModal.classList.add("hidden");
-  if (action) void action();
-});
 
 function updatePhoneLabels(): void {
   const findName = (id: string, fallback: string) =>
@@ -372,7 +337,8 @@ fillPhoneBtn.addEventListener("click", () => {
     { value: "", label: UI_STRINGS.mostRecentPhone },
     ...knownDevices.map((d) => ({ value: d.phone_id, label: d.phone_name || d.phone_id })),
   ];
-  openPickerModal(UI_STRINGS.phone, opts, selectedFillPhoneId, (val) => {
+  void openPickerModal(UI_STRINGS.phone, opts, selectedFillPhoneId).then((val) => {
+    if (val === null) return;
     selectedFillPhoneId = val;
     updatePhoneLabels();
   });
@@ -381,7 +347,8 @@ fillPhoneBtn.addEventListener("click", () => {
 savePhoneBtn.addEventListener("click", () => {
   const opts = knownDevices.map((d) => ({ value: d.phone_id, label: d.phone_name || d.phone_id }));
   if (opts.length === 0) return;
-  openPickerModal(UI_STRINGS.phone, opts, selectedSavePhoneId, (val) => {
+  void openPickerModal(UI_STRINGS.phone, opts, selectedSavePhoneId).then((val) => {
+    if (val === null) return;
     selectedSavePhoneId = val;
     updatePhoneLabels();
   });
@@ -390,7 +357,8 @@ savePhoneBtn.addEventListener("click", () => {
 genPhoneBtn.addEventListener("click", () => {
   const opts = knownDevices.map((d) => ({ value: d.phone_id, label: d.phone_name || d.phone_id }));
   if (opts.length === 0) return;
-  openPickerModal(UI_STRINGS.phone, opts, selectedGenPhoneId, (val) => {
+  void openPickerModal(UI_STRINGS.phone, opts, selectedGenPhoneId).then((val) => {
+    if (val === null) return;
     selectedGenPhoneId = val;
     updatePhoneLabels();
     updateGenButtonState();
@@ -504,25 +472,28 @@ function renderDevices(devices: DeviceInfo[]): void {
     removeBtn.className = "btn btn-danger btn-sm";
     removeBtn.textContent = UI_STRINGS.remove;
     removeBtn.addEventListener("click", () => {
-      openConfirmModal(
-        UI_STRINGS.removeDeviceTitle,
-        UI_STRINGS.removeDeviceDesc,
-        `${device.phone_name || "Phone"} (${device.phone_id.slice(0, 12)})`,
-        UI_STRINGS.remove,
-        async () => {
-          removeBtn.disabled = true;
-          const res = await sendBg<RemoveDeviceData>({
-            type: "LOCALPASS_REMOVE_DEVICE",
-            phoneId: device.phone_id,
-          });
-          if (!res.ok) {
-            setDevicesFeedback(res.error ?? "Failed to remove device.", "err");
-            removeBtn.disabled = false;
-            return;
-          }
-          await refreshHostStatus();
+      void (async () => {
+        const confirmed = await openConfirmModal(
+          UI_STRINGS.removeDeviceTitle,
+          UI_STRINGS.removeDeviceDesc,
+          `${device.phone_name || "Phone"} (${device.phone_id.slice(0, 12)})`,
+          UI_STRINGS.remove
+        );
+        if (!confirmed) return;
+        removeBtn.disabled = true;
+        const res = await sendBg<RemoveDeviceData>({
+          type: "LOCALPASS_REMOVE_DEVICE",
+          phoneId: device.phone_id,
+        });
+        if (!res.ok) {
+          setDevicesFeedback(res.error ?? "Failed to remove device.", "err");
+          removeBtn.disabled = false;
+          restoreFocus(removeBtn);
+          return;
         }
-      );
+        await refreshHostStatus();
+        restoreFocus(removeBtn);
+      })();
     });
 
     item.appendChild(info);
