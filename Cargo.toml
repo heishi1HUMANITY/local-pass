@@ -44,7 +44,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 proptest = "1"
 subtle = "2"
 tempfile = "3"
-uniffi = "0.29"
+uniffi = "0.33"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-cli-support = "=0.2.130"
 ts-rs = "10"
